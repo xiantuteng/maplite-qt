@@ -129,6 +129,7 @@ set(MLQT_SOURCES
     include/maplite/source/OfflineDirectoryTileSource.h
     include/maplite/source/MBTilesTileSource.h
     include/maplite/source/VectorTileSource.h
+    include/maplite/source/TerrainSource.h
     include/maplite/core/View.h
     include/maplite/core/Overlay.h
     include/maplite/core/Map.h

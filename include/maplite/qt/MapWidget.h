@@ -6,6 +6,7 @@
 #include "maplite/render/MapRenderer.h"
 #include "maplite/source/XYZTileSource.h"
 
+#include <QCache>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QImage>
@@ -16,6 +17,7 @@
 
 namespace maplite {
 namespace source {
+class OnlineTerrainSource;
 class VectorSource;
 }
 namespace qt {
@@ -52,6 +54,7 @@ public:
     render::MapRenderer* renderer() { return &renderer_; }
     source::XYZTileSource* baseMapSource() const { return baseMap_; }
     source::VectorSource* demoVectorSource() const { return vectorSource_; }
+    source::OnlineTerrainSource* onlineTerrainSource() const { return onlineTerrain_.get(); }
 
     ViewMode viewMode() const;
     void setViewMode(ViewMode mode);
@@ -106,6 +109,10 @@ public:
     bool starFieldInteractive() const;
     void setStarFieldInteractive(bool enabled);
 
+    bool onlineTerrainEnabled() const;
+    void setOnlineTerrainEnabled(bool enabled);
+    void setOnlineTerrainUrlTemplate(const QString& urlTemplate);
+
 public slots:
     void toggleViewMode();
     void zoomIn();
@@ -130,6 +137,7 @@ signals:
     void featureClicked(const QString& featureId);
     void modelClicked(const QString& modelId);
     void terrainLoaded(const QString& path);
+    void onlineTerrainChanged(bool enabled);
     void modelLoaded(const QString& id, const QString& path);
     void flyFinished();
     void celestialHovered(const QString& id, const QString& name, const QString& info);
@@ -168,6 +176,9 @@ private:
     source::XYZTileSource* baseMap_ = nullptr;
     source::VectorSource* vectorSource_ = nullptr;
     std::shared_ptr<source::TerrainSource> terrain_;
+    std::shared_ptr<source::OnlineTerrainSource> onlineTerrain_;
+    bool onlineTerrainEnabled_ = false;
+    QTimer terrainRepaintTimer_;
     double verticalExaggeration_ = 1.5;
     DisplayScaleMode displayScaleMode_ = DisplayScaleMode::Auto;
     qreal lastEffectivePixelRatio_ = -1.0;

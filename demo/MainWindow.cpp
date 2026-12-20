@@ -30,7 +30,8 @@ MainWindow::MainWindow(QWidget* parent)
     mapWidget_->setBaseMapPreset(static_cast<int>(maplite::source::BaseMapPreset::OfflineGrid));
     // Seed demo assets for interactive verification.
     mapWidget_->loadGeoJsonFile(QStringLiteral(MLQT_ASSETS_DIR "/vector/demo_features.geojson"));
-    mapWidget_->loadTerrainFile(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc"));
+    mapWidget_->setVerticalExaggeration(5.0);
+    mapWidget_->setOnlineTerrainEnabled(true);
     mapWidget_->loadModelFile(QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"),
                               116.3974, 39.9093);
 
@@ -117,6 +118,37 @@ MainWindow::MainWindow(QWidget* parent)
     toolbar->addWidget(labelCheck);
     connect(labelCheck, &QCheckBox::toggled, mapWidget_,
             &maplite::qt::MapWidget::setScreenSpaceLabelsEnabled);
+
+    auto* onlineTerrainCheck = new QCheckBox(QStringLiteral("在线高程"), this);
+    onlineTerrainCheck->setToolTip(QStringLiteral("启用 AWS Terrarium 全球在线高程服务（2D 晕渲叠加 / 3D 地形起伏）"));
+    onlineTerrainCheck->setChecked(mapWidget_->onlineTerrainEnabled());
+    toolbar->addWidget(onlineTerrainCheck);
+    connect(onlineTerrainCheck, &QCheckBox::toggled, mapWidget_,
+            &maplite::qt::MapWidget::setOnlineTerrainEnabled);
+    connect(mapWidget_, &maplite::qt::MapWidget::onlineTerrainChanged, this,
+            [this, onlineTerrainCheck](bool enabled) {
+                if (onlineTerrainCheck->isChecked() != enabled) {
+                    const QSignalBlocker blocker(onlineTerrainCheck);
+                    onlineTerrainCheck->setChecked(enabled);
+                }
+                statusLabel_->setText(enabled ? QStringLiteral("全球在线高程已启用 (AWS Terrarium)")
+                                              : QStringLiteral("全球在线高程已关闭"));
+                layerModel_->refresh();
+            });
+
+    auto* exagCombo = new QComboBox(this);
+    exagCombo->addItem(QStringLiteral("1x"), 1.0);
+    exagCombo->addItem(QStringLiteral("3x"), 3.0);
+    exagCombo->addItem(QStringLiteral("5x"), 5.0);
+    exagCombo->addItem(QStringLiteral("10x"), 10.0);
+    exagCombo->addItem(QStringLiteral("20x"), 20.0);
+    exagCombo->setCurrentIndex(2); // 5x default
+    toolbar->addWidget(new QLabel(QStringLiteral(" 高程夸张: "), this));
+    toolbar->addWidget(exagCombo);
+    connect(exagCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, exagCombo](int index) {
+                mapWidget_->setVerticalExaggeration(exagCombo->itemData(index).toDouble());
+            });
 
     auto* dock = new QDockWidget(QStringLiteral("图层"), this);
     layerView_ = new QListView(dock);

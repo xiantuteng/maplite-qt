@@ -1,7 +1,16 @@
 #include "maplite/source/TerrainSource.h"
 
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+
+#include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QStandardPaths>
 #include <QStringList>
+#include <QUrl>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
@@ -267,6 +276,643 @@ bool ProceduralTerrainSource::sampleElevation(double lonDeg, double latDeg, floa
     const double c = std::sin((lonDeg + latDeg) * 1.3) * 0.15;
     outElev = static_cast<float>((a + b + c) * amplitude_);
     return true;
+}
+
+bool TerrainSource::sampleTileGrid(const TileCoord& coord, int n, float* outElev, quint8* outValid) const
+{
+    if (!outElev || n <= 0) {
+        return false;
+    }
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const Extent te = grid.tileExtent(coord);
+    const double denom = (n > 1) ? static_cast<double>(n - 1) : 1.0;
+    bool any = false;
+    for (int iy = 0; iy < n; ++iy) {
+        const double ty = static_cast<double>(iy) / denom;
+        const double yMerc = te.maxY + (te.minY - te.maxY) * ty;
+        for (int ix = 0; ix < n; ++ix) {
+            const double tx = static_cast<double>(ix) / denom;
+            const double xMerc = te.minX + (te.maxX - te.minX) * tx;
+            const Coordinate ll = proj::toLonLat(Coordinate(xMerc, yMerc));
+            const int idx = iy * n + ix;
+            float e = 0.f;
+            const bool ok = ll.isFinite() && sampleElevation(ll.x, ll.y, e);
+            outElev[idx] = ok ? e : 0.f;
+            if (outValid) {
+                outValid[idx] = ok ? 1 : 0;
+            }
+            any = any || ok;
+        }
+    }
+    return any;
+}
+
+namespace {
+
+inline float decodeTerrariumPixel(QRgb pixel)
+{
+    const int r = qRed(pixel);
+    const int g = qGreen(pixel);
+    const int b = qBlue(pixel);
+    return static_cast<float>(r * 256.0 + g + b / 256.0 - 32768.0);
+}
+
+inline QRgb pixelAt(const QImage& img, int x, int y)
+{
+    const auto* row = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+    return row[x];
+}
+
+void lonLatToGlobalTile(double lonDeg, double latDeg, int z, double& gx, double& gy)
+{
+    const int count = 1 << z;
+    const double n = static_cast<double>(count);
+    const double latClamped = std::clamp(latDeg, -85.05112878, 85.05112878);
+    const double latRad = qDegreesToRadians(latClamped);
+    double lonWrapped = std::fmod(lonDeg + 180.0, 360.0);
+    if (lonWrapped < 0.0) {
+        lonWrapped += 360.0;
+    }
+    gx = (lonWrapped / 360.0) * n;
+    gy = (1.0 - std::log(std::tan(latRad) + 1.0 / std::cos(latRad)) / M_PI) * 0.5 * n;
+    // Longitude wraps: x == 2^z is the same meridian as x == 0.
+    if (gx >= n) {
+        gx = std::fmod(gx, n);
+    }
+    gx = std::clamp(gx, 0.0, std::nextafter(n, 0.0));
+    gy = std::clamp(gy, 0.0, n);
+}
+
+void wrapLongitudeTileCoord(double& g, int count)
+{
+    const double n = static_cast<double>(count);
+    if (g >= n || g < 0.0) {
+        g = std::fmod(g, n);
+        if (g < 0.0) {
+            g += n;
+        }
+    }
+    if (g >= n) {
+        g = 0.0;
+    }
+}
+
+void splitTileCoord(double g, int count, int& tile, double& frac, bool wrapX)
+{
+    if (wrapX) {
+        wrapLongitudeTileCoord(g, count);
+    }
+    tile = static_cast<int>(std::floor(g));
+    if (tile >= count) {
+        tile = count - 1;
+        frac = 1.0;
+        return;
+    }
+    if (tile < 0) {
+        tile = 0;
+        frac = 0.0;
+        return;
+    }
+    frac = std::clamp(g - static_cast<double>(tile), 0.0, 1.0);
+}
+
+uint64_t mixRevision(uint64_t seed, uint64_t value)
+{
+    seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+    return seed;
+}
+
+} // namespace
+
+QString OnlineTerrainSource::defaultTerrariumUrl()
+{
+    return QStringLiteral("https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png");
+}
+
+OnlineTerrainSource::OnlineTerrainSource(QObject* parent)
+    : QObject(parent)
+    , urlTemplate_(defaultTerrariumUrl())
+    , memoryCache_(256)
+{
+    nam_ = new QNetworkAccessManager(this);
+}
+
+void OnlineTerrainSource::bumpLocalEpoch()
+{
+    ++localEpoch_;
+    ++revision_;
+}
+
+quint64 OnlineTerrainSource::tileKey(int z, int x, int y)
+{
+    return (static_cast<quint64>(z) & 0xFFULL) << 56
+        | (static_cast<quint64>(static_cast<quint32>(x)) & 0x0FFFFFFFULL) << 28
+        | (static_cast<quint64>(static_cast<quint32>(y)) & 0x0FFFFFFFULL);
+}
+
+quint64 OnlineTerrainSource::tileKey(const TileCoord& coord)
+{
+    return tileKey(coord.z, coord.x, coord.y);
+}
+
+TileCoord OnlineTerrainSource::clampCoord(const TileCoord& coord) const
+{
+    TileCoord tc = coord;
+    if (tc.z < 0) {
+        tc.z = 0;
+    }
+    if (tc.z > maxZoom_) {
+        const int shift = tc.z - maxZoom_;
+        tc.z = maxZoom_;
+        tc.x >>= shift;
+        tc.y >>= shift;
+    }
+    const int count = 1 << tc.z;
+    tc.x = ((tc.x % count) + count) % count;
+    tc.y = std::clamp(tc.y, 0, count - 1);
+    return tc;
+}
+
+TileCoord OnlineTerrainSource::spatialCoord(const TileCoord& coord) const
+{
+    TileCoord tc = coord;
+    if (tc.z < 0) {
+        tc.z = 0;
+    }
+    // Keep the rendered tile's spatial zoom even when it exceeds maxZoom_.
+    // Clamp only to a safe shift width so 1 << z is well-defined.
+    if (tc.z > 30) {
+        tc.z = 30;
+    }
+    const int count = 1 << tc.z;
+    tc.x = ((tc.x % count) + count) % count;
+    tc.y = std::clamp(tc.y, 0, count - 1);
+    return tc;
+}
+
+int OnlineTerrainSource::elevationQueryZoom() const
+{
+    return std::clamp(activeZoom_, 0, maxZoom_);
+}
+
+TileCoord OnlineTerrainSource::elevationQueryTile(const TileCoord& coord) const
+{
+    TileCoord tc = spatialCoord(coord);
+    const int zQuery = elevationQueryZoom();
+    if (tc.z > zQuery) {
+        const int shift = tc.z - zQuery;
+        tc.z = zQuery;
+        tc.x >>= shift;
+        tc.y >>= shift;
+    }
+    return tc;
+}
+
+void OnlineTerrainSource::setUrlTemplate(const QString& urlTemplate)
+{
+    const QString trimmed = urlTemplate.trimmed();
+    if (trimmed.isEmpty() || trimmed == urlTemplate_) {
+        return;
+    }
+    urlTemplate_ = trimmed;
+    ++generation_;
+    memoryCache_.clear();
+    inflight_.clear();
+    pendingQueue_.clear();
+    pendingKeys_.clear();
+    failedKeys_.clear();
+    closeCache();
+    bumpLocalEpoch();
+}
+
+void OnlineTerrainSource::setEnabled(bool enabled)
+{
+    if (enabled_ == enabled) {
+        return;
+    }
+    enabled_ = enabled;
+    bumpLocalEpoch();
+}
+
+void OnlineTerrainSource::setOfflineMode(bool offline)
+{
+    offlineMode_ = offline;
+    if (offline) {
+        pendingQueue_.clear();
+        pendingKeys_.clear();
+    }
+}
+
+void OnlineTerrainSource::setMaxZoom(int maxZoom)
+{
+    maxZoom_ = std::clamp(maxZoom, 0, 15);
+    activeZoom_ = std::clamp(activeZoom_, 0, maxZoom_);
+}
+
+void OnlineTerrainSource::setActiveZoom(int z)
+{
+    activeZoom_ = std::clamp(z, 0, maxZoom_);
+}
+
+void OnlineTerrainSource::setMemoryCacheCapacity(int tiles)
+{
+    memoryCache_.setMaxCost(std::max(16, tiles));
+}
+
+void OnlineTerrainSource::setDiskCacheEnabled(bool enabled)
+{
+    if (diskCacheEnabled_ == enabled) {
+        return;
+    }
+    diskCacheEnabled_ = enabled;
+    if (!diskCacheEnabled_) {
+        closeCache();
+    }
+}
+
+void OnlineTerrainSource::setCacheDirectory(const QString& dir)
+{
+    const QString cleaned = dir.trimmed();
+    if (cleaned == cacheDirectory_) {
+        return;
+    }
+    cacheDirectory_ = cleaned;
+    closeCache();
+}
+
+QString OnlineTerrainSource::cacheDirectory() const
+{
+    if (!cacheDirectory_.isEmpty()) {
+        return cacheDirectory_;
+    }
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    return base + QStringLiteral("/terrain");
+}
+
+QString OnlineTerrainSource::cacheFilePath() const
+{
+    const QByteArray hash = QCryptographicHash::hash(urlTemplate_.toUtf8(), QCryptographicHash::Sha1)
+                                .toHex()
+                                .left(12);
+    return cacheDirectory() + QStringLiteral("/terrarium_%1.mbtiles").arg(QString::fromLatin1(hash));
+}
+
+QString OnlineTerrainSource::urlForCoord(const TileCoord& coord) const
+{
+    QString url = urlTemplate_;
+    url.replace(QStringLiteral("{z}"), QString::number(coord.z));
+    url.replace(QStringLiteral("{x}"), QString::number(coord.x));
+    url.replace(QStringLiteral("{y}"), QString::number(coord.y));
+    return url;
+}
+
+bool OnlineTerrainSource::ensureCacheOpen() const
+{
+    if (!diskCacheEnabled_) {
+        return false;
+    }
+    const QString path = cacheFilePath();
+    if (mbtilesCache_.isOpen() && openCachePath_ == path) {
+        return true;
+    }
+    closeCache();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QVariantMap meta;
+    meta.insert(QStringLiteral("name"), QStringLiteral("MapLiteQt Online Terrain"));
+    meta.insert(QStringLiteral("format"), QStringLiteral("png"));
+    meta.insert(QStringLiteral("minzoom"), 0);
+    meta.insert(QStringLiteral("maxzoom"), maxZoom_);
+    if (!mbtilesCache_.openForWrite(path, meta)) {
+        return false;
+    }
+    openCachePath_ = path;
+    return true;
+}
+
+void OnlineTerrainSource::closeCache() const
+{
+    if (mbtilesCache_.isOpen()) {
+        mbtilesCache_.close();
+    }
+    openCachePath_.clear();
+}
+
+void OnlineTerrainSource::prefetchTile(const TileCoord& coord) const
+{
+    if (!enabled_) {
+        return;
+    }
+    const_cast<OnlineTerrainSource*>(this)->requestTile(coord);
+}
+
+void OnlineTerrainSource::storeDecodedTile(const TileCoord& coord, const QImage& img)
+{
+    const quint64 key = tileKey(coord);
+    auto* entry = new CachedTerrainTile;
+    entry->image = img.convertToFormat(QImage::Format_ARGB32);
+    entry->version = ++versionClock_;
+    memoryCache_.insert(key, entry);
+    ++revision_;
+}
+
+void OnlineTerrainSource::requestTile(const TileCoord& coord)
+{
+    if (!enabled_ || coord.z < 0) {
+        return;
+    }
+    TileCoord tc = coord;
+    if (tc.z > maxZoom_) {
+        const int shift = tc.z - maxZoom_;
+        tc.z = maxZoom_;
+        tc.x >>= shift;
+        tc.y >>= shift;
+    }
+    const int count = 1 << tc.z;
+    tc.x = ((tc.x % count) + count) % count;
+    if (tc.y < 0 || tc.y >= count) {
+        return;
+    }
+
+    const quint64 key = tileKey(tc);
+    if (memoryCache_.contains(key)) {
+        return;
+    }
+    if (inflight_.contains(key) || pendingKeys_.contains(key) || failedKeys_.contains(key)) {
+        return;
+    }
+
+    if (ensureCacheOpen() && mbtilesCache_.hasTile(tc)) {
+        QImage img = mbtilesCache_.getRasterTile(tc);
+        if (!img.isNull()) {
+            storeDecodedTile(tc, img);
+            emit tileReady(tc);
+            return;
+        }
+    }
+
+    if (offlineMode_) {
+        return;
+    }
+
+    pendingKeys_.insert(key);
+    pendingQueue_.append(tc);
+    drainPendingQueue();
+}
+
+void OnlineTerrainSource::drainPendingQueue()
+{
+    while (inflight_.size() < maxConcurrent_ && !pendingQueue_.isEmpty()) {
+        const TileCoord tc = pendingQueue_.takeFirst();
+        const quint64 key = tileKey(tc);
+        pendingKeys_.remove(key);
+        if (memoryCache_.contains(key) || inflight_.contains(key)) {
+            continue;
+        }
+        fetchNetwork(tc);
+    }
+}
+
+void OnlineTerrainSource::fetchNetwork(const TileCoord& coord)
+{
+    const quint64 key = tileKey(coord);
+    const QUrl url(urlForCoord(coord));
+    if (!url.isValid()) {
+        failedKeys_.insert(key);
+        return;
+    }
+    QNetworkRequest req(url);
+    req.setRawHeader("User-Agent", "MapLiteQt/0.1 (online terrain)");
+    req.setAttribute(QNetworkRequest::HttpPipeliningAllowedAttribute, true);
+    QNetworkReply* reply = nam_->get(req);
+    reply->setProperty("mlqt_z", coord.z);
+    reply->setProperty("mlqt_x", coord.x);
+    reply->setProperty("mlqt_y", coord.y);
+    reply->setProperty("mlqt_gen", QVariant::fromValue<qulonglong>(generation_));
+    inflight_.insert(key, coord);
+    connect(reply, &QNetworkReply::finished, this, &OnlineTerrainSource::onNetworkFinished);
+}
+
+void OnlineTerrainSource::onNetworkFinished()
+{
+    auto* reply = qobject_cast<QNetworkReply*>(sender());
+    if (!reply) {
+        return;
+    }
+    reply->deleteLater();
+
+    const TileCoord tc{
+        reply->property("mlqt_z").toInt(),
+        reply->property("mlqt_x").toInt(),
+        reply->property("mlqt_y").toInt()
+    };
+    const quint64 key = tileKey(tc);
+    const uint64_t replyGen = reply->property("mlqt_gen").toULongLong();
+    inflight_.remove(key);
+
+    if (replyGen != generation_) {
+        drainPendingQueue();
+        return;
+    }
+
+    if (reply->error() != QNetworkReply::NoError) {
+        failedKeys_.insert(key);
+        emit tileFailed(tc, reply->errorString());
+        drainPendingQueue();
+        return;
+    }
+
+    const QByteArray data = reply->readAll();
+    QImage img = QImage::fromData(data, "PNG");
+    if (img.isNull()) {
+        failedKeys_.insert(key);
+        emit tileFailed(tc, QStringLiteral("Invalid terrain PNG data"));
+        drainPendingQueue();
+        return;
+    }
+
+    storeDecodedTile(tc, img);
+    if (ensureCacheOpen()) {
+        mbtilesCache_.putRawTile(tc, data);
+    }
+    emit tileReady(tc);
+    drainPendingQueue();
+}
+
+const OnlineTerrainSource::CachedTerrainTile* OnlineTerrainSource::cachedTile(int z, int x, int y) const
+{
+    return memoryCache_.object(tileKey(z, x, y));
+}
+
+const QImage* OnlineTerrainSource::cachedImage(int z, int x, int y) const
+{
+    if (const CachedTerrainTile* tile = cachedTile(z, x, y)) {
+        return &tile->image;
+    }
+    return nullptr;
+}
+
+bool OnlineTerrainSource::sampleFromImage(const QImage& img, double fx, double fy, float& outElev) const
+{
+    if (img.isNull() || img.width() <= 0 || img.height() <= 0) {
+        return false;
+    }
+    const QImage* src = &img;
+    QImage converted;
+    if (img.format() != QImage::Format_ARGB32 && img.format() != QImage::Format_RGB32) {
+        converted = img.convertToFormat(QImage::Format_ARGB32);
+        src = &converted;
+    }
+    const double x = fx * (src->width() - 1);
+    const double y = fy * (src->height() - 1);
+    const int x0 = std::clamp(static_cast<int>(std::floor(x)), 0, src->width() - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(y)), 0, src->height() - 1);
+    const int x1 = std::min(x0 + 1, src->width() - 1);
+    const int y1 = std::min(y0 + 1, src->height() - 1);
+    const float tx = static_cast<float>(x - x0);
+    const float ty = static_cast<float>(y - y0);
+    const float v00 = decodeTerrariumPixel(pixelAt(*src, x0, y0));
+    const float v10 = decodeTerrariumPixel(pixelAt(*src, x1, y0));
+    const float v01 = decodeTerrariumPixel(pixelAt(*src, x0, y1));
+    const float v11 = decodeTerrariumPixel(pixelAt(*src, x1, y1));
+    outElev = bilinear(v00, v10, v01, v11, tx, ty);
+    return true;
+}
+
+bool OnlineTerrainSource::globalTileCoordsFromLonLat(double lonDeg, double latDeg, int z,
+                                                     double& gx, double& gy) const
+{
+    lonLatToGlobalTile(lonDeg, latDeg, z, gx, gy);
+    return true;
+}
+
+bool OnlineTerrainSource::sampleAtTileCoords(double gx, double gy, int z, float& outElev) const
+{
+    double x = gx;
+    double y = gy;
+    for (int zz = std::clamp(z, 0, maxZoom_); zz >= 0; --zz, x *= 0.5, y *= 0.5) {
+        const int count = 1 << zz;
+        int tileX = 0;
+        int tileY = 0;
+        double fx = 0.0;
+        double fy = 0.0;
+        splitTileCoord(x, count, tileX, fx, true);
+        splitTileCoord(y, count, tileY, fy, false);
+        if (const QImage* img = cachedImage(zz, tileX, tileY)) {
+            return sampleFromImage(*img, fx, fy, outElev);
+        }
+    }
+    return false;
+}
+
+bool OnlineTerrainSource::sampleElevation(double lonDeg, double latDeg, float& outElev) const
+{
+    outElev = 0.f;
+    if (!enabled_) {
+        return false;
+    }
+    const int z = std::clamp(activeZoom_, 0, maxZoom_);
+    double gx = 0.0;
+    double gy = 0.0;
+    globalTileCoordsFromLonLat(lonDeg, latDeg, z, gx, gy);
+    return sampleAtTileCoords(gx, gy, z, outElev);
+}
+
+bool OnlineTerrainSource::hasElevationForTile(const TileCoord& coord) const
+{
+    if (!enabled_ || coord.z < 0) {
+        return false;
+    }
+    const TileCoord tc = elevationQueryTile(coord);
+    for (int z = tc.z; z >= 0; --z) {
+        const int shift = tc.z - z;
+        const int count = 1 << z;
+        const int x = ((tc.x >> shift) % count + count) % count;
+        if (cachedImage(z, x, tc.y >> shift)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t OnlineTerrainSource::dataVersion(const TileCoord& coord) const
+{
+    if (!enabled_ || coord.z < 0) {
+        return 0;
+    }
+    const TileCoord tc = elevationQueryTile(coord);
+    for (int z = tc.z; z >= 0; --z) {
+        const int shift = tc.z - z;
+        const int count = 1 << z;
+        const int x = ((tc.x >> shift) % count + count) % count;
+        const int y = tc.y >> shift;
+        if (const CachedTerrainTile* tile = cachedTile(z, x, y)) {
+            return tile->version;
+        }
+    }
+    return 0;
+}
+
+uint64_t OnlineTerrainSource::localRevision(const TileCoord& coord) const
+{
+    uint64_t v = localEpoch_;
+    if (coord.z < 0) {
+        v = mixRevision(v, static_cast<uint64_t>(elevationQueryZoom()));
+        return mixRevision(v, dataVersion(coord));
+    }
+    const TileCoord tc = elevationQueryTile(coord);
+    v = mixRevision(v, static_cast<uint64_t>(tc.z));
+    v = mixRevision(v, dataVersion(coord));
+    const int count = 1 << tc.z;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int ny = tc.y + dy;
+        if (ny < 0 || ny >= count) {
+            continue;
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int nx = tc.x + dx;
+            nx = ((nx % count) + count) % count;
+            v = mixRevision(v, dataVersion(TileCoord{tc.z, nx, ny}));
+        }
+    }
+    return v;
+}
+
+bool OnlineTerrainSource::sampleTileGrid(const TileCoord& coord, int n, float* outElev, quint8* outValid) const
+{
+    if (!outElev || n <= 0 || !enabled_) {
+        return false;
+    }
+    const TileCoord tc = spatialCoord(coord);
+    const int zSample = std::min(elevationQueryZoom(), tc.z);
+    const double scale = std::ldexp(1.0, zSample - tc.z);
+    const double denom = (n > 1) ? static_cast<double>(n - 1) : 1.0;
+    // When the query zoom matches the rendered tile, interior samples all live
+    // in the same cached image. Look it up once; right/bottom borders may step
+    // into a neighbor tile and still go through sampleAtTileCoords().
+    const QImage* tileImg = (zSample == tc.z) ? cachedImage(tc.z, tc.x, tc.y) : nullptr;
+    bool any = false;
+    for (int iy = 0; iy < n; ++iy) {
+        const double v = static_cast<double>(iy) / denom;
+        const double gy = (static_cast<double>(tc.y) + v) * scale;
+        for (int ix = 0; ix < n; ++ix) {
+            const double u = static_cast<double>(ix) / denom;
+            const double gx = (static_cast<double>(tc.x) + u) * scale;
+            const int idx = iy * n + ix;
+            float e = 0.f;
+            const bool interior = ix < n - 1 && iy < n - 1;
+            const bool ok = (tileImg && interior) ? sampleFromImage(*tileImg, u, v, e)
+                                                  : sampleAtTileCoords(gx, gy, zSample, e);
+            outElev[idx] = ok ? e : 0.f;
+            if (outValid) {
+                outValid[idx] = ok ? 1 : 0;
+            }
+            any = any || ok;
+        }
+    }
+    return any;
 }
 
 #if defined(MLQT_HAVE_GDAL) && MLQT_HAVE_GDAL

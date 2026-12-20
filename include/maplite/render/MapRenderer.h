@@ -14,6 +14,8 @@
 #include <QString>
 #include <QVector>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <memory>
 
 namespace maplite {
@@ -36,8 +38,24 @@ public:
     bool isReady() const { return ready_; }
 
     void setBaseMapSource(source::XYZTileSource* source) { baseMap_ = source; }
-    void setTerrainSource(std::shared_ptr<source::TerrainSource> terrain) { terrain_ = std::move(terrain); }
-    void setVerticalExaggeration(double v) { verticalExaggeration_ = v; }
+    void setTerrainSource(std::shared_ptr<source::TerrainSource> terrain)
+    {
+        // MapWidget calls this every frame; only bump epoch when the source actually changes.
+        if (terrain_ != terrain) {
+            ++terrainSourceEpoch_;
+            terrain_ = std::move(terrain);
+        }
+    }
+    void setVerticalExaggeration(double v)
+    {
+        if (!std::isfinite(v)) {
+            return;
+        }
+        if (v != verticalExaggeration_) {
+            verticalExaggeration_ = v;
+            ++verticalExaggerationEpoch_;
+        }
+    }
     void setTerrainRenderMode(TerrainRenderMode mode) { terrainMode_ = mode; }
 
     /** When enabled, use cached ancestor/child tiles as previews while target zoom tiles load. */
@@ -170,7 +188,7 @@ private:
     void drawVectors(const Map& map, const MapCamera& camera);
     void drawModels(const Map& map, const MapCamera& camera);
     void initCelestialCatalog();
-    GpuMesh buildGlobeTileMesh(const TileCoord& coord, int segments) const;
+    GpuMesh buildGlobeTileMesh(const TileCoord& coord, int segments, bool applyTerrain = true) const;
     GpuMesh buildPolarCapMesh(bool north, int lonSegs) const;
     GpuMesh buildAtmosphereMesh(int lonSegs, int latSegs, float radius) const;
     void trimGpuCaches();
@@ -220,7 +238,9 @@ private:
 
     source::XYZTileSource* baseMap_ = nullptr;
     std::shared_ptr<source::TerrainSource> terrain_;
+    uint64_t terrainSourceEpoch_ = 1;
     double verticalExaggeration_ = 1.5;
+    uint64_t verticalExaggerationEpoch_ = 1;
     TerrainRenderMode terrainMode_ = TerrainRenderMode::ImageryDrape;
     bool tilePreviewEnabled_ = true;
     int tileFadeDurationMs_ = 250;
@@ -234,13 +254,16 @@ private:
     QVector<ScreenLabel> screenLabels_;
 
     QHash<QString, GpuTexture> textureCache_;
+    QHash<QString, GpuTexture> terrainOverlayCache_;
     QHash<QString, CachedMesh> terrainMeshCache_;
+    QHash<QString, CachedMesh> terrain2DMeshCache_;
     QVector<ModelGpu> models_;
     quint64 useClock_ = 0;
     quint64 frameStartClock_ = 0;
     int tileTextureCacheCapacity_ = 256;
     int globeMeshCacheCapacity_ = 128;
     int terrainMeshCacheCapacity_ = 64;
+    int terrain2DMeshCacheCapacity_ = 256;
 };
 
 } // namespace render

@@ -1,8 +1,16 @@
 #pragma once
 
 #include "maplite/core/Extent.h"
+#include "maplite/core/Types.h"
+#include "maplite/source/MBTilesTileSource.h"
 
+#include <QCache>
+#include <QHash>
 #include <QImage>
+#include <QList>
+#include <QNetworkAccessManager>
+#include <QObject>
+#include <QSet>
 #include <QString>
 #include <cstdint>
 #include <memory>
@@ -20,6 +28,28 @@ public:
     virtual float maxElevation() const = 0;
     virtual bool sampleElevation(double lonDeg, double latDeg, float& outElev) const = 0;
     virtual uint64_t revision() const = 0;
+    /**
+     * Local invalidation version for a rendered XYZ tile.
+     * Defaults to the global revision() for non-tiled sources.
+     * Online sources include the tile, the fallback ancestor actually used,
+     * and immediate neighbors needed for border sampling.
+     */
+    virtual uint64_t localRevision(const TileCoord& /*coord*/) const { return revision(); }
+    /**
+     * True when this tile or a fallback ancestor can provide elevation samples.
+     * Non-tiled sources default to isValid().
+     */
+    virtual bool hasElevationForTile(const TileCoord& /*coord*/) const { return isValid(); }
+    /**
+     * Sample a regular n×n grid covering the XYZ tile (row 0 = north, u/v in [0,1]).
+     * outValid may be null. Returns true if any sample succeeded.
+     */
+    virtual bool sampleTileGrid(const TileCoord& coord, int n, float* outElev,
+                                quint8* outValid = nullptr) const;
+    /** Hint to async/tiled sources that a tile at the given XYZ coord will be needed. */
+    virtual void prefetchTile(const TileCoord& /*coord*/) const {}
+    /** Hint for the active rendering zoom level used during sampling. */
+    virtual void setActiveZoomHint(int /*zoom*/) {}
 };
 
 class AsciiGridTerrainSource : public TerrainSource {
@@ -94,6 +124,113 @@ public:
 
 private:
     float amplitude_ = 800.f;
+};
+
+/**
+ * Global online elevation tile source (AWS Terrarium PNG by default).
+ * Tiles are fetched asynchronously, cached in memory and optionally in MBTiles,
+ * and decoded with bilinear interpolation (falling back to coarser cached ancestors).
+ */
+class OnlineTerrainSource : public QObject, public TerrainSource {
+    Q_OBJECT
+public:
+    explicit OnlineTerrainSource(QObject* parent = nullptr);
+
+    static QString defaultTerrariumUrl();
+
+    void setUrlTemplate(const QString& urlTemplate);
+    QString urlTemplate() const { return urlTemplate_; }
+
+    void setEnabled(bool enabled);
+    bool isEnabled() const { return enabled_; }
+
+    void setOfflineMode(bool offline);
+    bool offlineMode() const { return offlineMode_; }
+
+    void setMaxZoom(int maxZoom);
+    int maxZoom() const { return maxZoom_; }
+
+    void setActiveZoom(int z);
+    int activeZoom() const { return activeZoom_; }
+
+    void setMemoryCacheCapacity(int tiles);
+    void setDiskCacheEnabled(bool enabled);
+    bool diskCacheEnabled() const { return diskCacheEnabled_; }
+
+    void setCacheDirectory(const QString& dir);
+    QString cacheDirectory() const;
+    QString cacheFilePath() const;
+
+    /** Trigger async fetch for the given XYZ tile if not already cached/inflight. */
+    void requestTile(const TileCoord& coord);
+
+    bool isValid() const override { return enabled_; }
+    Extent extentWgs84() const override { return Extent::world4326(); }
+    float minElevation() const override { return -11000.f; }
+    float maxElevation() const override { return 9000.f; }
+    bool sampleElevation(double lonDeg, double latDeg, float& outElev) const override;
+    uint64_t revision() const override { return revision_; }
+    uint64_t localRevision(const TileCoord& coord) const override;
+    bool hasElevationForTile(const TileCoord& coord) const override;
+    bool sampleTileGrid(const TileCoord& coord, int n, float* outElev,
+                        quint8* outValid = nullptr) const override;
+    void prefetchTile(const TileCoord& coord) const override;
+    void setActiveZoomHint(int zoom) override { setActiveZoom(zoom); }
+
+signals:
+    void tileReady(maplite::TileCoord coord);
+    void tileFailed(maplite::TileCoord coord, QString error);
+
+private slots:
+    void onNetworkFinished();
+
+private:
+    static quint64 tileKey(int z, int x, int y);
+    static quint64 tileKey(const TileCoord& coord);
+    struct CachedTerrainTile {
+        QImage image;
+        uint64_t version = 0;
+    };
+
+    TileCoord clampCoord(const TileCoord& coord) const;
+    TileCoord spatialCoord(const TileCoord& coord) const;
+    int elevationQueryZoom() const;
+    TileCoord elevationQueryTile(const TileCoord& coord) const;
+    QString urlForCoord(const TileCoord& coord) const;
+    bool ensureCacheOpen() const;
+    void closeCache() const;
+    void drainPendingQueue();
+    void fetchNetwork(const TileCoord& coord);
+    void storeDecodedTile(const TileCoord& coord, const QImage& img);
+    void bumpLocalEpoch();
+    uint64_t dataVersion(const TileCoord& coord) const;
+    const CachedTerrainTile* cachedTile(int z, int x, int y) const;
+    const QImage* cachedImage(int z, int x, int y) const;
+    bool sampleFromImage(const QImage& img, double fx, double fy, float& outElev) const;
+    bool sampleAtTileCoords(double gx, double gy, int z, float& outElev) const;
+    bool globalTileCoordsFromLonLat(double lonDeg, double latDeg, int z,
+                                    double& gx, double& gy) const;
+
+    QString urlTemplate_;
+    bool enabled_ = true;
+    bool offlineMode_ = false;
+    bool diskCacheEnabled_ = true;
+    int maxZoom_ = 12;
+    int activeZoom_ = 4;
+    int maxConcurrent_ = 6;
+    QString cacheDirectory_;
+    mutable MBTilesTileSource mbtilesCache_;
+    mutable QString openCachePath_;
+    mutable QCache<quint64, CachedTerrainTile> memoryCache_;
+    QNetworkAccessManager* nam_ = nullptr;
+    QHash<quint64, TileCoord> inflight_;
+    QList<TileCoord> pendingQueue_;
+    QSet<quint64> pendingKeys_;
+    QSet<quint64> failedKeys_;
+    uint64_t revision_ = 1;
+    uint64_t generation_ = 0;
+    uint64_t localEpoch_ = 1;
+    uint64_t versionClock_ = 1;
 };
 
 #if defined(MLQT_HAVE_GDAL) && MLQT_HAVE_GDAL

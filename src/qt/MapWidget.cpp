@@ -81,6 +81,9 @@ MapWidget::MapWidget(QWidget* parent)
 
     animTimer_.setInterval(16);
     connect(&animTimer_, &QTimer::timeout, this, &MapWidget::onAnimationTick);
+    terrainRepaintTimer_.setSingleShot(true);
+    terrainRepaintTimer_.setInterval(60);
+    connect(&terrainRepaintTimer_, &QTimer::timeout, this, QOverload<>::of(&MapWidget::update));
     lastEffectivePixelRatio_ = effectivePixelRatio();
     applyDisplayOptions();
 }
@@ -698,10 +701,84 @@ bool MapWidget::loadTerrainFile(const QString& path)
     }
     layer->setTerrainSource(terrain_);
     layer->setVerticalExaggeration(verticalExaggeration_);
+    onlineTerrainEnabled_ = false;
+    if (onlineTerrain_) {
+        onlineTerrain_->setEnabled(false);
+    }
     renderer_.setTerrainSource(terrain_);
     emit terrainLoaded(path);
+    emit onlineTerrainChanged(false);
     update();
     return true;
+}
+
+bool MapWidget::onlineTerrainEnabled() const
+{
+    return onlineTerrainEnabled_;
+}
+
+void MapWidget::setOnlineTerrainEnabled(bool enabled)
+{
+    if (onlineTerrainEnabled_ == enabled) {
+        return;
+    }
+    onlineTerrainEnabled_ = enabled;
+    if (enabled) {
+        if (!onlineTerrain_) {
+            onlineTerrain_ = std::make_shared<source::OnlineTerrainSource>();
+            connect(onlineTerrain_.get(), &source::OnlineTerrainSource::tileReady, this,
+                    [this](const TileCoord&) {
+                        if (!terrainRepaintTimer_.isActive()) {
+                            terrainRepaintTimer_.start();
+                        }
+                    });
+        }
+        onlineTerrain_->setEnabled(true);
+        terrain_ = onlineTerrain_;
+        auto layer = map_->terrainLayer();
+        if (!layer) {
+            layer = std::make_shared<layer::TerrainLayer>();
+            layer->setId(QStringLiteral("terrain"));
+            layer->setName(QStringLiteral("Online Terrain (Global)"));
+            layer->setZIndex(5);
+            map_->addLayer(layer);
+        } else {
+            layer->setName(QStringLiteral("Online Terrain (Global)"));
+        }
+        layer->setTerrainSource(terrain_);
+        layer->setVerticalExaggeration(verticalExaggeration_);
+        renderer_.setTerrainSource(terrain_);
+    } else {
+        if (onlineTerrain_) {
+            onlineTerrain_->setEnabled(false);
+        }
+        if (terrain_ == onlineTerrain_) {
+            terrain_.reset();
+            renderer_.setTerrainSource(nullptr);
+            if (auto layer = map_->terrainLayer()) {
+                layer->setTerrainSource(nullptr);
+            }
+        }
+    }
+    emit onlineTerrainChanged(enabled);
+    update();
+}
+
+void MapWidget::setOnlineTerrainUrlTemplate(const QString& urlTemplate)
+{
+    if (!onlineTerrain_) {
+        onlineTerrain_ = std::make_shared<source::OnlineTerrainSource>();
+        connect(onlineTerrain_.get(), &source::OnlineTerrainSource::tileReady, this,
+                [this](const TileCoord&) {
+                    if (!terrainRepaintTimer_.isActive()) {
+                        terrainRepaintTimer_.start();
+                    }
+                });
+    }
+    onlineTerrain_->setUrlTemplate(urlTemplate);
+    if (onlineTerrainEnabled_) {
+        update();
+    }
 }
 
 bool MapWidget::loadModelFile(const QString& path, double lon, double lat)

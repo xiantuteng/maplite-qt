@@ -49,6 +49,7 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec2 aUV;
 uniform mat4 uMVP;
+uniform vec4 uUvRect;
 out vec3 vN;
 out vec2 vUV;
 out float vElev;
@@ -56,7 +57,7 @@ out float vDist;
 out float vScreenY;
 void main(){
   vN = aNormal;
-  vUV = aUV;
+  vUV = uUvRect.xy + aUV * uUvRect.zw;
   vElev = aPos.z;
   vDist = length(aPos.xy);
   vec4 clip = uMVP * vec4(aPos, 1.0);
@@ -90,7 +91,7 @@ void main(){
   if (uMode == 1) color = hypo * ndl;
   else if (uMode == 2) color = vec3(ndl);
   else color = tex.rgb * ndl;
-  float alpha = uOpacity;
+  float alpha = uOpacity * (uMode == 0 ? tex.a : 1.0);
   if (uFogEnabled == 1) {
     // Purely horizontal Amap-style horizon haze line driven by tilt angle.
     float fogT = smoothstep(uFogStartY, uHorizonY, vScreenY);
@@ -184,16 +185,26 @@ uniform vec4 uUvRect;
 uniform vec3 uLightDir;
 uniform vec3 uEye;
 uniform float uOpacity;
+uniform int uHasTerrain;
 void main(){
   vec3 n = normalize(vN);
   vec3 l = normalize(uLightDir);
   vec3 v = normalize(uEye - vPos);
   float ndl = max(dot(n, l), 0.0);
-  float light = 0.68 + 0.32 * ndl;
   float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
   vec2 uv = uUvRect.xy + vUV * uUvRect.zw;
   vec3 tex = texture(uTex, uv).rgb;
-  vec3 col = tex * light + vec3(0.28, 0.56, 0.98) * rim * 0.35;
+  vec3 col;
+  if (uHasTerrain == 1) {
+    float hillshade = 0.38 + 0.72 * ndl;
+    vec3 shadeTint = mix(vec3(0.82, 0.89, 1.03), vec3(1.04, 1.02, 0.97), ndl);
+    float slope = 1.0 - max(dot(n, normalize(vPos)), 0.0);
+    float ao = 1.0 - clamp(slope * 0.70, 0.0, 0.34);
+    col = tex * hillshade * shadeTint * ao + vec3(0.28, 0.56, 0.98) * rim * 0.35;
+  } else {
+    float light = 0.68 + 0.32 * ndl;
+    col = tex * light + vec3(0.28, 0.56, 0.98) * rim * 0.35;
+  }
   FragColor = vec4(col, uOpacity);
 }
 )";
@@ -395,6 +406,10 @@ void MapRenderer::release()
         destroyTexture(it.value());
     }
     textureCache_.clear();
+    for (auto it = terrainOverlayCache_.begin(); it != terrainOverlayCache_.end(); ++it) {
+        destroyTexture(it.value());
+    }
+    terrainOverlayCache_.clear();
     for (auto it = terrainMeshCache_.begin(); it != terrainMeshCache_.end(); ++it) {
         destroyMesh(it->mesh);
     }
@@ -403,6 +418,10 @@ void MapRenderer::release()
         destroyMesh(it->mesh);
     }
     globeMeshCache_.clear();
+    for (auto it = terrain2DMeshCache_.begin(); it != terrain2DMeshCache_.end(); ++it) {
+        destroyMesh(it->mesh);
+    }
+    terrain2DMeshCache_.clear();
     destroyMesh(atmosphereMesh_);
     destroyMesh(northCapMesh_);
     destroyMesh(southCapMesh_);
@@ -583,6 +602,14 @@ void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, con
         sl.text = l.text;
         sl.zoom = tc.z;
         sl.priority = priority;
+        sl.fontSize = l.fontSize;
+        sl.fontWeight = l.fontWeight;
+        sl.textColor = l.textColor;
+        sl.haloColor = l.haloColor;
+        sl.haloWidth = l.haloWidth;
+        sl.layerOrder = l.layerOrder;
+        sl.sortKey = l.sortKey;
+        sl.hasCustomStyle = l.hasCustomStyle;
         screenLabels_.append(sl);
     }
 }
@@ -1237,7 +1264,8 @@ QString MapRenderer::pickCelestialObject(double sx, double sy, const QSize& view
     return bestId;
 }
 
-MapRenderer::GpuMesh MapRenderer::buildGlobeTileMesh(const TileCoord& coord, int segments) const
+MapRenderer::GpuMesh MapRenderer::buildGlobeTileMesh(const TileCoord& coord, int segments,
+                                                     bool applyTerrain) const
 {
     GpuMesh mesh;
     if (!gl_) {
@@ -1252,35 +1280,81 @@ MapRenderer::GpuMesh MapRenderer::buildGlobeTileMesh(const TileCoord& coord, int
     verts.reserve((n + 1) * (n + 1) * 8);
     indices.reserve(n * n * 6);
 
+    const int stride = n + 1;
+    QVector<QVector3D> positions(stride * stride);
+    QVector<QVector3D> radialNormals(stride * stride);
+    bool anyElevation = false;
+
+    QVector<float> gridElev;
+    QVector<quint8> gridValid;
+    const bool sampleTerrain = applyTerrain && terrain_ && terrain_->isValid()
+        && terrain_->hasElevationForTile(coord);
+    if (sampleTerrain) {
+        gridElev.resize(stride * stride);
+        gridValid.resize(stride * stride);
+        terrain_->sampleTileGrid(coord, stride, gridElev.data(), gridValid.data());
+    }
+
     for (int iy = 0; iy <= n; ++iy) {
         const double ty = static_cast<double>(iy) / n;
         // ty=0 is top (north, maxY), ty=1 is bottom (south, minY)
         const double yMerc = te.maxY + (te.minY - te.maxY) * ty;
         const double latDeg = mercatorYToLatDeg(yMerc);
-        const float v = static_cast<float>(1.0 - ty);
         for (int ix = 0; ix <= n; ++ix) {
             const double tx = static_cast<double>(ix) / n;
             const double xMerc = te.minX + (te.maxX - te.minX) * tx;
             const double lonDeg = (xMerc / proj::kHalfWorld3857) * 180.0;
-            const float u = static_cast<float>(tx);
 
             double radius = 1.0;
-            if (terrain_ && terrain_->isValid()) {
-                float elev = 0.f;
-                if (terrain_->sampleElevation(lonDeg, latDeg, elev)) {
-                    radius += (static_cast<double>(elev) * verticalExaggeration_)
+            if (sampleTerrain) {
+                const int idxSample = iy * stride + ix;
+                if (gridValid[idxSample]) {
+                    const double disp = (static_cast<double>(gridElev[idxSample]) * verticalExaggeration_)
                         / proj::kEarthRadius;
+                    radius += disp;
+                    if (std::abs(disp) > 1e-8) {
+                        anyElevation = true;
+                    }
                 }
             }
-            const QVector3D normal = spherePointFromLonLat(lonDeg, latDeg, 1.0);
-            const QVector3D pos = normal * static_cast<float>(radius);
+            const QVector3D rNormal = spherePointFromLonLat(lonDeg, latDeg, 1.0);
+            const int idx = iy * stride + ix;
+            radialNormals[idx] = rNormal;
+            positions[idx] = rNormal * static_cast<float>(radius);
+        }
+    }
+
+    for (int iy = 0; iy <= n; ++iy) {
+        const double ty = static_cast<double>(iy) / n;
+        const float v = static_cast<float>(1.0 - ty);
+        for (int ix = 0; ix <= n; ++ix) {
+            const double tx = static_cast<double>(ix) / n;
+            const float u = static_cast<float>(tx);
+            const int idx = iy * stride + ix;
+            const QVector3D& pos = positions[idx];
+            QVector3D normal = radialNormals[idx];
+            if (anyElevation) {
+                const QVector3D& pL = positions[iy * stride + std::max(ix - 1, 0)];
+                const QVector3D& pR = positions[iy * stride + std::min(ix + 1, n)];
+                const QVector3D& pU = positions[std::max(iy - 1, 0) * stride + ix];
+                const QVector3D& pD = positions[std::min(iy + 1, n) * stride + ix];
+                const QVector3D tEast = pR - pL;
+                const QVector3D tSouth = pD - pU;
+                QVector3D nCalc = QVector3D::crossProduct(tSouth, tEast);
+                if (nCalc.lengthSquared() > 1e-16f) {
+                    nCalc.normalize();
+                    if (QVector3D::dotProduct(nCalc, radialNormals[idx]) < 0.0f) {
+                        nCalc = -nCalc;
+                    }
+                    normal = nCalc;
+                }
+            }
             verts << pos.x() << pos.y() << pos.z()
                   << normal.x() << normal.y() << normal.z()
                   << u << v;
         }
     }
 
-    const int stride = n + 1;
     for (int iy = 0; iy < n; ++iy) {
         for (int ix = 0; ix < n; ++ix) {
             const uint32_t a = static_cast<uint32_t>(iy * stride + ix);
@@ -1410,11 +1484,21 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         baseMap_->setFocusTile(z, centerTileX, centerTileY);
     }
 
-    const int segments = (z <= 1) ? 48
-        : ((z == 2) ? 36
-        : ((z == 3) ? 24
-        : ((z == 4) ? 16
-        : ((z <= 7) ? 10 : ((z <= 14) ? 4 : 2)))));
+    const bool hasTerrain = terrain_ && terrain_->isValid() && view->pitch() > 10.0;
+    if (hasTerrain) {
+        terrain_->setActiveZoomHint(z);
+    }
+    const int segments = hasTerrain
+        ? ((z <= 1) ? 48
+            : ((z == 2) ? 36
+            : ((z == 3) ? 28
+            : ((z == 4) ? 20
+            : ((z <= 7) ? 16 : ((z <= 14) ? 12 : 8))))))
+        : ((z <= 1) ? 48
+            : ((z == 2) ? 36
+            : ((z == 3) ? 24
+            : ((z == 4) ? 16
+            : ((z <= 7) ? 10 : ((z <= 14) ? 4 : 2))))));
 
     gl_->glEnable(GL_DEPTH_TEST);
     gl_->glEnable(GL_CULL_FACE);
@@ -1422,22 +1506,38 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
     gl_->glUseProgram(progGlobe_);
     gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progGlobe_, "uMVP"), 1, GL_FALSE,
                             mvp.constData());
-    const QVector3D lightDir = (eye + up * 1.5f + east * 0.8f).normalized();
+    const QVector3D lightDir = hasTerrain
+        ? (eye * 0.55f + up * 0.72f - east * 0.88f).normalized()
+        : (eye + up * 1.5f + east * 0.8f).normalized();
     gl_->glUniform3f(gl_->glGetUniformLocation(progGlobe_, "uLightDir"),
                      lightDir.x(), lightDir.y(), lightDir.z());
     gl_->glUniform3f(gl_->glGetUniformLocation(progGlobe_, "uEye"), eye.x(), eye.y(), eye.z());
+    gl_->glUniform1i(gl_->glGetUniformLocation(progGlobe_, "uHasTerrain"), hasTerrain ? 1 : 0);
     const GLint locOpacity = gl_->glGetUniformLocation(progGlobe_, "uOpacity");
     const GLint locUvRect = gl_->glGetUniformLocation(progGlobe_, "uUvRect");
     gl_->glUniform1i(gl_->glGetUniformLocation(progGlobe_, "uTex"), 0);
     gl_->glUniform1f(locOpacity, 1.f);
     gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
 
-    auto getGlobeMesh = [&](const TileCoord& tc, int segs) -> const GpuMesh* {
-        const QString mKey = QStringLiteral("g/%1/%2/%3/%4").arg(tc.z).arg(tc.x).arg(tc.y).arg(segs);
+    auto getGlobeMesh = [&](const TileCoord& tc, int segs, bool applyTerrain) -> const GpuMesh* {
+        applyTerrain = applyTerrain && hasTerrain;
+        if (applyTerrain) {
+            terrain_->prefetchTile(tc);
+        }
+        const uint64_t localRev = applyTerrain ? terrain_->localRevision(tc) : 0;
+        const QString mKey = QStringLiteral("g/%1/%2/%3/%4/%5/%6/%7/%8")
+                                 .arg(tc.z)
+                                 .arg(tc.x)
+                                 .arg(tc.y)
+                                 .arg(segs)
+                                 .arg(applyTerrain ? 1 : 0)
+                                 .arg(localRev)
+                                 .arg(applyTerrain ? verticalExaggerationEpoch_ : 0)
+                                 .arg(applyTerrain ? terrainSourceEpoch_ : 0);
         auto it = globeMeshCache_.find(mKey);
         if (it == globeMeshCache_.end()) {
             CachedMesh entry;
-            entry.mesh = buildGlobeTileMesh(tc, segs);
+            entry.mesh = buildGlobeTileMesh(tc, segs, applyTerrain);
             entry.lastUsed = ++useClock_;
             it = globeMeshCache_.insert(mKey, entry);
         } else {
@@ -1502,7 +1602,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                         QStringLiteral("%1/%2/%3").arg(cc.z).arg(cc.x).arg(cc.y);
                     auto cit = textureCache_.find(cKey);
                     if (cit != textureCache_.end() && !cit->isPlaceholder) {
-                        if (const GpuMesh* childMesh = getGlobeMesh(cc, childSegs)) {
+                        if (const GpuMesh* childMesh = getGlobeMesh(cc, childSegs, true)) {
                             cit->lastUsed = ++useClock_;
                             drawGlobeMesh(*childMesh, cit->id, 0.f, 0.f, 1.f, 1.f, 1.f);
                             ++hitCount;
@@ -1574,8 +1674,9 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         return (it != textureCache_.end()) ? &it.value() : nullptr;
     };
 
-    auto drawGlobePatch = [&](const TileCoord& tc, double dist2, int segs, bool usePreview) {
-        const GpuMesh* mesh = getGlobeMesh(tc, segs);
+    auto drawGlobePatch = [&](const TileCoord& tc, double dist2, int segs, bool usePreview,
+                              bool applyTerrain = true) {
+        const GpuMesh* mesh = getGlobeMesh(tc, segs, applyTerrain);
         if (!mesh) {
             return;
         }
@@ -1645,18 +1746,18 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         }
     } else {
         // Base global sphere shell at z=2 so the horizon/back of the Earth is always solid.
+        // Keep the shell smooth and write no depth so coarse z=2 geometry can never poke
+        // through or occlude the displaced high-detail terrain patches drawn next.
+        gl_->glDepthMask(GL_FALSE);
         for (int x = 0; x < 4; ++x) {
             for (int y = 0; y < 4; ++y) {
-                drawGlobePatch(TileCoord{2, x, y}, 1e5, 36, false);
+                drawGlobePatch(TileCoord{2, x, y}, 1e5, 36, false, false);
             }
         }
-        // Higher-detail patches around view center.
-        // Disable depth writes and apply negative polygon offset to completely eliminate
-        // Z-fighting / flickering against the z=2 base shell and overlapping preview layers.
+        // Higher-detail patches around view center draped onto the exact terrain surface
+        // with full depth writes so near peaks correctly occlude far valleys.
+        gl_->glDepthMask(GL_TRUE);
         gl_->glDepthFunc(GL_LEQUAL);
-        gl_->glDepthMask(GL_FALSE);
-        gl_->glEnable(GL_POLYGON_OFFSET_FILL);
-        gl_->glPolygonOffset(-2.0f, -2.0f);
         const int cxi = static_cast<int>(std::floor(centerTileX));
         const int cyi = static_cast<int>(std::floor(centerTileY));
         const int halfSpan = (z >= 10) ? 5 : 4;
@@ -1679,10 +1780,8 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         std::sort(items.begin(), items.end(),
                   [](const PatchItem& a, const PatchItem& b) { return a.dist2 < b.dist2; });
         for (const PatchItem& it : items) {
-            drawGlobePatch(it.coord, it.dist2, segments, true);
+            drawGlobePatch(it.coord, it.dist2, segments, true, true);
         }
-        gl_->glDisable(GL_POLYGON_OFFSET_FILL);
-        gl_->glDepthMask(GL_TRUE);
         gl_->glDepthFunc(GL_LESS);
     }
 
@@ -1886,13 +1985,33 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     std::sort(tiles.begin(), tiles.end(),
               [](const PrioritizedTile& a, const PrioritizedTile& b) { return a.dist2 < b.dist2; });
 
+    const bool useTerrainRelief = terrain_ && terrain_->isValid() && pitchDeg > 10.0;
+    if (useTerrainRelief) {
+        terrain_->setActiveZoomHint(z);
+    }
+
     const QMatrix4x4 mvp = camera.viewProjection();
-    gl_->glDisable(GL_DEPTH_TEST);
+    if (useTerrainRelief) {
+        gl_->glEnable(GL_DEPTH_TEST);
+        gl_->glDepthFunc(GL_LEQUAL);
+        gl_->glDepthMask(GL_TRUE);
+        // Skirts are visible from both sides; keep them unculled in 2D.
+        gl_->glDisable(GL_CULL_FACE);
+    } else {
+        gl_->glDisable(GL_DEPTH_TEST);
+    }
     gl_->glUseProgram(progTerrain_);
-    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progTerrain_, "uMVP"), 1, GL_FALSE,
-                            mvp.constData());
+    const GLint locMVP = gl_->glGetUniformLocation(progTerrain_, "uMVP");
+    const GLint locUvRect = gl_->glGetUniformLocation(progTerrain_, "uUvRect");
+    gl_->glUniformMatrix4fv(locMVP, 1, GL_FALSE, mvp.constData());
+    gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uMode"), 0);
-    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), 0.4f, 0.3f, 0.85f);
+    if (useTerrainRelief) {
+        // NW cartographic sun for clear terrain relief lighting
+        gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), -0.45f, 0.45f, 0.77f);
+    } else {
+        gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), 0.4f, 0.3f, 0.85f);
+    }
     const GLint locOpacity = gl_->glGetUniformLocation(progTerrain_, "uOpacity");
     gl_->glUniform1f(locOpacity, 1.f);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uTex"), 0);
@@ -1907,14 +2026,391 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyTop"), 0.56f, 0.71f, 0.89f);
     gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyBottom"), 0.91f, 0.95f, 0.99f);
 
+    const auto buildTerrain2DMesh = [&](const TileCoord& tc, const Extent& te,
+                                        double cx, double cy, int segs) -> GpuMesh {
+        const int kSegs = std::max(2, segs);
+        const int kStride = kSegs + 1;
+        QVector<float> elev(kStride * kStride, 0.f);
+        QVector<quint8> valid(kStride * kStride, 0);
+        terrain_->sampleTileGrid(tc, kStride, elev.data(), valid.data());
+
+        // Keep edge continuity when a neighbor sample is missing: fill from the
+        // 8-neighborhood, iterate until stable, then fall back to the nearest
+        // valid sample / tile mean so no vertex drops to 0 when the tile has data.
+        {
+            const QVector<float> origElev = elev;
+            const QVector<quint8> origValid = valid;
+            const int nb[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1},
+                                  {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+            bool changed = true;
+            int guard = 0;
+            const int maxPasses = kStride * kStride;
+            while (changed && guard++ < maxPasses) {
+                changed = false;
+                QVector<float> filledElev = elev;
+                QVector<quint8> filledValid = valid;
+                for (int iy = 0; iy < kStride; ++iy) {
+                    for (int ix = 0; ix < kStride; ++ix) {
+                        const int idx = iy * kStride + ix;
+                        if (valid[idx]) {
+                            continue;
+                        }
+                        float sum = 0.f;
+                        int count = 0;
+                        for (const auto& d : nb) {
+                            const int nx = ix + d[0];
+                            const int ny = iy + d[1];
+                            if (nx < 0 || ny < 0 || nx >= kStride || ny >= kStride) {
+                                continue;
+                            }
+                            const int nidx = ny * kStride + nx;
+                            if (valid[nidx]) {
+                                sum += elev[nidx];
+                                ++count;
+                            }
+                        }
+                        if (count > 0) {
+                            filledElev[idx] = sum / static_cast<float>(count);
+                            filledValid[idx] = 1;
+                            changed = true;
+                        }
+                    }
+                }
+                elev.swap(filledElev);
+                valid.swap(filledValid);
+            }
+
+            float validSum = 0.f;
+            int validCount = 0;
+            for (int i = 0; i < origElev.size(); ++i) {
+                if (origValid[i]) {
+                    validSum += origElev[i];
+                    ++validCount;
+                }
+            }
+            const float tileMean = (validCount > 0)
+                ? (validSum / static_cast<float>(validCount))
+                : 0.f;
+            for (int iy = 0; iy < kStride; ++iy) {
+                for (int ix = 0; ix < kStride; ++ix) {
+                    const int idx = iy * kStride + ix;
+                    if (valid[idx]) {
+                        continue;
+                    }
+                    int bestDist2 = std::numeric_limits<int>::max();
+                    float nearest = tileMean;
+                    bool found = false;
+                    for (int jy = 0; jy < kStride; ++jy) {
+                        for (int jx = 0; jx < kStride; ++jx) {
+                            const int jidx = jy * kStride + jx;
+                            if (!origValid[jidx]) {
+                                continue;
+                            }
+                            const int dx = jx - ix;
+                            const int dy = jy - iy;
+                            const int dist2 = dx * dx + dy * dy;
+                            if (dist2 < bestDist2) {
+                                bestDist2 = dist2;
+                                nearest = origElev[jidx];
+                                found = true;
+                            }
+                        }
+                    }
+                    if (found || validCount > 0) {
+                        elev[idx] = nearest;
+                        valid[idx] = 1;
+                    }
+                }
+            }
+        }
+
+        const double centerLatDeg = mercatorYToLatDeg(0.5 * (te.minY + te.maxY));
+        const double cosLat = std::max(0.15, std::cos(qDegreesToRadians(centerLatDeg)));
+        const double cellMetersX =
+            std::max(1.0, (te.width() * cosLat) / static_cast<double>(kSegs));
+        const double cellMetersY =
+            std::max(1.0, (te.height() * cosLat) / static_cast<double>(kSegs));
+        const double ve = std::max(0.5, verticalExaggeration_);
+        const double spanX = te.maxX - te.minX;
+        const double spanY = te.maxY - te.minY;
+        double minElev = std::numeric_limits<double>::infinity();
+        double maxElev = -std::numeric_limits<double>::infinity();
+        double minEdgeElev = minElev;
+        double maxEdgeElev = maxElev;
+        for (int iy = 0; iy < kStride; ++iy) {
+            for (int ix = 0; ix < kStride; ++ix) {
+                const int idx = iy * kStride + ix;
+                if (!valid[idx]) {
+                    continue;
+                }
+                const double e = static_cast<double>(elev[idx]);
+                minElev = std::min(minElev, e);
+                maxElev = std::max(maxElev, e);
+                if (ix == 0 || iy == 0 || ix == kSegs || iy == kSegs) {
+                    minEdgeElev = std::min(minEdgeElev, e);
+                    maxEdgeElev = std::max(maxEdgeElev, e);
+                }
+            }
+        }
+        if (!std::isfinite(minElev) || !std::isfinite(maxElev)) {
+            minElev = 0.0;
+            maxElev = 0.0;
+            minEdgeElev = 0.0;
+            maxEdgeElev = 0.0;
+        }
+        const double baseSkirt = std::clamp(te.height() * 0.02, 50.0, 5000.0);
+        const double edgeRelief = std::max(0.0, maxEdgeElev - minEdgeElev);
+        const double absRelief = std::max(std::abs(minElev), std::abs(maxElev));
+        double skirt = std::max(baseSkirt * ve, std::max(edgeRelief, absRelief) * ve);
+        skirt = std::max(skirt, std::max(0.0, maxElev) * ve + baseSkirt);
+        skirt = std::clamp(skirt, 50.0, 2.0e6);
+        const float skirtDepth = static_cast<float>(skirt);
+        const float skirtFloor =
+            static_cast<float>(std::min(minElev * ve, 0.0) - baseSkirt);
+
+        QVector<float> verts;
+        verts.reserve((kStride * kStride + 4 * kStride) * 8);
+        QVector<unsigned int> indices;
+        indices.reserve(kSegs * kSegs * 6 + 4 * kSegs * 6);
+
+        for (int iy = 0; iy < kStride; ++iy) {
+            const double t = static_cast<double>(iy) / static_cast<double>(kSegs);
+            const double sy = (iy == 0) ? te.maxY : ((iy == kSegs) ? te.minY : (te.maxY - t * spanY));
+            const int iyU = std::max(iy - 1, 0);
+            const int iyD = std::min(iy + 1, kSegs);
+            const double spanIdxY = static_cast<double>(iyD - iyU);
+            const float uvV = static_cast<float>(1.0 - t);
+            for (int ix = 0; ix < kStride; ++ix) {
+                const double u = static_cast<double>(ix) / static_cast<double>(kSegs);
+                const double sx = (ix == 0) ? te.minX : ((ix == kSegs) ? te.maxX : (te.minX + u * spanX));
+                const int idx = iy * kStride + ix;
+                const double eVal = valid[idx] ? (static_cast<double>(elev[idx]) * ve) : 0.0;
+
+                float px = static_cast<float>(sx - cx);
+                float py = static_cast<float>(sy - cy);
+                if (isReprojected) {
+                    const Coordinate dst =
+                        proj::transform(Coordinate(sx, sy), mercProj, viewProj);
+                    if (!dst.isFinite()) {
+                        return {};
+                    }
+                    px = static_cast<float>(dst.x - cx);
+                    py = static_cast<float>(dst.y - cy);
+                }
+
+                const int ixL = std::max(ix - 1, 0);
+                const int ixR = std::min(ix + 1, kSegs);
+                const double spanIdxX = static_cast<double>(ixR - ixL);
+                const double eL = valid[iy * kStride + ixL] ? elev[iy * kStride + ixL] : elev[idx];
+                const double eR = valid[iy * kStride + ixR] ? elev[iy * kStride + ixR] : elev[idx];
+                const double eU = valid[iyU * kStride + ix] ? elev[iyU * kStride + ix] : elev[idx];
+                const double eD = valid[iyD * kStride + ix] ? elev[iyD * kStride + ix] : elev[idx];
+
+                const double dzdx = ((eR - eL) * ve) / (spanIdxX * cellMetersX);
+                const double dzdy = ((eU - eD) * ve) / (spanIdxY * cellMetersY);
+                double nx = -dzdx;
+                double ny = -dzdy;
+                double nz = 1.0;
+                const double invLen = 1.0 / std::sqrt(nx * nx + ny * ny + nz * nz);
+                nx *= invLen;
+                ny *= invLen;
+                nz *= invLen;
+
+                verts.append(px);
+                verts.append(py);
+                verts.append(static_cast<float>(eVal));
+                verts.append(static_cast<float>(nx));
+                verts.append(static_cast<float>(ny));
+                verts.append(static_cast<float>(nz));
+                verts.append(static_cast<float>(u));
+                verts.append(uvV);
+            }
+        }
+
+        for (int iy = 0; iy < kSegs; ++iy) {
+            for (int ix = 0; ix < kSegs; ++ix) {
+                const unsigned int i0 = static_cast<unsigned int>(iy * kStride + ix);
+                const unsigned int i1 = i0 + 1;
+                const unsigned int i2 = i0 + static_cast<unsigned int>(kStride);
+                const unsigned int i3 = i2 + 1;
+                // Winding order matching CCW upward normal (+Z)
+                indices.append(i0);
+                indices.append(i2);
+                indices.append(i1);
+                indices.append(i1);
+                indices.append(i2);
+                indices.append(i3);
+            }
+        }
+
+        auto appendSkirtVertex = [&](int gridIdx) {
+            const int src = gridIdx * 8;
+            verts.append(verts[src + 0]);
+            verts.append(verts[src + 1]);
+            verts.append(std::min(verts[src + 2] - skirtDepth, skirtFloor));
+            verts.append(verts[src + 3]);
+            verts.append(verts[src + 4]);
+            verts.append(verts[src + 5]);
+            verts.append(verts[src + 6]);
+            verts.append(verts[src + 7]);
+        };
+        auto addSkirt = [&](const QVector<int>& edge, bool reverse) {
+            const unsigned int base = static_cast<unsigned int>(verts.size() / 8);
+            for (int idx : edge) {
+                appendSkirtVertex(idx);
+            }
+            for (int k = 0; k + 1 < edge.size(); ++k) {
+                const unsigned int t0 = static_cast<unsigned int>(edge[k]);
+                const unsigned int t1 = static_cast<unsigned int>(edge[k + 1]);
+                const unsigned int b0 = base + static_cast<unsigned int>(k);
+                const unsigned int b1 = b0 + 1;
+                if (!reverse) {
+                    indices.append(t0);
+                    indices.append(b0);
+                    indices.append(t1);
+                    indices.append(t1);
+                    indices.append(b0);
+                    indices.append(b1);
+                } else {
+                    indices.append(t0);
+                    indices.append(t1);
+                    indices.append(b0);
+                    indices.append(t1);
+                    indices.append(b1);
+                    indices.append(b0);
+                }
+            }
+        };
+        QVector<int> northEdge, southEdge, westEdge, eastEdge;
+        northEdge.reserve(kStride);
+        southEdge.reserve(kStride);
+        westEdge.reserve(kStride);
+        eastEdge.reserve(kStride);
+        for (int i = 0; i < kStride; ++i) {
+            northEdge.append(i);
+            southEdge.append(kSegs * kStride + i);
+            westEdge.append(i * kStride);
+            eastEdge.append(i * kStride + kSegs);
+        }
+        // Reverse N/E so every skirt winds CCW with an outward normal.
+        addSkirt(northEdge, true);
+        addSkirt(southEdge, false);
+        addSkirt(westEdge, false);
+        addSkirt(eastEdge, true);
+
+        GpuMesh mesh;
+        gl_->glGenVertexArrays(1, &mesh.vao);
+        gl_->glGenBuffers(1, &mesh.vbo);
+        gl_->glGenBuffers(1, &mesh.ebo);
+        gl_->glBindVertexArray(mesh.vao);
+        gl_->glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+        gl_->glBufferData(GL_ARRAY_BUFFER, verts.size() * static_cast<int>(sizeof(float)),
+                          verts.constData(), GL_STATIC_DRAW);
+        gl_->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ebo);
+        gl_->glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                          indices.size() * static_cast<int>(sizeof(unsigned int)),
+                          indices.constData(), GL_STATIC_DRAW);
+        const GLsizei strideBytes = 8 * sizeof(float);
+        gl_->glEnableVertexAttribArray(0);
+        gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, strideBytes,
+                                   reinterpret_cast<void*>(0));
+        gl_->glEnableVertexAttribArray(1);
+        gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, strideBytes,
+                                   reinterpret_cast<void*>(3 * sizeof(float)));
+        gl_->glEnableVertexAttribArray(2);
+        gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, strideBytes,
+                                   reinterpret_cast<void*>(6 * sizeof(float)));
+        mesh.indexCount = indices.size();
+        return mesh;
+    };
+
+    const auto terrain2DSegs = [&](const TileCoord& tc) -> int {
+        const double tileX = std::ldexp(static_cast<double>(tc.x) + 0.5, z - tc.z);
+        const double tileY = std::ldexp(static_cast<double>(tc.y) + 0.5, z - tc.z);
+        const double dx = tileX - centerTileX;
+        const double dy = tileY - centerTileY;
+        const double dist2 = dx * dx + dy * dy;
+        if (dist2 < 4.0) {
+            return 16;
+        }
+        if (dist2 < 16.0) {
+            return 10;
+        }
+        return 6;
+    };
+
+    const auto getTerrain2DMesh = [&](const TileCoord& tc, const Extent& te,
+                                      double& outCx, double& outCy) -> const GpuMesh* {
+        if (!useTerrainRelief) {
+            return nullptr;
+        }
+        if (!terrain_->hasElevationForTile(tc)) {
+            return nullptr;
+        }
+        outCx = 0.5 * (te.minX + te.maxX);
+        outCy = 0.5 * (te.minY + te.maxY);
+        if (isReprojected) {
+            const Coordinate dst =
+                proj::transform(Coordinate(outCx, outCy), mercProj, viewProj);
+            if (!dst.isFinite()) {
+                return nullptr;
+            }
+            outCx = dst.x;
+            outCy = dst.y;
+        }
+        const int segs = terrain2DSegs(tc);
+        const uint64_t localRev = terrain_->localRevision(tc);
+        const QString mKey = QStringLiteral("t2d/%1/%2/%3/%4/%5/%6/%7/%8/%9")
+                                 .arg(tc.z)
+                                 .arg(tc.x)
+                                 .arg(tc.y)
+                                 .arg(segs)
+                                 .arg(localRev)
+                                 .arg(verticalExaggerationEpoch_)
+                                 .arg(terrainSourceEpoch_)
+                                 .arg(isReprojected ? 1 : 0)
+                                 .arg(isReprojected ? viewProj : QString());
+        auto it = terrain2DMeshCache_.find(mKey);
+        if (it == terrain2DMeshCache_.end()) {
+            CachedMesh entry;
+            entry.mesh = buildTerrain2DMesh(tc, te, outCx, outCy, segs);
+            entry.lastUsed = ++useClock_;
+            it = terrain2DMeshCache_.insert(mKey, entry);
+        } else {
+            it->lastUsed = ++useClock_;
+        }
+        if (!it->mesh.vao || it->mesh.indexCount <= 0) {
+            return nullptr;
+        }
+        return &it->mesh;
+    };
+
+    TileCoord currentTileCoord{-1, 0, 0};
+
     auto drawQuad = [&](const Extent& te, GLuint texId,
                         float u0, float v0, float u1, float v1,
                         float opacity = 1.f) {
         gl_->glUniform1f(locOpacity, opacity);
-        gl_->glBindVertexArray(quadVao_);
-        gl_->glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
         gl_->glActiveTexture(GL_TEXTURE0);
         gl_->glBindTexture(GL_TEXTURE_2D, texId);
+        if (useTerrainRelief && currentTileCoord.z >= 0) {
+            double cx = 0.0;
+            double cy = 0.0;
+            if (const GpuMesh* mesh = getTerrain2DMesh(currentTileCoord, te, cx, cy)) {
+                QMatrix4x4 tileMvp = mvp;
+                tileMvp.translate(static_cast<float>(cx - c.x),
+                                  static_cast<float>(cy - c.y), 0.f);
+                gl_->glUniformMatrix4fv(locMVP, 1, GL_FALSE, tileMvp.constData());
+                gl_->glUniform4f(locUvRect, u0, v0, u1 - u0, v1 - v0);
+                gl_->glBindVertexArray(mesh->vao);
+                gl_->glDrawElements(GL_TRIANGLES, mesh->indexCount, GL_UNSIGNED_INT, nullptr);
+                gl_->glUniformMatrix4fv(locMVP, 1, GL_FALSE, mvp.constData());
+                gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
+                return;
+            }
+        }
+        gl_->glBindVertexArray(quadVao_);
+        gl_->glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
         if (!isReprojected) {
             const float x0 = static_cast<float>(te.minX - c.x);
             const float y0 = static_cast<float>(te.minY - c.y);
@@ -2049,7 +2545,13 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                     auto cit = textureCache_.find(cKey);
                     if (cit != textureCache_.end() && !cit->isPlaceholder) {
                         cit->lastUsed = ++useClock_;
+                        if (useTerrainRelief) {
+                            terrain_->prefetchTile(cc);
+                        }
+                        const TileCoord savedCoord = currentTileCoord;
+                        currentTileCoord = cc;
                         drawQuad(grid.tileExtent(cc), cit->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        currentTileCoord = savedCoord;
                         ++hitCount;
                     }
                 }
@@ -2064,6 +2566,10 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
 
     for (const PrioritizedTile& item : tiles) {
         const TileCoord tc = item.coord;
+        currentTileCoord = tc;
+        if (useTerrainRelief) {
+            terrain_->prefetchTile(tc);
+        }
         const QString key = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
         auto texIt = textureCache_.find(key);
         if (texIt == textureCache_.end()) {
@@ -2154,7 +2660,10 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
         }
     }
+
     gl_->glUniform1f(locOpacity, 1.f);
+    gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
+    gl_->glUniformMatrix4fv(locMVP, 1, GL_FALSE, mvp.constData());
     gl_->glEnable(GL_DEPTH_TEST);
 }
 
@@ -2195,6 +2704,7 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
     gl_->glUseProgram(progTerrain_);
     gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progTerrain_, "uMVP"), 1, GL_FALSE,
                             mvp.constData());
+    gl_->glUniform4f(gl_->glGetUniformLocation(progTerrain_, "uUvRect"), 0.f, 0.f, 1.f, 1.f);
     const int mode = terrainMode_ == TerrainRenderMode::Hillshade
                          ? 2
                          : (terrainMode_ == TerrainRenderMode::Hypsometric ? 1 : 1);

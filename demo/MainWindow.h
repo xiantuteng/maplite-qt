@@ -9,6 +9,7 @@ class LayerListModel;
 }
 }
 
+class QCheckBox;
 class QLabel;
 class QComboBox;
 class QListView;
