@@ -133,11 +133,26 @@ void View::setProjection(const QString& code)
     const QString oldCode = projectionCode_;
     const double oldRes = resolution();
 
+    const proj::Projection oldProj = proj::ProjectionRegistry::instance().get(oldCode);
+    const proj::Projection newProj = proj::ProjectionRegistry::instance().get(normalized);
+    const bool oldDeg = oldProj.units().compare(QStringLiteral("degrees"), Qt::CaseInsensitive) == 0;
+    const bool newDeg = newProj.units().compare(QStringLiteral("degrees"), Qt::CaseInsensitive) == 0;
+
+    // Convert resolution between degree-based and meter-based projections so the
+    // visible horizontal span stays consistent when switching projections.
+    constexpr double kMetersPerDegree = proj::kEarthRadius * proj::kPi / 180.0;
+    double newRes = oldRes;
+    if (oldDeg && !newDeg) {
+        newRes = oldRes * kMetersPerDegree;
+    } else if (!oldDeg && newDeg) {
+        newRes = oldRes / kMetersPerDegree;
+    }
+
     center_ = proj::transform(oldCenter, oldCode, normalized);
     projectionCode_ = normalized;
 
     // Preserve approximate ground resolution.
-    setResolution(oldRes);
+    setResolution(newRes);
 
     emit centerChanged();
     emit projectionChanged(projectionCode_);

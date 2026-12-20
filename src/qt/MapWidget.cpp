@@ -97,26 +97,32 @@ void MapWidget::setViewMode(ViewMode mode)
 
 double MapWidget::centerLon() const
 {
-    return proj::toLonLat(map_->view()->center()).x;
+    return proj::transform(map_->view()->center(), map_->view()->projectionCode(),
+                           QStringLiteral("EPSG:4326"))
+        .x;
 }
 
 void MapWidget::setCenterLon(double lon)
 {
-    Coordinate ll = proj::toLonLat(map_->view()->center());
+    const QString code = map_->view()->projectionCode();
+    Coordinate ll = proj::transform(map_->view()->center(), code, QStringLiteral("EPSG:4326"));
     ll.x = lon;
-    map_->view()->setCenter(proj::fromLonLat(ll));
+    map_->view()->setCenter(proj::transform(ll, QStringLiteral("EPSG:4326"), code));
 }
 
 double MapWidget::centerLat() const
 {
-    return proj::toLonLat(map_->view()->center()).y;
+    return proj::transform(map_->view()->center(), map_->view()->projectionCode(),
+                           QStringLiteral("EPSG:4326"))
+        .y;
 }
 
 void MapWidget::setCenterLat(double lat)
 {
-    Coordinate ll = proj::toLonLat(map_->view()->center());
+    const QString code = map_->view()->projectionCode();
+    Coordinate ll = proj::transform(map_->view()->center(), code, QStringLiteral("EPSG:4326"));
     ll.y = lat;
-    map_->view()->setCenter(proj::fromLonLat(ll));
+    map_->view()->setCenter(proj::transform(ll, QStringLiteral("EPSG:4326"), code));
 }
 
 double MapWidget::zoom() const
@@ -517,7 +523,8 @@ void MapWidget::onAnimationTick()
 void MapWidget::flyTo(double lon, double lat, double z, double pitch)
 {
     stopAnimations();
-    map_->view()->setCenter(proj::fromLonLat(lon, lat));
+    map_->view()->setCenter(proj::transform(Coordinate(lon, lat), QStringLiteral("EPSG:4326"),
+                                            map_->view()->projectionCode()));
     map_->view()->setZoom(z);
     if (viewMode() == ViewMode::Mode3D) {
         map_->view()->setPitch(pitch);
@@ -527,7 +534,8 @@ void MapWidget::flyTo(double lon, double lat, double z, double pitch)
 void MapWidget::flyToAnimated(double lon, double lat, double z, double pitch, int durationMs)
 {
     stopAnimations();
-    const Coordinate target = proj::fromLonLat(lon, lat);
+    const Coordinate target = proj::transform(Coordinate(lon, lat), QStringLiteral("EPSG:4326"),
+                                              map_->view()->projectionCode());
     if (durationMs <= 0) {
         flyTo(lon, lat, z, pitch);
         emit flyFinished();
@@ -554,8 +562,9 @@ void MapWidget::flyToAnimated(double lon, double lat, double z, double pitch, in
 
 void MapWidget::fitExtent(double minLon, double minLat, double maxLon, double maxLat)
 {
-    const Coordinate a = proj::fromLonLat(minLon, minLat);
-    const Coordinate b = proj::fromLonLat(maxLon, maxLat);
+    const QString code = map_->view()->projectionCode();
+    const Coordinate a = proj::transform(Coordinate(minLon, minLat), QStringLiteral("EPSG:4326"), code);
+    const Coordinate b = proj::transform(Coordinate(maxLon, maxLat), QStringLiteral("EPSG:4326"), code);
     map_->view()->fitExtent(Extent(std::min(a.x, b.x), std::min(a.y, b.y),
                                    std::max(a.x, b.x), std::max(a.y, b.y)),
                             std::max(1, width()), std::max(1, height()), 32.0);
@@ -715,7 +724,8 @@ void MapWidget::resizeGL(int w, int h)
 void MapWidget::syncCamera()
 {
     camera_.setViewportSize(size());
-    const Coordinate ll = proj::toLonLat(map_->view()->center());
+    const Coordinate ll = proj::transform(map_->view()->center(), map_->view()->projectionCode(),
+                                          QStringLiteral("EPSG:4326"));
     const double elev = sampleElevation(ll.x, ll.y) * verticalExaggeration_;
     camera_.updateFromView(*map_->view(), elev);
 }
@@ -783,7 +793,8 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
     inertiaVelY_ = 0.0;
     dragTimer_.restart();
     const Coordinate g = camera_.screenToGround(lastMouse_.x(), lastMouse_.y());
-    const Coordinate ll = proj::toLonLat(g);
+    const Coordinate ll =
+        proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
     const float elev = sampleElevation(ll.x, ll.y);
     emit mapClicked(ll.x, ll.y, elev);
 
@@ -877,7 +888,8 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
         }
     }
     const Coordinate g = camera_.screenToGround(p.x(), p.y());
-    const Coordinate ll = proj::toLonLat(g);
+    const Coordinate ll =
+        proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
     emit cursorGeoMoved(ll.x, ll.y, sampleElevation(ll.x, ll.y));
 }
 

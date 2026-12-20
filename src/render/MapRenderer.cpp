@@ -539,7 +539,8 @@ int MapRenderer::tilePixelSize() const
 }
 
 void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
-                                      const QSize& vp, const Coordinate& origin, double priority)
+                                      const QSize& vp, const Coordinate& origin, double priority,
+                                      const QString& dstProjection)
 {
     if (!baseMap_ || !screenLabelsEnabled_) {
         return;
@@ -548,13 +549,24 @@ void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, con
     if (labels.isEmpty()) {
         return;
     }
+    const bool reproject =
+        dstProjection.compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) != 0;
     const double spanX = te.maxX - te.minX;
     const double spanY = te.maxY - te.minY;
     for (const source::TileLabel& l : labels) {
         const double u = l.x / std::max(1.0, l.extent);
         const double v = l.y / std::max(1.0, l.extent);
-        const double wx = te.minX + u * spanX;
-        const double wy = te.maxY - v * spanY;
+        double wx = te.minX + u * spanX;
+        double wy = te.maxY - v * spanY;
+        if (reproject) {
+            const Coordinate p =
+                proj::transform(Coordinate(wx, wy), QStringLiteral("EPSG:3857"), dstProjection);
+            if (!p.isFinite()) {
+                continue;
+            }
+            wx = p.x;
+            wy = p.y;
+        }
         const QVector4D clip =
             mvp * QVector4D(static_cast<float>(wx - origin.x),
                             static_cast<float>(wy - origin.y), 0.f, 1.f);
@@ -1284,7 +1296,8 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
     const qint64 nowMs = fadeTimer_.elapsed();
 
     const View* view = map.view();
-    const Coordinate ll = proj::toLonLat(view->center());
+    const Coordinate ll = proj::transform(view->center(), view->projectionCode(),
+                                          QStringLiteral("EPSG:4326"));
     const double lonRad = ll.x * proj::kPi / 180.0;
     const QVector3D surface = spherePointFromLonLat(ll.x, ll.y, 1.0);
     const QVector3D up = surface.normalized();
@@ -1689,10 +1702,16 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     }
     const qint64 nowMs = fadeTimer_.elapsed();
     const View* view = map.view();
-    // 栅格底图缩放偏移：请求更低层级并放大，使瓦片内注记在逻辑屏幕上更大。
-    const int z = std::max(0, visibleZoom(map)
-                                  - static_cast<int>(std::lround(tileZoomBias_)));
-    const TileGrid grid = TileGrid::createForProjection(view->projectionCode());
+    const QString viewProj = view->projectionCode();
+    const QString mercProj = QStringLiteral("EPSG:3857");
+    const bool isReprojected = viewProj.compare(mercProj, Qt::CaseInsensitive) != 0;
+    const proj::Projection viewProjInfo = proj::ProjectionRegistry::instance().get(viewProj);
+    const bool isViewGeographic =
+        viewProjInfo.units().compare(QStringLiteral("degrees"), Qt::CaseInsensitive) == 0;
+
+    // 栅格底图始终使用 EPSG:3857 瓦片金字塔进行请求与纹理缓存，
+    // 当视图处于其他投影时，在 GPU 绘制阶段将瓦片网格重投影到视图投影坐标。
+    const TileGrid grid = TileGrid::createForProjection(mercProj);
     const QSize vp = camera.viewportSize();
     const double res = view->resolution();
     const double pitchDeg = view->pitch();
@@ -1736,15 +1755,74 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         extMinY = c.y - clampedPad;
         extMaxY = c.y + clampedPad;
     }
-    const Extent ext(extMinX, extMinY, extMaxX, extMaxY);
+    const Extent viewExt(extMinX, extMinY, extMaxX, extMaxY);
+
+    Coordinate mercCenter = c;
+    Extent srcExt = viewExt;
+    int z = 0;
+    if (!isReprojected) {
+        z = std::max(0, visibleZoom(map)
+                            - static_cast<int>(std::lround(tileZoomBias_)));
+    } else {
+        mercCenter = proj::transform(c, viewProj, mercProj);
+        if (!mercCenter.isFinite()) {
+            mercCenter = Coordinate(0.0, 0.0);
+        }
+        // Estimate EPSG:3857 ground resolution near the view center so tile detail matches screen pixels.
+        const double sampleStep = std::max(1e-9, res);
+        Coordinate mercRight =
+            proj::transform(Coordinate(c.x + sampleStep, c.y), viewProj, mercProj);
+        double desiredMercRes = 0.0;
+        if (mercRight.isFinite()) {
+            double dx = mercRight.x - mercCenter.x;
+            double dy = mercRight.y - mercCenter.y;
+            if (std::abs(dx) > proj::kHalfWorld3857) {
+                mercRight =
+                    proj::transform(Coordinate(c.x - sampleStep, c.y), viewProj, mercProj);
+                if (mercRight.isFinite()) {
+                    dx = mercCenter.x - mercRight.x;
+                    dy = mercCenter.y - mercRight.y;
+                }
+            }
+            desiredMercRes = std::hypot(dx, dy);
+        }
+        if (!(desiredMercRes > 0.0) || !std::isfinite(desiredMercRes)) {
+            desiredMercRes = grid.resolution(std::clamp(visibleZoom(map), 0, 22));
+        }
+        z = std::clamp(grid.zoomForResolution(desiredMercRes)
+                           - static_cast<int>(std::lround(tileZoomBias_)),
+                       0, 22);
+
+        Extent clampedViewExt = viewExt;
+        if (isViewGeographic) {
+            clampedViewExt.minX = std::clamp(clampedViewExt.minX, -179.99, 179.99);
+            clampedViewExt.maxX = std::clamp(clampedViewExt.maxX, -179.99, 179.99);
+            clampedViewExt.minY =
+                std::clamp(clampedViewExt.minY, -proj::kMaxMercatorLat, proj::kMaxMercatorLat);
+            clampedViewExt.maxY =
+                std::clamp(clampedViewExt.maxY, -proj::kMaxMercatorLat, proj::kMaxMercatorLat);
+            if (clampedViewExt.minX > clampedViewExt.maxX) {
+                clampedViewExt.minX = -179.99;
+                clampedViewExt.maxX = 179.99;
+            }
+            if (clampedViewExt.minY > clampedViewExt.maxY) {
+                clampedViewExt.minY = -proj::kMaxMercatorLat;
+                clampedViewExt.maxY = proj::kMaxMercatorLat;
+            }
+        }
+        srcExt = proj::transformExtent(clampedViewExt, viewProj, mercProj);
+        if (!srcExt.isValid() || srcExt.isEmpty()) {
+            srcExt = Extent::world3857();
+        }
+    }
 
     int minX = 0, maxX = 0, minY = 0, maxY = 0;
-    grid.tileRangeForExtent(ext, z, minX, maxX, minY, maxY);
+    grid.tileRangeForExtent(srcExt, z, minX, maxX, minY, maxY);
 
     const double gridRes = grid.resolution(z);
     const double tileSpan = static_cast<double>(grid.tileSize()) * gridRes;
-    const double centerTileX = (c.x - grid.origin().x) / tileSpan;
-    const double centerTileY = (grid.origin().y - c.y) / tileSpan;
+    const double centerTileX = (mercCenter.x - grid.origin().x) / tileSpan;
+    const double centerTileY = (grid.origin().y - mercCenter.y) / tileSpan;
 
     // Cap tile count symmetrically around the center tile (wider when rotated/tilted).
     const int maxHalfSpan = tilted ? 8 : 6;
@@ -1755,8 +1833,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     minY = std::max(minY, centerYi - maxHalfSpan);
     maxY = std::min(maxY, centerYi + maxHalfSpan);
 
-    if (view->projectionCode().compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) == 0
-        && z >= 0 && z < 30) {
+    if (z >= 0 && z < 30) {
         const int maxIdx = (1 << z) - 1;
         minX = std::clamp(minX, 0, maxIdx);
         maxX = std::clamp(maxX, 0, maxIdx);
@@ -1806,22 +1883,100 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     auto drawQuad = [&](const Extent& te, GLuint texId,
                         float u0, float v0, float u1, float v1,
                         float opacity = 1.f) {
-        const float x0 = static_cast<float>(te.minX - c.x);
-        const float y0 = static_cast<float>(te.minY - c.y);
-        const float x1 = static_cast<float>(te.maxX - c.x);
-        const float y1 = static_cast<float>(te.maxY - c.y);
-        // pos.xyz, normal.xyz, uv
-        const float verts[] = {
-            x0, y0, 0, 0, 0, 1, u0, v0, x1, y0, 0, 0, 0, 1, u1, v0,
-            x0, y1, 0, 0, 0, 1, u0, v1, x1, y1, 0, 0, 0, 1, u1, v1,
-        };
         gl_->glUniform1f(locOpacity, opacity);
         gl_->glBindVertexArray(quadVao_);
         gl_->glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
-        gl_->glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
         gl_->glActiveTexture(GL_TEXTURE0);
         gl_->glBindTexture(GL_TEXTURE_2D, texId);
-        gl_->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (!isReprojected) {
+            const float x0 = static_cast<float>(te.minX - c.x);
+            const float y0 = static_cast<float>(te.minY - c.y);
+            const float x1 = static_cast<float>(te.maxX - c.x);
+            const float y1 = static_cast<float>(te.maxY - c.y);
+            // pos.xyz, normal.xyz, uv
+            const float verts[] = {
+                x0, y0, 0, 0, 0, 1, u0, v0, x1, y0, 0, 0, 0, 1, u1, v0,
+                x0, y1, 0, 0, 0, 1, u0, v1, x1, y1, 0, 0, 0, 1, u1, v1,
+            };
+            gl_->glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+            gl_->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            return;
+        }
+
+        const int segs = (z <= 4) ? 12 : 6;
+        const int stride = segs + 1;
+        QVector<float> gridPosX(stride * stride);
+        QVector<float> gridPosY(stride * stride);
+        QVector<quint8> gridValid(stride * stride, 0);
+        const double spanX = te.maxX - te.minX;
+        const double spanY = te.maxY - te.minY;
+        for (int iy = 0; iy <= segs; ++iy) {
+            const double ty = static_cast<double>(iy) / static_cast<double>(segs);
+            const double sy = te.minY + ty * spanY;
+            for (int ix = 0; ix <= segs; ++ix) {
+                const double tx = static_cast<double>(ix) / static_cast<double>(segs);
+                const double sx = te.minX + tx * spanX;
+                const Coordinate dst = proj::transform(Coordinate(sx, sy), mercProj, viewProj);
+                const int idx = iy * stride + ix;
+                if (dst.isFinite()) {
+                    gridPosX[idx] = static_cast<float>(dst.x - c.x);
+                    gridPosY[idx] = static_cast<float>(dst.y - c.y);
+                    gridValid[idx] = 1;
+                }
+            }
+        }
+
+        QVector<float> verts;
+        verts.reserve(segs * segs * 6 * 8);
+        auto pushVert = [&](int idx, float u, float v) {
+            verts.append(gridPosX[idx]);
+            verts.append(gridPosY[idx]);
+            verts.append(0.f);
+            verts.append(0.f);
+            verts.append(0.f);
+            verts.append(1.f);
+            verts.append(u);
+            verts.append(v);
+        };
+        for (int iy = 0; iy < segs; ++iy) {
+            const float tv0 = v0 + (v1 - v0) * (static_cast<float>(iy) / static_cast<float>(segs));
+            const float tv1 =
+                v0 + (v1 - v0) * (static_cast<float>(iy + 1) / static_cast<float>(segs));
+            for (int ix = 0; ix < segs; ++ix) {
+                const int i00 = iy * stride + ix;
+                const int i10 = i00 + 1;
+                const int i01 = i00 + stride;
+                const int i11 = i01 + 1;
+                if (!(gridValid[i00] && gridValid[i10] && gridValid[i01] && gridValid[i11])) {
+                    continue;
+                }
+                if (isViewGeographic) {
+                    const float maxDx = std::max({std::abs(gridPosX[i10] - gridPosX[i00]),
+                                                  std::abs(gridPosX[i11] - gridPosX[i01]),
+                                                  std::abs(gridPosX[i01] - gridPosX[i00])});
+                    if (maxDx > 180.f) {
+                        continue;
+                    }
+                }
+                const float tu0 =
+                    u0 + (u1 - u0) * (static_cast<float>(ix) / static_cast<float>(segs));
+                const float tu1 =
+                    u0 + (u1 - u0) * (static_cast<float>(ix + 1) / static_cast<float>(segs));
+                pushVert(i00, tu0, tv0);
+                pushVert(i10, tu1, tv0);
+                pushVert(i11, tu1, tv1);
+                pushVert(i00, tu0, tv0);
+                pushVert(i11, tu1, tv1);
+                pushVert(i01, tu0, tv1);
+            }
+        }
+        if (verts.isEmpty()) {
+            return;
+        }
+        gl_->glBufferData(GL_ARRAY_BUFFER,
+                          static_cast<GLsizeiptr>(verts.size() * sizeof(float)),
+                          verts.constData(), GL_STREAM_DRAW);
+        gl_->glDrawArrays(GL_TRIANGLES, 0, verts.size() / 8);
     };
 
     auto drawCachedPreview = [&](const TileCoord& tc, const Extent& te) -> bool {
@@ -1932,7 +2087,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         }
         const Extent te = grid.tileExtent(tc);
         if (screenLabelsEnabled_ && baseMap_) {
-            collectTileLabels2D(tc, te, mvp, vp, c, item.dist2);
+            collectTileLabels2D(tc, te, mvp, vp, c, item.dist2, viewProj);
         }
         GpuTexture& curTex = texIt.value();
         if (!curTex.isPlaceholder) {
@@ -1980,7 +2135,8 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
 {
     const View* view = map.view();
     const Coordinate c = view->center();
-    const Coordinate ll = proj::toLonLat(c);
+    const Coordinate ll =
+        proj::transform(c, view->projectionCode(), QStringLiteral("EPSG:4326"));
     std::shared_ptr<source::TerrainSource> terrain = terrain_;
     if (!terrain || !terrain->isValid()) {
         terrain = std::make_shared<source::ProceduralTerrainSource>(600.f);

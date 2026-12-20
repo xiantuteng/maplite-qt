@@ -171,7 +171,8 @@ private:
     int visibleZoom(const Map& map) const;
     int tilePixelSize() const;
     void collectTileLabels2D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
-                             const QSize& vp, const Coordinate& origin, double priority);
+                             const QSize& vp, const Coordinate& origin, double priority,
+                             const QString& dstProjection = QStringLiteral("EPSG:3857"));
     void collectTileLabels3D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
                              const QSize& vp, const QVector3D& eye, double priority);
 
