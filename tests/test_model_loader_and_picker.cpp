@@ -1,13 +1,13 @@
-#include "qtopenlayers/render/RayPicker.h"
-#include "qtopenlayers/source/ModelLoader.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/render/RayPicker.h"
+#include "maplite/source/ModelLoader.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
 #include <QMatrix4x4>
 
-using namespace ol;
-using namespace ol::source;
-using namespace ol::render;
+using namespace maplite;
+using namespace maplite::source;
+using namespace maplite::render;
 
 class TestModelLoaderAndPicker : public QObject {
     Q_OBJECT
@@ -21,15 +21,15 @@ private slots:
 
 void TestModelLoaderAndPicker::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 }
 
 void TestModelLoaderAndPicker::loadObjAssets()
 {
     const QStringList paths = {
-        QStringLiteral(QTOL_ASSETS_DIR "/models/landmark_tower.obj"),
-        QStringLiteral(QTOL_ASSETS_DIR "/models/modern_building.obj"),
-        QStringLiteral(QTOL_ASSETS_DIR "/models/survey_drone.obj"),
+        QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"),
+        QStringLiteral(MLQT_ASSETS_DIR "/models/modern_building.obj"),
+        QStringLiteral(MLQT_ASSETS_DIR "/models/survey_drone.obj"),
     };
     for (const QString& path : paths) {
         auto asset = loadModelFile(path);

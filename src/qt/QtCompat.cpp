@@ -1,39 +1,39 @@
-#include "qtopenlayers/qt/QtCompat.h"
-#include "qtopenlayers/core/Coordinate.h"
-#include "qtopenlayers/core/Extent.h"
-#include "qtopenlayers/core/Types.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/qt/QtCompat.h"
+#include "maplite/core/Coordinate.h"
+#include "maplite/core/Extent.h"
+#include "maplite/core/Types.h"
+#include "maplite/core/Projection.h"
 
 #include <QMetaType>
 #include <mutex>
 
-namespace ol {
+namespace maplite {
 namespace qt {
 
 void registerMetaTypes()
 {
     static std::once_flag once;
     std::call_once(once, [] {
-        qRegisterMetaType<ol::ViewMode>("ol::ViewMode");
-        qRegisterMetaType<ol::GeometryType>("ol::GeometryType");
-        qRegisterMetaType<ol::LayerType>("ol::LayerType");
-        qRegisterMetaType<ol::TerrainRenderMode>("ol::TerrainRenderMode");
-        qRegisterMetaType<ol::TileCoord>("ol::TileCoord");
-        qRegisterMetaType<ol::Coordinate>("ol::Coordinate");
-        qRegisterMetaType<ol::Extent>("ol::Extent");
+        qRegisterMetaType<maplite::ViewMode>("maplite::ViewMode");
+        qRegisterMetaType<maplite::GeometryType>("maplite::GeometryType");
+        qRegisterMetaType<maplite::LayerType>("maplite::LayerType");
+        qRegisterMetaType<maplite::TerrainRenderMode>("maplite::TerrainRenderMode");
+        qRegisterMetaType<maplite::TileCoord>("maplite::TileCoord");
+        qRegisterMetaType<maplite::Coordinate>("maplite::Coordinate");
+        qRegisterMetaType<maplite::Extent>("maplite::Extent");
     });
 }
 
 } // namespace qt
-} // namespace ol
+} // namespace maplite
 
-namespace ol {
+namespace maplite {
 namespace proj {
 
 void registerMetaTypes()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 }
 
 } // namespace proj
-} // namespace ol
+} // namespace maplite

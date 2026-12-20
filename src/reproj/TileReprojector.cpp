@@ -1,12 +1,12 @@
-#include "qtopenlayers/reproj/TileReprojector.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/reproj/TileReprojector.h"
+#include "maplite/core/Projection.h"
 
 #include <QtGlobal>
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
-namespace ol {
+namespace maplite {
 namespace reproj {
 namespace {
 
@@ -258,4 +258,4 @@ QImage TileReprojector::reproject(const ReprojectRequest& request, const SourceT
 }
 
 } // namespace reproj
-} // namespace ol
+} // namespace maplite

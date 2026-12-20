@@ -1,1 +1,1 @@
-#include "qtopenlayers/core/Coordinate.h"
+#include "maplite/core/Coordinate.h"

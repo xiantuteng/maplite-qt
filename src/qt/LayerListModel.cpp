@@ -1,6 +1,6 @@
-#include "qtopenlayers/qt/LayerListModel.h"
+#include "maplite/qt/LayerListModel.h"
 
-namespace ol {
+namespace maplite {
 namespace qt {
 
 LayerListModel::LayerListModel(QObject* parent)
@@ -139,4 +139,4 @@ bool LayerListModel::moveLayerDown(int row)
 }
 
 } // namespace qt
-} // namespace ol
+} // namespace maplite

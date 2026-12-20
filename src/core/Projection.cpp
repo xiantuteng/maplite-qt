@@ -1,14 +1,14 @@
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/core/Projection.h"
 
 #include <QtMath>
 #include <cmath>
 #include <mutex>
 
-#if QTOL_HAVE_PROJ
+#if MLQT_HAVE_PROJ
 #  include <proj.h>
 #endif
 
-namespace ol {
+namespace maplite {
 namespace proj {
 namespace {
 
@@ -257,7 +257,7 @@ void ProjectionRegistry::registerBuiltIns()
         }
     }
 
-#if QTOL_HAVE_PROJ
+#if MLQT_HAVE_PROJ
     // Optional: dynamic PROJ-backed transforms can be registered by callers.
 #endif
 
@@ -506,4 +506,4 @@ bool parseUtmEpsg(const QString& code, int& zone, bool& north)
 // registerMetaTypes() is implemented in src/qt/QtCompat.cpp
 
 } // namespace proj
-} // namespace ol
+} // namespace maplite

@@ -1,15 +1,15 @@
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/core/TileGrid.h"
-#include "qtopenlayers/reproj/TileReprojector.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/reproj/TileReprojector.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
 #include <QColor>
 #include <algorithm>
 #include <cmath>
 
-using namespace ol;
-using namespace ol::reproj;
+using namespace maplite;
+using namespace maplite::reproj;
 
 class TestTileReprojection : public QObject {
     Q_OBJECT
@@ -24,7 +24,7 @@ private slots:
 
 void TestTileReprojection::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
     proj::ProjectionRegistry::instance().ensureBuiltIns();
 }
 

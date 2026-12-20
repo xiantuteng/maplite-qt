@@ -1,10 +1,10 @@
-#include "qtopenlayers/core/TileGrid.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/core/Projection.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 
 TileGrid TileGrid::createXYZ(const Extent& extent,
                              int maxZoom,
@@ -119,4 +119,4 @@ TileCoord TileGrid::tileCoordForCoord(double x, double y, int z) const
     return c;
 }
 
-} // namespace ol
+} // namespace maplite

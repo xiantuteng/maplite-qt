@@ -1,12 +1,12 @@
-#include "qtopenlayers/feature/GeoJsonFormat.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/feature/GeoJsonFormat.h"
+#include "maplite/core/Projection.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QUuid>
 
-namespace ol {
+namespace maplite {
 namespace format {
 namespace {
 
@@ -244,4 +244,4 @@ QByteArray GeoJsonFormat::writeFeatures(const QVector<std::shared_ptr<Feature>>&
 }
 
 } // namespace format
-} // namespace ol
+} // namespace maplite

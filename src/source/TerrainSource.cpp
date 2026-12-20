@@ -1,4 +1,4 @@
-#include "qtopenlayers/source/TerrainSource.h"
+#include "maplite/source/TerrainSource.h"
 
 #include <QFile>
 #include <QStringList>
@@ -7,12 +7,12 @@
 #include <cmath>
 #include <limits>
 
-#if defined(QTOL_HAVE_GDAL) && QTOL_HAVE_GDAL
+#if defined(MLQT_HAVE_GDAL) && MLQT_HAVE_GDAL
 #  include <gdal_priv.h>
 #  include <ogr_spatialref.h>
 #endif
 
-namespace ol {
+namespace maplite {
 namespace source {
 namespace {
 
@@ -269,7 +269,7 @@ bool ProceduralTerrainSource::sampleElevation(double lonDeg, double latDeg, floa
     return true;
 }
 
-#if defined(QTOL_HAVE_GDAL) && QTOL_HAVE_GDAL
+#if defined(MLQT_HAVE_GDAL) && MLQT_HAVE_GDAL
 bool GdalTerrainSource::load(const QString& filePath)
 {
     valid_ = false;
@@ -348,4 +348,4 @@ bool GdalTerrainSource::sampleElevation(double lonDeg, double latDeg, float& out
 #endif
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

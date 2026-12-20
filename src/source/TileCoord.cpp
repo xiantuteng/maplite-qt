@@ -1,9 +1,9 @@
-#include "qtopenlayers/source/TileCoord.h"
+#include "maplite/source/TileCoord.h"
 
 #include <cmath>
 #include <cstdlib>
 
-namespace ol {
+namespace maplite {
 namespace source {
 
 QString expandTileUrl(const QString& templateUrl,
@@ -45,4 +45,4 @@ ParentTileFallback parentFallback(const TileCoord& child, int levelsUp)
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

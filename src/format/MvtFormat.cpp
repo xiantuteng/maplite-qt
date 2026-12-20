@@ -1,5 +1,5 @@
-#include "qtopenlayers/format/MvtFormat.h"
-#include "qtopenlayers/geom/Geometry.h"
+#include "maplite/format/MvtFormat.h"
+#include "maplite/geom/Geometry.h"
 
 #include <QUuid>
 #include <zlib.h>
@@ -8,7 +8,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace ol {
+namespace maplite {
 namespace format {
 namespace {
 
@@ -830,4 +830,4 @@ QVector<std::shared_ptr<Feature>> MvtFormat::readFeatures(const QByteArray& data
 }
 
 } // namespace format
-} // namespace ol
+} // namespace maplite

@@ -1,13 +1,13 @@
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/feature/Feature.h"
-#include "qtopenlayers/feature/GeoJsonFormat.h"
-#include "qtopenlayers/geom/Geometry.h"
-#include "qtopenlayers/source/VectorSource.h"
+#include "maplite/core/Projection.h"
+#include "maplite/feature/Feature.h"
+#include "maplite/feature/GeoJsonFormat.h"
+#include "maplite/geom/Geometry.h"
+#include "maplite/source/VectorSource.h"
 
 #include <QtTest>
 #include <cmath>
 
-using namespace ol;
+using namespace maplite;
 
 class TestGeometryAndGeoJson : public QObject {
     Q_OBJECT

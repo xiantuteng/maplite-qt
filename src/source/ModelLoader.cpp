@@ -1,4 +1,4 @@
-#include "qtopenlayers/source/ModelLoader.h"
+#include "maplite/source/ModelLoader.h"
 
 #include <QFile>
 #include <QFileInfo>
@@ -8,13 +8,13 @@
 #include <cmath>
 #include <unordered_map>
 
-#if defined(QTOL_HAVE_ASSIMP) && QTOL_HAVE_ASSIMP
+#if defined(MLQT_HAVE_ASSIMP) && MLQT_HAVE_ASSIMP
 #  include <assimp/Importer.hpp>
 #  include <assimp/postprocess.h>
 #  include <assimp/scene.h>
 #endif
 
-namespace ol {
+namespace maplite {
 namespace source {
 namespace {
 
@@ -226,7 +226,7 @@ std::shared_ptr<ModelAsset> ObjModelLoader::load(const QString& path) const
     return asset;
 }
 
-#if defined(QTOL_HAVE_ASSIMP) && QTOL_HAVE_ASSIMP
+#if defined(MLQT_HAVE_ASSIMP) && MLQT_HAVE_ASSIMP
 bool AssimpModelLoader::canLoad(const QString& path) const
 {
     Q_UNUSED(path);
@@ -286,7 +286,7 @@ std::shared_ptr<ModelAsset> AssimpModelLoader::load(const QString& path) const
 
 std::shared_ptr<ModelAsset> loadModelFile(const QString& path)
 {
-#if defined(QTOL_HAVE_ASSIMP) && QTOL_HAVE_ASSIMP
+#if defined(MLQT_HAVE_ASSIMP) && MLQT_HAVE_ASSIMP
     AssimpModelLoader assimp;
     if (auto asset = assimp.load(path)) {
         return asset;
@@ -300,4 +300,4 @@ std::shared_ptr<ModelAsset> loadModelFile(const QString& path)
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

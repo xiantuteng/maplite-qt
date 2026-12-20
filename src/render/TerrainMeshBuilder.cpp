@@ -1,11 +1,11 @@
-#include "qtopenlayers/render/TerrainMeshBuilder.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/render/TerrainMeshBuilder.h"
+#include "maplite/core/Projection.h"
 
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 namespace render {
 
 TerrainMesh TerrainMeshBuilder::buildTileMesh(const TileCoord& coord,
@@ -132,4 +132,4 @@ TerrainMesh TerrainMeshBuilder::buildTileMesh(const TileCoord& coord,
 }
 
 } // namespace render
-} // namespace ol
+} // namespace maplite

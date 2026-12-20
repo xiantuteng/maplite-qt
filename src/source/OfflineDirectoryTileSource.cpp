@@ -1,14 +1,14 @@
-#include "qtopenlayers/source/OfflineDirectoryTileSource.h"
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/core/TileGrid.h"
-#include "qtopenlayers/source/TileCoord.h"
+#include "maplite/source/OfflineDirectoryTileSource.h"
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/source/TileCoord.h"
 
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
 #include <algorithm>
 
-namespace ol {
+namespace maplite {
 namespace source {
 
 OfflineDirectoryTileSource::OfflineDirectoryTileSource(QObject* parent)
@@ -95,4 +95,4 @@ QImage OfflineDirectoryTileSource::getTile(const TileCoord& coord) const
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

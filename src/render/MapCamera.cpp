@@ -1,10 +1,10 @@
-#include "qtopenlayers/render/MapCamera.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/render/MapCamera.h"
+#include "maplite/core/Projection.h"
 
 #include <QtMath>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 namespace render {
 
 void MapCamera::updateFromView(const View& view, double centerElevationLocal)
@@ -83,4 +83,4 @@ Coordinate MapCamera::screenToGround(double sx, double sy, double groundZ) const
 }
 
 } // namespace render
-} // namespace ol
+} // namespace maplite

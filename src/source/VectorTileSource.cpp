@@ -1,10 +1,10 @@
-#include "qtopenlayers/source/VectorTileSource.h"
-#include "qtopenlayers/feature/GeoJsonFormat.h"
-#include "qtopenlayers/source/TileCoord.h"
+#include "maplite/source/VectorTileSource.h"
+#include "maplite/feature/GeoJsonFormat.h"
+#include "maplite/source/TileCoord.h"
 
 #include <QFile>
 
-namespace ol {
+namespace maplite {
 namespace source {
 
 VectorTileSource::VectorTileSource(QObject* parent)
@@ -112,4 +112,4 @@ format::MvtTile VectorTileSource::getTile(const TileCoord& coord) const
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

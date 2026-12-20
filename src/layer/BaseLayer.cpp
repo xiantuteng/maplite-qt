@@ -1,8 +1,8 @@
-#include "qtopenlayers/layer/BaseLayer.h"
+#include "maplite/layer/BaseLayer.h"
 
 #include <algorithm>
 
-namespace ol {
+namespace maplite {
 namespace layer {
 
 BaseLayer::BaseLayer(QObject* parent)
@@ -62,4 +62,4 @@ void BaseLayer::setZIndex(int zIndex)
 }
 
 } // namespace layer
-} // namespace ol
+} // namespace maplite

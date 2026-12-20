@@ -1,6 +1,6 @@
-#include "qtopenlayers/source/VectorSource.h"
+#include "maplite/source/VectorSource.h"
 
-namespace ol {
+namespace maplite {
 namespace source {
 
 VectorSource::VectorSource(QObject* parent)
@@ -94,4 +94,4 @@ Extent VectorSource::extent() const
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

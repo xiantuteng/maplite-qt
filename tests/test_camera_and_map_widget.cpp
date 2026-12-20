@@ -1,15 +1,15 @@
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/qt/MapWidget.h"
-#include "qtopenlayers/qt/QtCompat.h"
-#include "qtopenlayers/render/MapCamera.h"
+#include "maplite/core/Projection.h"
+#include "maplite/qt/MapWidget.h"
+#include "maplite/qt/QtCompat.h"
+#include "maplite/render/MapCamera.h"
 
 #include <QtTest>
 #include <QSignalSpy>
 #include <cmath>
 
-using namespace ol;
-using namespace ol::qt;
-using namespace ol::render;
+using namespace maplite;
+using namespace maplite::qt;
+using namespace maplite::render;
 
 class TestCameraAndMapWidget : public QObject {
     Q_OBJECT
@@ -22,7 +22,7 @@ private slots:
 
 void TestCameraAndMapWidget::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
     configureHighDpi();
 }
 
@@ -93,8 +93,8 @@ void TestCameraAndMapWidget::mapWidgetPropertiesAndSlots()
     QVERIFY(std::abs(w.centerLat() - 39.9) < 1e-4);
     QVERIFY(std::abs(w.zoom() - 10.0) < 1e-4);
 
-    QVERIFY(w.loadTerrainFile(QStringLiteral(QTOL_ASSETS_DIR "/terrain/demo_mountain.asc")));
-    QVERIFY(w.loadModelFile(QStringLiteral(QTOL_ASSETS_DIR "/models/landmark_tower.obj"), 116.4, 39.9));
+    QVERIFY(w.loadTerrainFile(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc")));
+    QVERIFY(w.loadModelFile(QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"), 116.4, 39.9));
 }
 
 QTEST_MAIN(TestCameraAndMapWidget)

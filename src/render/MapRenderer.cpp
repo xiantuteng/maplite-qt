@@ -1,25 +1,26 @@
-#include "qtopenlayers/render/MapRenderer.h"
+#include "maplite/render/MapRenderer.h"
 
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/core/TileGrid.h"
-#include "qtopenlayers/core/View.h"
-#include "qtopenlayers/feature/Feature.h"
-#include "qtopenlayers/geom/Geometry.h"
-#include "qtopenlayers/layer/BaseLayer.h"
-#include "qtopenlayers/qt/QtCompat.h"
-#include "qtopenlayers/render/RayPicker.h"
-#include "qtopenlayers/render/TerrainMeshBuilder.h"
-#include "qtopenlayers/source/ProceduralTileGenerator.h"
-#include "qtopenlayers/source/TileCoord.h"
-#include "qtopenlayers/source/VectorSource.h"
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/core/View.h"
+#include "maplite/feature/Feature.h"
+#include "maplite/geom/Geometry.h"
+#include "maplite/layer/BaseLayer.h"
+#include "maplite/qt/QtCompat.h"
+#include "maplite/render/RayPicker.h"
+#include "maplite/render/TerrainMeshBuilder.h"
+#include "maplite/source/ProceduralTileGenerator.h"
+#include "maplite/source/TileCoord.h"
+#include "maplite/source/VectorSource.h"
 
 #include <QImage>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
-namespace ol {
+namespace maplite {
 namespace render {
 namespace {
 
@@ -228,12 +229,13 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aColor;
 layout(location=2) in float aSize;
 uniform mat4 uVP;
+uniform float uPointScale;
 out vec3 vColor;
 out float vSize;
 void main(){
   vColor = aColor;
   vSize = aSize;
-  gl_PointSize = aSize;
+  gl_PointSize = aSize * uPointScale;
   vec4 clip = uVP * vec4(aPos, 1.0);
   gl_Position = clip;
 }
@@ -367,6 +369,17 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
     northCapMesh_ = buildPolarCapMesh(true, 160);
     southCapMesh_ = buildPolarCapMesh(false, 160);
     initCelestialCatalog();
+    // 检测各向异性过滤扩展，供高分屏倾斜视角下保持文字/纹理清晰。
+    anisotropySupported_ = false;
+    GLint numExtensions = 0;
+    gl_->glGetIntegerv(GL_NUM_EXTENSIONS, &numExtensions);
+    for (GLint i = 0; i < numExtensions; ++i) {
+        const auto* ext = reinterpret_cast<const char*>(gl_->glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+        if (ext && std::strstr(ext, "GL_EXT_texture_filter_anisotropic")) {
+            anisotropySupported_ = true;
+            break;
+        }
+    }
     ready_ = true;
     fadeTimer_.start();
     return true;
@@ -513,6 +526,96 @@ void MapRenderer::clearTileTextures()
     }
 }
 
+QVector<MapRenderer::ScreenLabel> MapRenderer::takeScreenLabels()
+{
+    QVector<ScreenLabel> out;
+    out.swap(screenLabels_);
+    return out;
+}
+
+int MapRenderer::tilePixelSize() const
+{
+    return std::clamp(static_cast<int>(std::lround(256.0 * pixelRatio_)), 256, 1024);
+}
+
+void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
+                                      const QSize& vp, const Coordinate& origin, double priority)
+{
+    if (!baseMap_ || !screenLabelsEnabled_) {
+        return;
+    }
+    const QVector<source::TileLabel> labels = baseMap_->labelsForTile(tc);
+    if (labels.isEmpty()) {
+        return;
+    }
+    const double spanX = te.maxX - te.minX;
+    const double spanY = te.maxY - te.minY;
+    for (const source::TileLabel& l : labels) {
+        const double u = l.x / std::max(1.0, l.extent);
+        const double v = l.y / std::max(1.0, l.extent);
+        const double wx = te.minX + u * spanX;
+        const double wy = te.maxY - v * spanY;
+        const QVector4D clip =
+            mvp * QVector4D(static_cast<float>(wx - origin.x),
+                            static_cast<float>(wy - origin.y), 0.f, 1.f);
+        if (clip.w() <= 1e-6f) {
+            continue;
+        }
+        const float nx = clip.x() / clip.w();
+        const float ny = clip.y() / clip.w();
+        if (nx < -1.05f || nx > 1.05f || ny < -1.05f || ny > 1.05f) {
+            continue;
+        }
+        ScreenLabel sl;
+        sl.pos = QPointF((nx * 0.5 + 0.5) * vp.width(), (1.0 - (ny * 0.5 + 0.5)) * vp.height());
+        sl.text = l.text;
+        sl.zoom = tc.z;
+        sl.priority = priority;
+        screenLabels_.append(sl);
+    }
+}
+
+void MapRenderer::collectTileLabels3D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
+                                      const QSize& vp, const QVector3D& eye, double priority)
+{
+    if (!baseMap_ || !screenLabelsEnabled_) {
+        return;
+    }
+    const QVector<source::TileLabel> labels = baseMap_->labelsForTile(tc);
+    if (labels.isEmpty()) {
+        return;
+    }
+    const double spanX = te.maxX - te.minX;
+    const double spanY = te.maxY - te.minY;
+    for (const source::TileLabel& l : labels) {
+        const double u = l.x / std::max(1.0, l.extent);
+        const double v = l.y / std::max(1.0, l.extent);
+        const double wx = te.minX + u * spanX;
+        const double wy = te.maxY - v * spanY;
+        const Coordinate ll = proj::toLonLat(Coordinate(wx, wy));
+        const QVector3D normal = spherePointFromLonLat(ll.x, ll.y, 1.0);
+        // 背面剔除：只保留朝向相机的半球上的注记。
+        if (QVector3D::dotProduct(normal, eye - normal) <= 0.05f) {
+            continue;
+        }
+        const QVector4D clip = mvp * QVector4D(normal.x(), normal.y(), normal.z(), 1.f);
+        if (clip.w() <= 1e-6f) {
+            continue;
+        }
+        const float nx = clip.x() / clip.w();
+        const float ny = clip.y() / clip.w();
+        if (nx < -1.05f || nx > 1.05f || ny < -1.05f || ny > 1.05f) {
+            continue;
+        }
+        ScreenLabel sl;
+        sl.pos = QPointF((nx * 0.5 + 0.5) * vp.width(), (1.0 - (ny * 0.5 + 0.5)) * vp.height());
+        sl.text = l.text;
+        sl.zoom = tc.z;
+        sl.priority = priority;
+        screenLabels_.append(sl);
+    }
+}
+
 void MapRenderer::trimGpuCaches()
 {
     if (!gl_) {
@@ -604,12 +707,22 @@ MapRenderer::GpuTexture MapRenderer::uploadTexture(const QImage& image)
     img = qt::flipVertical(img);
     gl_->glGenTextures(1, &t.id);
     gl_->glBindTexture(GL_TEXTURE_2D, t.id);
-    gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    // 打开 Mipmap，使高分屏缩放/倾斜时底图文字不闪烁、不发虚。
+    gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     gl_->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width(), img.height(), 0, GL_RGBA,
                       GL_UNSIGNED_BYTE, img.constBits());
+    gl_->glGenerateMipmap(GL_TEXTURE_2D);
+    if (anisotropySupported_) {
+        GLfloat maxAniso = 1.f;
+        gl_->glGetFloatv(0x84FF /*GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT*/, &maxAniso);
+        const GLfloat aniso = std::min<GLfloat>(8.f, maxAniso);
+        if (aniso > 1.f) {
+            gl_->glTexParameterf(GL_TEXTURE_2D, 0x84FE /*GL_TEXTURE_MAX_ANISOTROPY_EXT*/, aniso);
+        }
+    }
     t.w = img.width();
     t.h = img.height();
     return t;
@@ -976,6 +1089,8 @@ void MapRenderer::drawStarField(const QMatrix4x4& vp)
     gl_->glUseProgram(progStars_);
     gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progStars_, "uVP"), 1, GL_FALSE,
                             vp.constData());
+    gl_->glUniform1f(gl_->glGetUniformLocation(progStars_, "uPointScale"),
+                     static_cast<float>(pixelRatio_));
     const GLint locMode = gl_->glGetUniformLocation(progStars_, "uMode");
 
     // 1. Background starfield
@@ -996,7 +1111,8 @@ void MapRenderer::drawStarField(const QMatrix4x4& vp)
             for (int i = 0; i < celestialObjects_.size(); ++i) {
                 if (celestialObjects_[i].id == hoveredCelestialId_) {
                     gl_->glUniform1i(locMode, 2);
-                    gl_->glPointSize(celestialObjects_[i].pointSize + 24.f);
+                    gl_->glPointSize((celestialObjects_[i].pointSize + 24.f)
+                                     * static_cast<float>(pixelRatio_));
                     gl_->glDisable(GL_PROGRAM_POINT_SIZE);
                     gl_->glDrawArrays(GL_POINTS, i, 1);
                     gl_->glEnable(GL_PROGRAM_POINT_SIZE);
@@ -1241,7 +1357,8 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
     }
 
     // 2. Textured globe tiles (aligned with View::kMaxZoom / TileGrid maxZoom = 22)
-    const int z = std::clamp(visibleZoom(map), 1, 22);
+    // 栅格底图可通过缩放偏移请求更低层级瓦片，放大显示以获得更大的注记文字。
+    const int z = std::clamp(visibleZoom(map) - static_cast<int>(std::lround(tileZoomBias_)), 1, 22);
     const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
     const int maxTileIdx = (1 << z) - 1;
     const Coordinate merc = proj::fromLonLat(ll.x, ll.y);
@@ -1379,7 +1496,8 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                     }
                     textureCache_.insert(tKey, tex);
                 } else {
-                    GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(tc));
+                    GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(
+                        tc, tilePixelSize(), labelScale_));
                     tex.isPlaceholder = true;
                     tex.lastUsed = ++useClock_;
                     textureCache_.insert(tKey, tex);
@@ -1424,6 +1542,9 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         GpuTexture* tex = ensureTileTexture(tc, dist2);
         if (!tex) {
             return;
+        }
+        if (screenLabelsEnabled_ && baseMap_) {
+            collectTileLabels3D(tc, grid.tileExtent(tc), mvp, vp, eye, dist2);
         }
 
         if (!tex->isPlaceholder) {
@@ -1568,7 +1689,9 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     }
     const qint64 nowMs = fadeTimer_.elapsed();
     const View* view = map.view();
-    const int z = visibleZoom(map);
+    // 栅格底图缩放偏移：请求更低层级并放大，使瓦片内注记在逻辑屏幕上更大。
+    const int z = std::max(0, visibleZoom(map)
+                                  - static_cast<int>(std::lround(tileZoomBias_)));
     const TileGrid grid = TileGrid::createForProjection(view->projectionCode());
     const QSize vp = camera.viewportSize();
     const double res = view->resolution();
@@ -1773,7 +1896,8 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                 }
                 texIt = textureCache_.insert(key, tex);
             } else {
-                GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(tc));
+                GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(
+                    tc, tilePixelSize(), labelScale_));
                 tex.isPlaceholder = true;
                 tex.lastUsed = ++useClock_;
                 texIt = textureCache_.insert(key, tex);
@@ -1807,6 +1931,9 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             texIt->lastUsed = ++useClock_;
         }
         const Extent te = grid.tileExtent(tc);
+        if (screenLabelsEnabled_ && baseMap_) {
+            collectTileLabels2D(tc, te, mvp, vp, c, item.dist2);
+        }
         GpuTexture& curTex = texIt.value();
         if (!curTex.isPlaceholder) {
             if (curTex.fading && tileFadeDurationMs_ > 0) {
@@ -1965,6 +2092,8 @@ void MapRenderer::drawVectors(const Map& map, const MapCamera& camera)
     gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progVector_, "uMVP"), 1, GL_FALSE,
                             mvp.constData());
     gl_->glDisable(GL_DEPTH_TEST);
+    // 线宽随物理像素比放大（GL 线宽上限有限，夹在 1..4）。
+    gl_->glLineWidth(static_cast<float>(std::clamp(pixelRatio_, 1.0, 4.0)));
 
     for (const auto& layer : map.layers()) {
         if (!layer || !layer->visible() || layer->layerType() != LayerType::Vector) {
@@ -2004,7 +2133,7 @@ void MapRenderer::drawVectors(const Map& map, const MapCamera& camera)
                 gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
                 gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
                                   GL_DYNAMIC_DRAW);
-                gl_->glPointSize(6.f);
+                gl_->glPointSize(6.f * static_cast<float>(pixelRatio_));
                 gl_->glDrawArrays(GL_POINTS, 0, 1);
             } else if (poly && !poly->rings().isEmpty()) {
                 for (const Coordinate& c : poly->rings().first()) {
@@ -2107,6 +2236,7 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
         return;
     }
     frameStartClock_ = useClock_;
+    screenLabels_.clear();
     const bool mode3d = map.view()->mode() == ViewMode::Mode3D;
     gl_->glClearColor(mode3d ? 0.01f : 0.08f, mode3d ? 0.02f : 0.12f,
                       mode3d ? 0.05f : 0.18f, 1.f);
@@ -2128,4 +2258,4 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
 }
 
 } // namespace render
-} // namespace ol
+} // namespace maplite

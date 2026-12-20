@@ -3,21 +3,21 @@
  * Loads demo assets and exercises MapWidget APIs without requiring a display
  * (QT_QPA_PLATFORM=offscreen). Companion to the interactive demo GUI.
  */
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/core/TileGrid.h"
-#include "qtopenlayers/qt/MapWidget.h"
-#include "qtopenlayers/qt/QtCompat.h"
-#include "qtopenlayers/reproj/TileReprojector.h"
-#include "qtopenlayers/source/MBTilesTileSource.h"
-#include "qtopenlayers/source/OfflineDirectoryTileSource.h"
-#include "qtopenlayers/source/XYZTileSource.h"
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/qt/MapWidget.h"
+#include "maplite/qt/QtCompat.h"
+#include "maplite/reproj/TileReprojector.h"
+#include "maplite/source/MBTilesTileSource.h"
+#include "maplite/source/OfflineDirectoryTileSource.h"
+#include "maplite/source/XYZTileSource.h"
 
 #include <QFileInfo>
 #include <QSignalSpy>
 #include <QtTest>
 
-using namespace ol;
-using namespace ol::qt;
+using namespace maplite;
+using namespace maplite::qt;
 
 class TestFunctionalVerification : public QObject {
     Q_OBJECT
@@ -38,7 +38,7 @@ void TestFunctionalVerification::initTestCase()
 
 void TestFunctionalVerification::verifyAssetsPresent()
 {
-    const QString root = QStringLiteral(QTOL_ASSETS_DIR);
+    const QString root = QStringLiteral(MLQT_ASSETS_DIR);
     QVERIFY(QFileInfo::exists(root + QStringLiteral("/terrain/demo_mountain.asc")));
     QVERIFY(QFileInfo::exists(root + QStringLiteral("/models/landmark_tower.obj")));
     QVERIFY(QFileInfo::exists(root + QStringLiteral("/models/modern_building.obj")));
@@ -52,13 +52,13 @@ void TestFunctionalVerification::verifyAssetsPresent()
 void TestFunctionalVerification::verifyOfflineTilesAndMbtiles()
 {
     source::OfflineDirectoryTileSource dir;
-    QVERIFY(dir.open(QStringLiteral(QTOL_ASSETS_DIR "/tiles")));
+    QVERIFY(dir.open(QStringLiteral(MLQT_ASSETS_DIR "/tiles")));
     const QImage img = dir.getTile(TileCoord{0, 0, 0});
     QVERIFY(!img.isNull());
     QCOMPARE(img.width(), 256);
 
     source::MBTilesTileSource mb;
-    QVERIFY(mb.open(QStringLiteral(QTOL_ASSETS_DIR "/tiles/demo_raster.mbtiles")));
+    QVERIFY(mb.open(QStringLiteral(MLQT_ASSETS_DIR "/tiles/demo_raster.mbtiles")));
     const QImage mbImg = mb.getRasterTile(TileCoord{0, 0, 0});
     QVERIFY(!mbImg.isNull());
 }
@@ -72,13 +72,13 @@ void TestFunctionalVerification::verifyMapWidgetDemoWorkflow()
     w.setViewMode(ViewMode::Mode3D);
     QCOMPARE(w.viewMode(), ViewMode::Mode3D);
 
-    QVERIFY(w.loadGeoJsonFile(QStringLiteral(QTOL_ASSETS_DIR "/vector/demo_features.geojson")));
+    QVERIFY(w.loadGeoJsonFile(QStringLiteral(MLQT_ASSETS_DIR "/vector/demo_features.geojson")));
     QVERIFY(w.demoVectorSource()->count() >= 3);
 
-    QVERIFY(w.loadTerrainFile(QStringLiteral(QTOL_ASSETS_DIR "/terrain/demo_mountain.asc")));
+    QVERIFY(w.loadTerrainFile(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc")));
     QVERIFY(w.map()->terrainLayer() != nullptr);
 
-    QVERIFY(w.loadModelFile(QStringLiteral(QTOL_ASSETS_DIR "/models/landmark_tower.obj"),
+    QVERIFY(w.loadModelFile(QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"),
                             116.3974, 39.9093));
     QVERIFY(w.map()->model3DLayer() != nullptr);
     QVERIFY(w.map()->model3DLayer()->instances().size() >= 1);

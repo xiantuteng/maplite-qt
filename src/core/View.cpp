@@ -1,10 +1,10 @@
-#include "qtopenlayers/core/View.h"
+#include "maplite/core/View.h"
 
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 
 View::View(QObject* parent)
     : QObject(parent)
@@ -157,4 +157,4 @@ void View::fitExtent(const Extent& extent, int widthPx, int heightPx, double pad
     setResolution(res);
 }
 
-} // namespace ol
+} // namespace maplite

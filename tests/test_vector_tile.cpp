@@ -1,15 +1,15 @@
-#include "qtopenlayers/format/MvtFormat.h"
-#include "qtopenlayers/geom/Geometry.h"
-#include "qtopenlayers/qt/QtCompat.h"
-#include "qtopenlayers/source/VectorTileSource.h"
+#include "maplite/format/MvtFormat.h"
+#include "maplite/geom/Geometry.h"
+#include "maplite/qt/QtCompat.h"
+#include "maplite/source/VectorTileSource.h"
 
 #include <QtTest>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 
-using namespace ol;
-using namespace ol::format;
+using namespace maplite;
+using namespace maplite::format;
 
 class TestVectorTile : public QObject {
     Q_OBJECT
@@ -22,7 +22,7 @@ private slots:
 
 void TestVectorTile::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 }
 
 namespace {

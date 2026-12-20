@@ -1,22 +1,26 @@
-#include "qtopenlayers/qt/MapWidget.h"
+#include "maplite/qt/MapWidget.h"
 
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/feature/GeoJsonFormat.h"
-#include "qtopenlayers/layer/BaseLayer.h"
-#include "qtopenlayers/qt/QtCompat.h"
-#include "qtopenlayers/source/ModelLoader.h"
-#include "qtopenlayers/source/TerrainSource.h"
-#include "qtopenlayers/source/VectorSource.h"
+#include "maplite/core/Projection.h"
+#include "maplite/feature/GeoJsonFormat.h"
+#include "maplite/layer/BaseLayer.h"
+#include "maplite/qt/QtCompat.h"
+#include "maplite/source/ModelLoader.h"
+#include "maplite/source/TerrainSource.h"
+#include "maplite/source/VectorSource.h"
 
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontMetricsF>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
 #include <QSurfaceFormat>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 namespace qt {
 
 MapWidget::MapWidget(QWidget* parent)
@@ -56,6 +60,12 @@ MapWidget::MapWidget(QWidget* parent)
         pendingTileTextures_.clear();
         update();
     });
+    connect(baseMap_, &source::XYZTileSource::renderOptionsChanged, this, [this]() {
+        // 像素比/字号变化后旧纹理与位图缓存全部失效。
+        tileTexturesDirty_ = true;
+        pendingTileTextures_.clear();
+        update();
+    });
     connect(baseMap_, &source::XYZTileSource::tileReady, this, [this](TileCoord coord, QImage img) {
         const QString key = QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
         pendingTileTextures_.insert(key, PendingTile{coord, img});
@@ -64,6 +74,8 @@ MapWidget::MapWidget(QWidget* parent)
 
     animTimer_.setInterval(16);
     connect(&animTimer_, &QTimer::timeout, this, &MapWidget::onAnimationTick);
+    lastEffectivePixelRatio_ = effectivePixelRatio();
+    applyDisplayOptions();
 }
 
 MapWidget::~MapWidget()
@@ -190,6 +202,193 @@ QString MapWidget::tileCacheDirectory() const
 void MapWidget::setTileCacheDirectory(const QString& dir)
 {
     baseMap_->setCacheDirectory(dir);
+}
+
+void MapWidget::setDisplayScaleMode(DisplayScaleMode mode)
+{
+    switch (mode) {
+    case DisplayScaleMode::Auto:
+    case DisplayScaleMode::Percent100:
+    case DisplayScaleMode::Percent125:
+    case DisplayScaleMode::Percent150:
+    case DisplayScaleMode::Percent200:
+        break;
+    default:
+        return;
+    }
+    if (displayScaleMode_ == mode) {
+        return;
+    }
+    displayScaleMode_ = mode;
+    applyDisplayOptions();
+    update();
+}
+
+void MapWidget::setDisplayScalePercent(int percent)
+{
+    switch (percent) {
+    case 0:
+        setDisplayScaleMode(DisplayScaleMode::Auto);
+        break;
+    case 100:
+        setDisplayScaleMode(DisplayScaleMode::Percent100);
+        break;
+    case 125:
+        setDisplayScaleMode(DisplayScaleMode::Percent125);
+        break;
+    case 150:
+        setDisplayScaleMode(DisplayScaleMode::Percent150);
+        break;
+    case 200:
+        setDisplayScaleMode(DisplayScaleMode::Percent200);
+        break;
+    default:
+        break;
+    }
+}
+
+double MapWidget::userDisplayScale() const
+{
+    if (displayScaleMode_ == DisplayScaleMode::Auto) {
+        return 1.0;
+    }
+    return static_cast<double>(displayScaleMode_) / 100.0;
+}
+
+double MapWidget::devicePixelRatio() const
+{
+    return std::clamp(static_cast<double>(devicePixelRatioF()), 1.0, 4.0);
+}
+
+double MapWidget::effectivePixelRatio() const
+{
+    return std::clamp(devicePixelRatio() * userDisplayScale(), 1.0, 4.0);
+}
+
+double MapWidget::effectiveLabelScale() const
+{
+    return userDisplayScale();
+}
+
+bool MapWidget::screenSpaceLabelsEnabled() const
+{
+    return baseMap_ ? baseMap_->screenSpaceLabelsEnabled() : false;
+}
+
+void MapWidget::setScreenSpaceLabelsEnabled(bool enabled)
+{
+    if (!baseMap_ || baseMap_->screenSpaceLabelsEnabled() == enabled) {
+        renderer_.setScreenLabelsEnabled(enabled);
+        return;
+    }
+    baseMap_->setScreenSpaceLabelsEnabled(enabled);
+    renderer_.setScreenLabelsEnabled(enabled);
+    update();
+}
+
+double MapWidget::tileZoomBiasForSource() const
+{
+    if (!baseMap_) {
+        return 0.0;
+    }
+    const source::BaseMapPreset preset = baseMap_->preset();
+    // 矢量源与离线占位网格不做缩放偏移；栅格底图按显示倍率取 log2 层级。
+    if (preset == source::BaseMapPreset::OfflineGrid
+        || preset == source::BaseMapPreset::MapLibreVector) {
+        return 0.0;
+    }
+    const double user = userDisplayScale();
+    if (user <= 1.01) {
+        return 0.0;
+    }
+    return static_cast<double>(std::lround(std::log2(user)));
+}
+
+void MapWidget::updateTileTextureBudget()
+{
+    const int r = std::max(1, static_cast<int>(std::lround(effectivePixelRatio())));
+    // 高分屏单张纹理显存占用按 r^2 增长，动态降低纹理数量预算。
+    const int budget = std::max(64, 256 / (r * r));
+    renderer_.setTileTextureCacheCapacity(budget);
+}
+
+void MapWidget::applyDisplayOptions(bool force)
+{
+    Q_UNUSED(force);
+    const double user = userDisplayScale();
+    const double pr = effectivePixelRatio();
+    if (baseMap_) {
+        baseMap_->setPixelRatio(pr);
+        baseMap_->setLabelScale(user);
+    }
+    renderer_.setPixelRatio(pr);
+    renderer_.setLabelScale(user);
+    renderer_.setTileZoomBias(tileZoomBiasForSource());
+    renderer_.setScreenLabelsEnabled(screenSpaceLabelsEnabled());
+    if (std::abs(pr - lastEffectivePixelRatio_) > 1e-4) {
+        lastEffectivePixelRatio_ = pr;
+        updateTileTextureBudget();
+    }
+}
+
+void MapWidget::drawScreenLabels()
+{
+    QVector<render::MapRenderer::ScreenLabel> labels = renderer_.takeScreenLabels();
+    if (labels.isEmpty()) {
+        return;
+    }
+    std::sort(labels.begin(), labels.end(),
+              [](const render::MapRenderer::ScreenLabel& a,
+                 const render::MapRenderer::ScreenLabel& b) {
+                  if (a.zoom != b.zoom) {
+                      return a.zoom > b.zoom;
+                  }
+                  return a.priority < b.priority;
+              });
+
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+    QFont f = p.font();
+    const int fontPixels = std::max(
+        8, static_cast<int>(std::lround(12.0 * effectiveLabelScale())));
+    f.setPixelSize(fontPixels);
+    p.setFont(f);
+    const QFontMetricsF fm(f);
+    const double halo = std::max(1.0, effectiveLabelScale() * 1.5);
+    QVector<QRectF> occupied;
+    occupied.reserve(128);
+    int drawn = 0;
+    for (const auto& label : labels) {
+        if (drawn >= 200) {
+            break;
+        }
+        if (label.text.isEmpty()) {
+            continue;
+        }
+        const QRectF tb = fm.boundingRect(label.text);
+        // 标签放在点的右上方。
+        const QPointF origin(label.pos.x() + 4.0, label.pos.y() - 4.0 - tb.height());
+        const QRectF box(origin.x() - 2.0, origin.y() - 2.0, tb.width() + 4.0, tb.height() + 4.0);
+        bool collides = false;
+        for (const QRectF& r : occupied) {
+            if (r.intersects(box)) {
+                collides = true;
+                break;
+            }
+        }
+        if (collides) {
+            continue;
+        }
+        occupied.append(box);
+        QPainterPath path;
+        path.addText(QPointF(origin.x(), origin.y() + fm.ascent()), f, label.text);
+        p.setPen(QPen(QColor(255, 255, 255, 230), halo));
+        p.setBrush(QColor(46, 60, 80));
+        p.drawPath(path);
+        ++drawn;
+    }
+    p.end();
 }
 
 void MapWidget::toggleViewMode()
@@ -365,6 +564,8 @@ void MapWidget::fitExtent(double minLon, double minLat, double maxLon, double ma
 void MapWidget::setBaseMapPreset(int preset)
 {
     baseMap_->setPreset(static_cast<source::BaseMapPreset>(preset));
+    // 切换到栅格/矢量源后需要同步缩放偏移与高分屏内容参数。
+    applyDisplayOptions(true);
     update();
 }
 
@@ -378,7 +579,7 @@ bool MapWidget::loadTerrainFile(const QString& path)
 {
     auto ascii = std::make_shared<source::AsciiGridTerrainSource>();
     if (!ascii->load(path)) {
-#if defined(QTOL_HAVE_GDAL) && QTOL_HAVE_GDAL
+#if defined(MLQT_HAVE_GDAL) && MLQT_HAVE_GDAL
         auto gdal = std::make_shared<source::GdalTerrainSource>();
         if (!gdal->load(path)) {
             return false;
@@ -489,6 +690,7 @@ void MapWidget::initializeGL()
     gl_->initializeOpenGLFunctions();
     glReady_ = renderer_.initialize(gl_);
     syncRendererSources();
+    applyDisplayOptions(true);
     if (auto models = map_->model3DLayer()) {
         renderer_.clearModels();
         const auto& instances = models->instances();
@@ -506,6 +708,8 @@ void MapWidget::resizeGL(int w, int h)
         const qreal dpr = devicePixelRatioF();
         gl_->glViewport(0, 0, static_cast<GLsizei>(w * dpr), static_cast<GLsizei>(h * dpr));
     }
+    // 跨屏拖动时设备像素比可能变化，及时重算内容像素比。
+    applyDisplayOptions();
 }
 
 void MapWidget::syncCamera()
@@ -521,6 +725,7 @@ void MapWidget::paintGL()
     if (!glReady_ || !gl_) {
         return;
     }
+    applyDisplayOptions();
     if (tileTexturesDirty_) {
         renderer_.clearTileTextures();
         tileTexturesDirty_ = false;
@@ -534,6 +739,7 @@ void MapWidget::paintGL()
     syncCamera();
     syncRendererSources();
     renderer_.render(*map_, camera_);
+    drawScreenLabels();
     if (renderer_.hasActiveTileFades() && !fadeRepaintScheduled_) {
         fadeRepaintScheduled_ = true;
         QTimer::singleShot(16, this, [this]() {
@@ -707,4 +913,4 @@ void MapWidget::wheelEvent(QWheelEvent* event)
 }
 
 } // namespace qt
-} // namespace ol
+} // namespace maplite

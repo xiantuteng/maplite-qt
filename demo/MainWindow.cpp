@@ -1,9 +1,9 @@
 #include "MainWindow.h"
 
-#include "qtopenlayers/core/View.h"
-#include "qtopenlayers/qt/LayerListModel.h"
-#include "qtopenlayers/qt/MapWidget.h"
-#include "qtopenlayers/source/XYZTileSource.h"
+#include "maplite/core/View.h"
+#include "maplite/qt/LayerListModel.h"
+#include "maplite/qt/MapWidget.h"
+#include "maplite/source/XYZTileSource.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -20,22 +20,22 @@
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(QStringLiteral("QtOpenLayers Demo — 功能验证"));
+    setWindowTitle(QStringLiteral("MapLiteQt Demo — 功能验证"));
 
-    mapWidget_ = new ol::qt::MapWidget(this);
+    mapWidget_ = new maplite::qt::MapWidget(this);
     setCentralWidget(mapWidget_);
     mapWidget_->flyTo(116.3974, 39.9093, 11.0, 50.0);
-    mapWidget_->setBaseMapPreset(static_cast<int>(ol::source::BaseMapPreset::OfflineGrid));
+    mapWidget_->setBaseMapPreset(static_cast<int>(maplite::source::BaseMapPreset::OfflineGrid));
     // Seed demo assets for interactive verification.
-    mapWidget_->loadGeoJsonFile(QStringLiteral(QTOL_ASSETS_DIR "/vector/demo_features.geojson"));
-    mapWidget_->loadTerrainFile(QStringLiteral(QTOL_ASSETS_DIR "/terrain/demo_mountain.asc"));
-    mapWidget_->loadModelFile(QStringLiteral(QTOL_ASSETS_DIR "/models/landmark_tower.obj"),
+    mapWidget_->loadGeoJsonFile(QStringLiteral(MLQT_ASSETS_DIR "/vector/demo_features.geojson"));
+    mapWidget_->loadTerrainFile(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc"));
+    mapWidget_->loadModelFile(QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"),
                               116.3974, 39.9093);
 
     auto* toolbar = addToolBar(QStringLiteral("Main"));
     toolbar->addAction(QStringLiteral("2D/3D"), this, &MainWindow::onModeToggle);
-    toolbar->addAction(QStringLiteral("Zoom+"), mapWidget_, &ol::qt::MapWidget::zoomIn);
-    toolbar->addAction(QStringLiteral("Zoom-"), mapWidget_, &ol::qt::MapWidget::zoomOut);
+    toolbar->addAction(QStringLiteral("Zoom+"), mapWidget_, &maplite::qt::MapWidget::zoomIn);
+    toolbar->addAction(QStringLiteral("Zoom-"), mapWidget_, &maplite::qt::MapWidget::zoomOut);
     toolbar->addAction(QStringLiteral("加载地形"), this, &MainWindow::onLoadTerrain);
     toolbar->addAction(QStringLiteral("加载模型"), this, &MainWindow::onLoadModel);
     toolbar->addAction(QStringLiteral("飞行演示"), this, [this]() {
@@ -54,21 +54,34 @@ MainWindow::MainWindow(QWidget* parent)
 
     baseMapCombo_ = new QComboBox(this);
     baseMapCombo_->addItem(QStringLiteral("Offline Grid"),
-                           static_cast<int>(ol::source::BaseMapPreset::OfflineGrid));
+                           static_cast<int>(maplite::source::BaseMapPreset::OfflineGrid));
     baseMapCombo_->addItem(QStringLiteral("OpenStreetMap"),
-                           static_cast<int>(ol::source::BaseMapPreset::OpenStreetMap));
+                           static_cast<int>(maplite::source::BaseMapPreset::OpenStreetMap));
     baseMapCombo_->addItem(QStringLiteral("Esri Imagery"),
-                           static_cast<int>(ol::source::BaseMapPreset::EsriWorldImagery));
+                           static_cast<int>(maplite::source::BaseMapPreset::EsriWorldImagery));
     baseMapCombo_->addItem(QStringLiteral("ArcGIS Street"),
-                           static_cast<int>(ol::source::BaseMapPreset::ArcGISWorldStreet));
+                           static_cast<int>(maplite::source::BaseMapPreset::ArcGISWorldStreet));
     baseMapCombo_->addItem(QStringLiteral("MapLibre MVT (矢量瓦片)"),
-                           static_cast<int>(ol::source::BaseMapPreset::MapLibreVector));
+                           static_cast<int>(maplite::source::BaseMapPreset::MapLibreVector));
     baseMapCombo_->addItem(QStringLiteral("CARTO Voyager"),
-                           static_cast<int>(ol::source::BaseMapPreset::CartoVoyager));
+                           static_cast<int>(maplite::source::BaseMapPreset::CartoVoyager));
     toolbar->addWidget(new QLabel(QStringLiteral(" 底图: "), this));
     toolbar->addWidget(baseMapCombo_);
     connect(baseMapCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MainWindow::onBaseMapChanged);
+
+    auto* scaleCombo = new QComboBox(this);
+    scaleCombo->addItem(QStringLiteral("自动"), 0);
+    scaleCombo->addItem(QStringLiteral("100%"), 100);
+    scaleCombo->addItem(QStringLiteral("125%"), 125);
+    scaleCombo->addItem(QStringLiteral("150%"), 150);
+    scaleCombo->addItem(QStringLiteral("200%"), 200);
+    toolbar->addWidget(new QLabel(QStringLiteral(" 显示倍率: "), this));
+    toolbar->addWidget(scaleCombo);
+    connect(scaleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this, scaleCombo](int index) {
+                mapWidget_->setDisplayScalePercent(scaleCombo->itemData(index).toInt());
+            });
 
     projectionCombo_ = new QComboBox(this);
     projectionCombo_->addItem(QStringLiteral("EPSG:3857"), QStringLiteral("EPSG:3857"));
@@ -83,16 +96,22 @@ MainWindow::MainWindow(QWidget* parent)
     auto* previewCheck = new QCheckBox(QStringLiteral("预览缓存"), this);
     previewCheck->setChecked(mapWidget_->tilePreviewEnabled());
     toolbar->addWidget(previewCheck);
-    connect(previewCheck, &QCheckBox::toggled, mapWidget_, &ol::qt::MapWidget::setTilePreviewEnabled);
+    connect(previewCheck, &QCheckBox::toggled, mapWidget_, &maplite::qt::MapWidget::setTilePreviewEnabled);
 
     auto* starCheck = new QCheckBox(QStringLiteral("星系交互"), this);
     starCheck->setChecked(mapWidget_->starFieldInteractive());
     toolbar->addWidget(starCheck);
-    connect(starCheck, &QCheckBox::toggled, mapWidget_, &ol::qt::MapWidget::setStarFieldInteractive);
+    connect(starCheck, &QCheckBox::toggled, mapWidget_, &maplite::qt::MapWidget::setStarFieldInteractive);
+
+    auto* labelCheck = new QCheckBox(QStringLiteral("清晰文字"), this);
+    labelCheck->setChecked(mapWidget_->screenSpaceLabelsEnabled());
+    toolbar->addWidget(labelCheck);
+    connect(labelCheck, &QCheckBox::toggled, mapWidget_,
+            &maplite::qt::MapWidget::setScreenSpaceLabelsEnabled);
 
     auto* dock = new QDockWidget(QStringLiteral("图层"), this);
     layerView_ = new QListView(dock);
-    layerModel_ = new ol::qt::LayerListModel(this);
+    layerModel_ = new maplite::qt::LayerListModel(this);
     layerModel_->setMap(mapWidget_->map());
     layerView_->setModel(layerModel_);
     dock->setWidget(layerView_);
@@ -101,29 +120,29 @@ MainWindow::MainWindow(QWidget* parent)
     statusLabel_ = new QLabel(QStringLiteral("就绪"), this);
     statusBar()->addWidget(statusLabel_, 1);
 
-    connect(mapWidget_, &ol::qt::MapWidget::cursorGeoMoved, this, &MainWindow::onCursorMoved);
-    connect(mapWidget_, &ol::qt::MapWidget::terrainLoaded, this, [this](const QString& path) {
+    connect(mapWidget_, &maplite::qt::MapWidget::cursorGeoMoved, this, &MainWindow::onCursorMoved);
+    connect(mapWidget_, &maplite::qt::MapWidget::terrainLoaded, this, [this](const QString& path) {
         statusLabel_->setText(QStringLiteral("地形已加载: %1").arg(path));
         layerModel_->refresh();
     });
-    connect(mapWidget_, &ol::qt::MapWidget::modelLoaded, this,
+    connect(mapWidget_, &maplite::qt::MapWidget::modelLoaded, this,
             [this](const QString& id, const QString& path) {
                 Q_UNUSED(id);
                 statusLabel_->setText(QStringLiteral("模型已加载: %1").arg(path));
                 layerModel_->refresh();
             });
-    connect(mapWidget_, &ol::qt::MapWidget::modelClicked, this,
+    connect(mapWidget_, &maplite::qt::MapWidget::modelClicked, this,
             [this](const QString& id) {
                 statusLabel_->setText(QStringLiteral("拾取模型: %1").arg(id));
             });
-    connect(mapWidget_, &ol::qt::MapWidget::celestialHovered, this,
+    connect(mapWidget_, &maplite::qt::MapWidget::celestialHovered, this,
             [this](const QString& id, const QString& name, const QString& info) {
                 if (id.isEmpty()) {
                     return;
                 }
                 statusLabel_->setText(QStringLiteral("星系: %1 — %2").arg(name, info));
             });
-    connect(mapWidget_, &ol::qt::MapWidget::celestialClicked, this,
+    connect(mapWidget_, &maplite::qt::MapWidget::celestialClicked, this,
             [this](const QString& id, const QString& name, const QString& info) {
                 Q_UNUSED(id);
                 const QString text = QStringLiteral("%1\n%2").arg(name, info);
@@ -142,7 +161,7 @@ void MainWindow::onBaseMapChanged(int index)
 {
     const int preset = baseMapCombo_->itemData(index).toInt();
     mapWidget_->setBaseMapPreset(preset);
-    if (preset == static_cast<int>(ol::source::BaseMapPreset::MapLibreVector)
+    if (preset == static_cast<int>(maplite::source::BaseMapPreset::MapLibreVector)
         && mapWidget_->zoom() > 5.0) {
         mapWidget_->setZoom(3.5);
     }
@@ -158,7 +177,7 @@ void MainWindow::onLoadTerrain()
 {
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("选择 DEM (.asc)"),
-        QStringLiteral(QTOL_ASSETS_DIR "/terrain"),
+        QStringLiteral(MLQT_ASSETS_DIR "/terrain"),
         QStringLiteral("ASCII Grid (*.asc);;All (*)"));
     if (!path.isEmpty()) {
         mapWidget_->loadTerrainFile(path);
@@ -169,7 +188,7 @@ void MainWindow::onLoadModel()
 {
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("选择 3D 模型"),
-        QStringLiteral(QTOL_ASSETS_DIR "/models"),
+        QStringLiteral(MLQT_ASSETS_DIR "/models"),
         QStringLiteral("Models (*.obj *.glb *.gltf *.fbx);;All (*)"));
     if (!path.isEmpty()) {
         mapWidget_->loadModelFile(path, mapWidget_->centerLon(), mapWidget_->centerLat());
@@ -185,5 +204,5 @@ void MainWindow::onCursorMoved(double lon, double lat, double elev)
                               .arg(mapWidget_->zoom(), 0, 'f', 2)
                               .arg(mapWidget_->pitchDeg(), 0, 'f', 1)
                               .arg(mapWidget_->rotationDeg(), 0, 'f', 1)
-                              .arg(mapWidget_->viewMode() == ol::ViewMode::Mode3D ? "3D" : "2D"));
+                              .arg(mapWidget_->viewMode() == maplite::ViewMode::Mode3D ? "3D" : "2D"));
 }

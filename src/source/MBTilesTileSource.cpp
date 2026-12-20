@@ -1,4 +1,4 @@
-#include "qtopenlayers/source/MBTilesTileSource.h"
+#include "maplite/source/MBTilesTileSource.h"
 
 #include <QBuffer>
 #include <QDir>
@@ -8,7 +8,7 @@
 #include <QUuid>
 #include <QVariant>
 
-namespace ol {
+namespace maplite {
 namespace source {
 
 MBTilesTileSource::MBTilesTileSource(QObject* parent)
@@ -258,4 +258,4 @@ bool MBTilesTileSource::createRasterMbtiles(const QString& filePath,
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

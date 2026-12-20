@@ -1,14 +1,14 @@
-#include "qtopenlayers/core/Map.h"
-#include "qtopenlayers/core/View.h"
-#include "qtopenlayers/layer/BaseLayer.h"
-#include "qtopenlayers/qt/LayerListModel.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/core/Map.h"
+#include "maplite/core/View.h"
+#include "maplite/layer/BaseLayer.h"
+#include "maplite/qt/LayerListModel.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
 #include <QSignalSpy>
 #include <cmath>
 
-using namespace ol;
+using namespace maplite;
 
 class TestViewMapAndLayerModel : public QObject {
     Q_OBJECT
@@ -23,7 +23,7 @@ private slots:
 
 void TestViewMapAndLayerModel::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 }
 
 void TestViewMapAndLayerModel::zoomResolutionRoundTrip()

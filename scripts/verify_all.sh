@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# QtOpenLayers full functional verification (Qt 5.15 + Qt 6).
+# MapLiteQt full functional verification (Qt 5.15 + Qt 6).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -14,15 +14,15 @@ run_suite() {
   local build="build-${name}"
   echo "==== Configure ${name} (Qt ${ver}) ===="
   cmake -S . -B "${build}" -G Ninja \
-    -DQTOL_QT_VERSION="${ver}" \
-    -DQTOL_BUILD_DEMO=ON \
-    -DQTOL_BUILD_TESTS=ON \
+    -DMLQT_QT_VERSION="${ver}" \
+    -DMLQT_BUILD_DEMO=ON \
+    -DMLQT_BUILD_TESTS=ON \
     -DCMAKE_PREFIX_PATH="${prefix}"
   echo "==== Build ${name} ===="
   cmake --build "${build}"
   echo "==== CTest ${name} ===="
   ctest --test-dir "${build}" --output-on-failure
-  test -x "${build}/demo-qt-openlayers"
+  test -x "${build}/demo-maplite-qt"
   echo "==== ${name} OK (demo binary present) ===="
 }
 

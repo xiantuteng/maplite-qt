@@ -1,6 +1,8 @@
-# QtOpenLayers
+# MapLiteQt
 
-基于 Qt Widgets (`QOpenGLWidget`) 的 OpenLayers 风格 C++ 地图组件：2D/3D 双模式、XYZ/离线/矢量瓦片、底图重投影、地形与 3D 模型。
+轻量级纯原生 Qt（Qt 5/6 + OpenGL）二三维一体地图组件，基于 `QOpenGLWidget`，支持 OpenLayers 风格 API、XYZ/离线/矢量瓦片、底图重投影、地形与 3D 模型。
+
+仓库地址：[`xiantuteng/maplite-qt`](https://github.com/xiantuteng/maplite-qt)
 
 ## 环境要求
 
@@ -21,13 +23,13 @@ chmod +x scripts/verify_all.sh
 
 ```bash
 # Qt 6
-cmake -S . -B build-qt6 -G Ninja -DQTOL_QT_VERSION=6 -DQTOL_BUILD_DEMO=ON \
+cmake -S . -B build-qt6 -G Ninja -DMLQT_QT_VERSION=6 -DMLQT_BUILD_DEMO=ON \
   -DCMAKE_PREFIX_PATH="/opt/homebrew;/opt/homebrew/opt/qtbase;/opt/homebrew/opt/qttools"
 cmake --build build-qt6
 ctest --test-dir build-qt6 --output-on-failure
 
 # Qt 5.15
-cmake -S . -B build-qt5 -G Ninja -DQTOL_QT_VERSION=5 -DQTOL_BUILD_DEMO=ON \
+cmake -S . -B build-qt5 -G Ninja -DMLQT_QT_VERSION=5 -DMLQT_BUILD_DEMO=ON \
   -DCMAKE_PREFIX_PATH="/opt/homebrew/opt/qt@5"
 cmake --build build-qt5
 ctest --test-dir build-qt5 --output-on-failure
@@ -37,14 +39,23 @@ ctest --test-dir build-qt5 --output-on-failure
 
 | 程序 | 说明 |
 | :--- | :--- |
-| `demo-qt-openlayers` | 交互式桌面 Demo：2D/3D、底图、投影、地形、模型、图层列表 |
+| `demo-maplite-qt` | 交互式桌面 Demo：2D/3D、底图、投影、地形、模型、图层列表、显示倍率 |
 | `test_functional_verification` | 离屏端到端功能验收（资产 / 离线瓦片 / MBTiles / MapWidget 工作流 / 重投影） |
+| `test_hidpi_display` | HiDPI 验证（程序化/矢量瓦片分辨率、@2x 缓存隔离、显示倍率与屏幕空间标签） |
 | Steps 1–9 单元测试 | 各模块配套 QtTest，经 CTest 汇总 |
+
+### HiDPI / Retina 显示
+
+- 工具栏“显示倍率”支持自动 / 100% / 125% / 150% / 200%；内容像素比取 `devicePixelRatio × 显示倍率`（限制 1..4）。
+- 矢量瓦片与离线占位瓦片按内容像素比光栅化（256px → 512/768/1024px）；CARTO Voyager 在倍率 ≥150% 时请求 `@2x` 瓦片，并与 1x 分开缓存。
+- 栅格底图按显示倍率的 `log2` 层级请求更低层级瓦片并放大，使底图注记更大；纹理开启 Mipmap 与各向异性过滤。
+- “清晰文字”开启后，MVT 文字从位图剥离，改由 `QPainter` 在屏幕空间绘制（带避让与白色光晕，3D 模式同样可见）。
+- 矢量瓦片磁盘缓存保存原始 PBF，切换像素比时按新倍率重新光栅化。
 
 启动 Demo：
 
 ```bash
-./build-qt6/demo-qt-openlayers
+./build-qt6/demo-maplite-qt
 ```
 
 ## 实施进度

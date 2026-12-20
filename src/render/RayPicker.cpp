@@ -1,11 +1,11 @@
-#include "qtopenlayers/render/RayPicker.h"
+#include "maplite/render/RayPicker.h"
 
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
-namespace ol {
+namespace maplite {
 namespace render {
 
 bool RayPicker::intersectAABB(const Ray& ray, const source::AABB& box, float& tNear, float& tFar)
@@ -73,4 +73,4 @@ std::optional<float> RayPicker::intersectModel(const Ray& worldRay,
 }
 
 } // namespace render
-} // namespace ol
+} // namespace maplite

@@ -1,12 +1,12 @@
 #include "MainWindow.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QApplication>
 #include <QSurfaceFormat>
 
 int main(int argc, char* argv[])
 {
-    ol::qt::configureHighDpi();
+    maplite::qt::configureHighDpi();
 
     QSurfaceFormat fmt;
     fmt.setVersion(3, 3);
@@ -15,7 +15,7 @@ int main(int argc, char* argv[])
     QSurfaceFormat::setDefaultFormat(fmt);
 
     QApplication app(argc, argv);
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 
     MainWindow w;
     w.resize(1280, 800);

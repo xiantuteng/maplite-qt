@@ -1,16 +1,16 @@
-#include "qtopenlayers/source/MBTilesTileSource.h"
-#include "qtopenlayers/source/OfflineDirectoryTileSource.h"
-#include "qtopenlayers/source/ProceduralTileGenerator.h"
-#include "qtopenlayers/source/TileCoord.h"
-#include "qtopenlayers/source/XYZTileSource.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/source/MBTilesTileSource.h"
+#include "maplite/source/OfflineDirectoryTileSource.h"
+#include "maplite/source/ProceduralTileGenerator.h"
+#include "maplite/source/TileCoord.h"
+#include "maplite/source/XYZTileSource.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
 #include <QDir>
 #include <QTemporaryDir>
 
-using namespace ol;
-using namespace ol::source;
+using namespace maplite;
+using namespace maplite::source;
 
 class TestTileAndOfflineSources : public QObject {
     Q_OBJECT
@@ -28,7 +28,7 @@ private slots:
 
 void TestTileAndOfflineSources::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 }
 
 void TestTileAndOfflineSources::urlTemplateExpansion()

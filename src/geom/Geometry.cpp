@@ -1,10 +1,10 @@
-#include "qtopenlayers/geom/Geometry.h"
-#include "qtopenlayers/core/Projection.h"
+#include "maplite/geom/Geometry.h"
+#include "maplite/core/Projection.h"
 
 #include <algorithm>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 namespace geom {
 namespace {
 
@@ -210,4 +210,4 @@ QVector<int> Polygon::triangulate() const
 }
 
 } // namespace geom
-} // namespace ol
+} // namespace maplite

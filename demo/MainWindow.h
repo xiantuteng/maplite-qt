@@ -2,7 +2,7 @@
 
 #include <QMainWindow>
 
-namespace ol {
+namespace maplite {
 namespace qt {
 class MapWidget;
 class LayerListModel;
@@ -27,8 +27,8 @@ private slots:
     void onProjectionChanged(int index);
 
 private:
-    ol::qt::MapWidget* mapWidget_ = nullptr;
-    ol::qt::LayerListModel* layerModel_ = nullptr;
+    maplite::qt::MapWidget* mapWidget_ = nullptr;
+    maplite::qt::LayerListModel* layerModel_ = nullptr;
     QListView* layerView_ = nullptr;
     QLabel* statusLabel_ = nullptr;
     QComboBox* baseMapCombo_ = nullptr;

@@ -1,0 +1,21 @@
+#pragma once
+
+#include "maplite/core/Types.h"
+
+#include <QImage>
+
+namespace maplite {
+namespace source {
+
+class ProceduralTileGenerator {
+public:
+    /**
+     * 生成离线兜底占位瓦片（网格 + 水印）。
+     * tileSize 为物理像素尺寸（高分屏可传入 512/1024），
+     * labelScale 用于进一步放大水印文字（对应界面“显示倍率”）。
+     */
+    static QImage generate(const TileCoord& coord, int tileSize = 256, double labelScale = 1.0);
+};
+
+} // namespace source
+} // namespace maplite

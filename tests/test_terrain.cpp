@@ -1,15 +1,15 @@
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/render/TerrainMeshBuilder.h"
-#include "qtopenlayers/source/TerrainSource.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/core/Projection.h"
+#include "maplite/render/TerrainMeshBuilder.h"
+#include "maplite/source/TerrainSource.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
 #include <QImage>
 #include <cmath>
 
-using namespace ol;
-using namespace ol::source;
-using namespace ol::render;
+using namespace maplite;
+using namespace maplite::source;
+using namespace maplite::render;
 
 class TestTerrain : public QObject {
     Q_OBJECT
@@ -24,13 +24,13 @@ private slots:
 
 void TestTerrain::initTestCase()
 {
-    ol::qt::registerMetaTypes();
+    maplite::qt::registerMetaTypes();
 }
 
 void TestTerrain::asciiGridCornersAndBilinear()
 {
     AsciiGridTerrainSource src;
-    QVERIFY(src.load(QStringLiteral(QTOL_ASSETS_DIR "/terrain/demo_mountain.asc")));
+    QVERIFY(src.load(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc")));
     QVERIFY(src.isValid());
     QCOMPARE(src.extentWgs84().minX, 116.0);
     QCOMPARE(src.extentWgs84().minY, 39.0);

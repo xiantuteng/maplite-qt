@@ -1,13 +1,15 @@
-#include "qtopenlayers/source/XYZTileSource.h"
-#include "qtopenlayers/format/MvtFormat.h"
-#include "qtopenlayers/geom/Geometry.h"
-#include "qtopenlayers/source/TileCoord.h"
+#include "maplite/source/XYZTileSource.h"
+#include "maplite/format/MvtFormat.h"
+#include "maplite/geom/Geometry.h"
+#include "maplite/source/TileCoord.h"
 
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
+#include <QFontMetricsF>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
@@ -20,14 +22,63 @@
 #include <algorithm>
 #include <cmath>
 
-namespace ol {
+namespace maplite {
 namespace source {
 namespace {
 
-QImage renderMvtTileToImage(const QByteArray& rawData, int tileSize = 256)
+/** 从要素属性中提取地名注记，兼容不同数据源的字段命名。 */
+QString featureLabel(const std::shared_ptr<Feature>& feat)
 {
-    format::MvtFormat codec;
-    const format::MvtTile tile = codec.readTile(rawData);
+    static const char* const kKeys[] = {"NAME", "name", "name_en", "name:latin", "name:zh"};
+    for (const char* key : kKeys) {
+        const QString value = feat->property(QString::fromLatin1(key)).toString();
+        if (!value.isEmpty()) {
+            return value;
+        }
+    }
+    return QString();
+}
+
+/** 提取 MVT 点要素的文字锚点，供屏幕空间标签层使用。 */
+QVector<TileLabel> extractMvtLabels(const format::MvtTile& tile)
+{
+    QVector<TileLabel> labels;
+    for (const format::MvtLayer& layer : tile.layers) {
+        const double extent = static_cast<double>(std::max<quint32>(1, layer.extent));
+        for (const auto& feat : layer.features) {
+            if (!feat || !feat->geometry()) {
+                continue;
+            }
+            const auto* pt = dynamic_cast<const geom::Point*>(feat->geometry().get());
+            if (!pt) {
+                continue;
+            }
+            const QString text = featureLabel(feat);
+            if (text.isEmpty()) {
+                continue;
+            }
+            TileLabel label;
+            label.x = pt->coordinate().x;
+            label.y = pt->coordinate().y;
+            label.extent = extent;
+            label.text = text;
+            labels.append(label);
+        }
+    }
+    return labels;
+}
+
+/**
+ * 将 MVT 瓦片光栅化为位图。
+ * tileSize 为物理像素尺寸（如 512/1024），labelScale 为文字显示倍率。
+ * drawLabels=false 时跳过文字，交由屏幕空间标签层绘制。
+ */
+QImage renderMvtTileToImage(const format::MvtTile& tile, int tileSize, double labelScale,
+                            bool drawLabels)
+{
+    tileSize = std::max(64, tileSize);
+    const double pixelScale = static_cast<double>(tileSize) / 256.0;
+    const double textScale = std::max(1.0, labelScale);
 
     QImage img(tileSize, tileSize, QImage::Format_RGBA8888);
     // Soft Amap-like ocean background.
@@ -35,6 +86,10 @@ QImage renderMvtTileToImage(const QByteArray& rawData, int tileSize = 256)
 
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+
+    // 同一瓦片内的文字避让矩形，避免注记互相重叠。
+    QVector<QRectF> placedLabels;
 
     for (const format::MvtLayer& layer : tile.layers) {
         const double scale = static_cast<double>(tileSize) / std::max<quint32>(1, layer.extent);
@@ -65,6 +120,8 @@ QImage renderMvtTileToImage(const QByteArray& rawData, int tileSize = 256)
             strokeColor = QColor(160, 190, 215, 120);
             penWidth = 0.6;
         }
+        // 线宽按物理像素比放大，保证高分屏下粗细一致。
+        penWidth *= pixelScale;
 
         for (const auto& feat : layer.features) {
             if (!feat || !feat->geometry()) {
@@ -101,16 +158,44 @@ QImage renderMvtTileToImage(const QByteArray& rawData, int tileSize = 256)
                 p.drawPolyline(qline);
             } else if (pt) {
                 const QPointF pos(pt->coordinate().x * scale, pt->coordinate().y * scale);
-                const QString label = feat->property(QStringLiteral("NAME")).toString();
+                const double pointRadius = 1.8 * pixelScale;
                 p.setBrush(QColor(80, 96, 118));
                 p.setPen(Qt::NoPen);
-                p.drawEllipse(pos, 1.8, 1.8);
-                if (!label.isEmpty()) {
+                p.drawEllipse(pos, pointRadius, pointRadius);
+
+                const QString label = featureLabel(feat);
+                if (drawLabels && !label.isEmpty()) {
                     QFont f = p.font();
-                    f.setPointSizeF(7.5);
+                    // 使用 setPixelSize 避免不同系统 pt/dpi 换算出差异。
+                    const int fontPixels = std::max(
+                        7, static_cast<int>(std::lround(11.0 * pixelScale * textScale)));
+                    f.setPixelSize(fontPixels);
                     p.setFont(f);
-                    p.setPen(QColor(58, 72, 92));
-                    p.drawText(pos + QPointF(3.0, 2.5), label);
+                    const QFontMetricsF fm(f);
+                    const QRectF textBounds = fm.boundingRect(label);
+                    const double offsetX = 3.0 * pixelScale;
+                    QRectF box(pos.x() + offsetX,
+                               pos.y() - textBounds.height() * 0.5,
+                               textBounds.width(), textBounds.height());
+                    const double pad = 1.5 * pixelScale;
+                    QRectF padded = box.adjusted(-pad, -pad, pad, pad);
+                    bool overlaps = false;
+                    for (const QRectF& existing : placedLabels) {
+                        if (existing.intersects(padded)) {
+                            overlaps = true;
+                            break;
+                        }
+                    }
+                    if (!overlaps) {
+                        placedLabels.append(padded);
+                        // 先描白色光晕再填充深色文字，提高复杂底图上的可读性。
+                        QPainterPath textPath;
+                        textPath.addText(QPointF(box.left(), box.top() + fm.ascent()), f, label);
+                        p.setPen(QPen(QColor(255, 255, 255, 215),
+                                      std::max(1.0, 1.6 * pixelScale * textScale)));
+                        p.setBrush(QColor(58, 72, 92));
+                        p.drawPath(textPath);
+                    }
                 }
             }
         }
@@ -168,11 +253,114 @@ void XYZTileSource::setPreset(BaseMapPreset preset)
     emit sourceChanged();
 }
 
+void XYZTileSource::setPixelRatio(double ratio)
+{
+    ratio = std::clamp(ratio, 1.0, 4.0);
+    if (qFuzzyCompare(ratio, pixelRatio_)) {
+        return;
+    }
+    pixelRatio_ = ratio;
+    // 像素比变化会改变 MVT/占位瓦片光栅化尺寸与 @2x 磁盘缓存路径，需丢弃内存与派发状态。
+    resetCacheForSourceChange();
+    emit renderOptionsChanged();
+}
+
+void XYZTileSource::setLabelScale(double scale)
+{
+    scale = std::clamp(scale, 1.0, 3.0);
+    if (qFuzzyCompare(scale, labelScale_)) {
+        return;
+    }
+    labelScale_ = scale;
+    resetCacheForSourceChange();
+    emit renderOptionsChanged();
+}
+
+void XYZTileSource::setHiDpiTilesEnabled(bool enabled)
+{
+    if (hiDpiTiles_ == enabled) {
+        return;
+    }
+    hiDpiTiles_ = enabled;
+    resetCacheForSourceChange();
+    emit renderOptionsChanged();
+}
+
+bool XYZTileSource::usesHiDpiTiles() const
+{
+    if (!hiDpiTiles_ || pixelRatio_ < 1.5) {
+        return false;
+    }
+    // 目前仅 CARTO 预设提供 @2x 视网膜瓦片。
+    return preset_ == BaseMapPreset::CartoVoyager;
+}
+
+int XYZTileSource::tilePixelSize() const
+{
+    return std::clamp(static_cast<int>(std::lround(256.0 * pixelRatio_)), 256, 1024);
+}
+
+void XYZTileSource::setScreenSpaceLabelsEnabled(bool enabled)
+{
+    if (screenSpaceLabelsEnabled_ == enabled) {
+        return;
+    }
+    screenSpaceLabelsEnabled_ = enabled;
+    // 矢量瓦片需要重新光栅化以移除/恢复烘焙文字；栅格瓦片无需重载。
+    if (isVectorTileSource()) {
+        resetCacheForSourceChange();
+    }
+    emit renderOptionsChanged();
+}
+
+QVector<TileLabel> XYZTileSource::labelsForTile(const TileCoord& coord) const
+{
+    return tileLabels_.value(cacheKey(coord));
+}
+
+bool XYZTileSource::isVectorTileSource() const
+{
+    return preset_ == BaseMapPreset::MapLibreVector
+        || urlTemplate_.endsWith(QStringLiteral(".pbf"), Qt::CaseInsensitive)
+        || urlTemplate_.endsWith(QStringLiteral(".mvt"), Qt::CaseInsensitive);
+}
+
+QString XYZTileSource::urlForCoord(const TileCoord& coord) const
+{
+    QString url = urlTemplate_;
+    if (usesHiDpiTiles()) {
+        if (preset_ == BaseMapPreset::CartoVoyager) {
+            url.replace(QStringLiteral(".png"), QStringLiteral("@2x.png"));
+        } else if (url.contains(QStringLiteral("{r}"))) {
+            url.replace(QStringLiteral("{r}"), QStringLiteral("2x"));
+        }
+    } else if (url.contains(QStringLiteral("{r}"))) {
+        url.replace(QStringLiteral("{r}"), QStringLiteral("1x"));
+    }
+    return expandTileUrl(url, coord);
+}
+
+void XYZTileSource::storeLabels(const TileCoord& coord, const format::MvtTile& tile)
+{
+    const QVector<TileLabel> labels = extractMvtLabels(tile);
+    const QString key = cacheKey(coord);
+    if (labels.isEmpty()) {
+        tileLabels_.remove(key);
+        return;
+    }
+    // 简单上限，避免长时间浏览导致标签缓存无限增长。
+    if (tileLabels_.size() > 1024 && !tileLabels_.contains(key)) {
+        tileLabels_.clear();
+    }
+    tileLabels_.insert(key, labels);
+}
+
 void XYZTileSource::resetCacheForSourceChange()
 {
     ++generation_;
     consecutiveFailures_ = 0;
     memoryCache_.clear();
+    tileLabels_.clear();
     inflight_.clear();
     pendingQueue_.clear();
     pendingKeys_.clear();
@@ -227,7 +415,7 @@ QString XYZTileSource::cacheDirectory() const
         return cacheDirectory_;
     }
     return QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
-        + QStringLiteral("/qtopenlayers/tiles");
+        + QStringLiteral("/maplite/tiles");
 }
 
 QString XYZTileSource::cacheFilePath() const
@@ -243,24 +431,27 @@ QString XYZTileSource::sourceId() const
     if (preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()) {
         return QStringLiteral("offline");
     }
+    QString id;
     if (urlTemplate_ == presetUrl(BaseMapPreset::OpenStreetMap)) {
-        return QStringLiteral("osm");
+        id = QStringLiteral("osm");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::EsriWorldImagery)) {
+        id = QStringLiteral("esri_imagery");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::ArcGISWorldStreet)) {
+        id = QStringLiteral("arcgis_street");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::MapLibreVector)) {
+        id = QStringLiteral("maplibre_vector");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::CartoVoyager)) {
+        id = QStringLiteral("carto_voyager");
+    } else {
+        const QByteArray hash =
+            QCryptographicHash::hash(urlTemplate_.toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
+        id = QStringLiteral("custom_") + QString::fromLatin1(hash);
     }
-    if (urlTemplate_ == presetUrl(BaseMapPreset::EsriWorldImagery)) {
-        return QStringLiteral("esri_imagery");
+    // 物理像素比 >= 1.5 时 @2x 与 1x 瓦片分开缓存，避免互相污染。
+    if (usesHiDpiTiles()) {
+        id += QStringLiteral("@2x");
     }
-    if (urlTemplate_ == presetUrl(BaseMapPreset::ArcGISWorldStreet)) {
-        return QStringLiteral("arcgis_street");
-    }
-    if (urlTemplate_ == presetUrl(BaseMapPreset::MapLibreVector)) {
-        return QStringLiteral("maplibre_vector");
-    }
-    if (urlTemplate_ == presetUrl(BaseMapPreset::CartoVoyager)) {
-        return QStringLiteral("carto_voyager");
-    }
-    const QByteArray hash =
-        QCryptographicHash::hash(urlTemplate_.toUtf8(), QCryptographicHash::Sha1).toHex().left(12);
-    return QStringLiteral("custom_") + QString::fromLatin1(hash);
+    return id;
 }
 
 QString XYZTileSource::cacheKey(const TileCoord& coord) const
@@ -298,7 +489,8 @@ bool XYZTileSource::ensureCacheOpen() const
     }
     QVariantMap meta;
     meta.insert(QStringLiteral("name"), sourceId());
-    meta.insert(QStringLiteral("format"), QStringLiteral("png"));
+    meta.insert(QStringLiteral("format"), isVectorTileSource() ? QStringLiteral("pbf")
+                                                               : QStringLiteral("png"));
     meta.insert(QStringLiteral("type"), QStringLiteral("baselayer"));
     meta.insert(QStringLiteral("description"), urlTemplate_);
     if (!mbtilesCache_.openForWrite(target, meta)) {
@@ -317,10 +509,24 @@ bool XYZTileSource::hasDiskTile(const TileCoord& coord) const
     return mbtilesCache_.hasTile(coord);
 }
 
-QImage XYZTileSource::loadFromDisk(const TileCoord& coord) const
+QImage XYZTileSource::loadFromDisk(const TileCoord& coord)
 {
     if (!ensureCacheOpen()) {
         return QImage();
+    }
+    if (isVectorTileSource()) {
+        // 矢量瓦片磁盘缓存保留原始 PBF，按当前像素比/标签模式重新光栅化。
+        const QByteArray raw = mbtilesCache_.getRawTile(coord);
+        if (!raw.isEmpty()) {
+            format::MvtFormat codec;
+            const format::MvtTile tile = codec.readTile(raw);
+            if (!tile.layers.isEmpty()) {
+                storeLabels(coord, tile);
+                return renderMvtTileToImage(tile, tilePixelSize(), labelScale_,
+                                            !screenSpaceLabelsEnabled_);
+            }
+        }
+        // 兼容历史版本缓存的已渲染 PNG。
     }
     return mbtilesCache_.getRasterTile(coord);
 }
@@ -343,7 +549,7 @@ void XYZTileSource::saveToDisk(const TileCoord& coord, const QImage& image) cons
 
 QImage XYZTileSource::makeFallback(const TileCoord& coord) const
 {
-    return ProceduralTileGenerator::generate(coord);
+    return ProceduralTileGenerator::generate(coord, tilePixelSize(), labelScale_);
 }
 
 QImage XYZTileSource::getTile(const TileCoord& coord)
@@ -551,9 +757,9 @@ void XYZTileSource::drainPendingQueue()
 void XYZTileSource::fetchNetwork(const TileCoord& coord)
 {
     const QString key = cacheKey(coord);
-    const QString url = expandTileUrl(urlTemplate_, coord);
+    const QString url = urlForCoord(coord);
     QNetworkRequest req{QUrl(url)};
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("QtOpenLayers/0.1"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("MapLiteQt/0.1"));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
@@ -599,20 +805,23 @@ void XYZTileSource::onNetworkFinished()
     consecutiveFailures_ = 0;
     recentFailures_.remove(key);
     const QByteArray rawData = reply->readAll();
-    const bool isVectorTile = (preset_ == BaseMapPreset::MapLibreVector)
-        || urlTemplate_.endsWith(QStringLiteral(".pbf"), Qt::CaseInsensitive)
-        || urlTemplate_.endsWith(QStringLiteral(".mvt"), Qt::CaseInsensitive);
+    const bool isVectorTile = isVectorTileSource();
 
     QImage image;
     if (isVectorTile) {
-        image = renderMvtTileToImage(rawData, 256);
-        if (image.isNull()) {
+        format::MvtFormat codec;
+        const format::MvtTile tile = codec.readTile(rawData);
+        if (tile.layers.isEmpty()) {
             recentFailures_.insert(key);
             emit tileFailed(coord, QStringLiteral("mvt decode failed"));
             drainPendingQueue();
             return;
         }
-        saveToDisk(coord, image);
+        storeLabels(coord, tile);
+        image = renderMvtTileToImage(tile, tilePixelSize(), labelScale_,
+                                     !screenSpaceLabelsEnabled_);
+        // 磁盘缓存保存原始 PBF，切换 DPR 时可重新光栅化。
+        saveToDisk(coord, rawData);
     } else {
         if (!image.loadFromData(rawData)) {
             recentFailures_.insert(key);
@@ -629,4 +838,4 @@ void XYZTileSource::onNetworkFinished()
 }
 
 } // namespace source
-} // namespace ol
+} // namespace maplite

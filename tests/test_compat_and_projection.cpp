@@ -1,20 +1,20 @@
-#include "qtopenlayers/core/Coordinate.h"
-#include "qtopenlayers/core/Extent.h"
-#include "qtopenlayers/core/Projection.h"
-#include "qtopenlayers/core/TileGrid.h"
-#include "qtopenlayers/core/Types.h"
-#include "qtopenlayers/qt/QtCompat.h"
+#include "maplite/core/Coordinate.h"
+#include "maplite/core/Extent.h"
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/core/Types.h"
+#include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
 #include <QMetaType>
 #include <cmath>
 
-#if __has_include("qtopenlayers/QtOpenLayersConfig.h")
-#  include "qtopenlayers/QtOpenLayersConfig.h"
+#if __has_include("maplite/MapLiteQtConfig.h")
+#  include "maplite/MapLiteQtConfig.h"
 #endif
 
-using namespace ol;
-using namespace ol::proj;
+using namespace maplite;
+using namespace maplite::proj;
 
 class TestCompatAndProjection : public QObject {
     Q_OBJECT
@@ -213,9 +213,9 @@ void TestCompatAndProjection::transformExtentSamples()
 
 void TestCompatAndProjection::metaTypesRegistered()
 {
-    QVERIFY(QMetaType::type("ol::Coordinate") != QMetaType::UnknownType);
-    QVERIFY(QMetaType::type("ol::Extent") != QMetaType::UnknownType);
-    QVERIFY(QMetaType::type("ol::ViewMode") != QMetaType::UnknownType);
+    QVERIFY(QMetaType::type("maplite::Coordinate") != QMetaType::UnknownType);
+    QVERIFY(QMetaType::type("maplite::Extent") != QMetaType::UnknownType);
+    QVERIFY(QMetaType::type("maplite::ViewMode") != QMetaType::UnknownType);
 }
 
 void TestCompatAndProjection::qtCompatCompileSmoke()
@@ -223,25 +223,25 @@ void TestCompatAndProjection::qtCompatCompileSmoke()
     // Ensure QtCompat helpers are usable on this Qt version.
     QImage img(4, 4, QImage::Format_RGBA8888);
     img.fill(Qt::red);
-    const QImage flipped = ol::qt::flipVertical(img);
+    const QImage flipped = maplite::qt::flipVertical(img);
     QCOMPARE(flipped.width(), 4);
     QCOMPARE(flipped.height(), 4);
-    ol::qt::configureHighDpi();
+    maplite::qt::configureHighDpi();
 }
 
 void TestCompatAndProjection::configFlagsPresent()
 {
-#if defined(QTOL_VERSION_MAJOR)
-    QVERIFY(QTOL_VERSION_MAJOR >= 0);
+#if defined(MLQT_VERSION_MAJOR)
+    QVERIFY(MLQT_VERSION_MAJOR >= 0);
 #endif
-#if defined(QTOL_HAVE_GDAL)
-    QVERIFY(QTOL_HAVE_GDAL == 0 || QTOL_HAVE_GDAL == 1);
+#if defined(MLQT_HAVE_GDAL)
+    QVERIFY(MLQT_HAVE_GDAL == 0 || MLQT_HAVE_GDAL == 1);
 #endif
-#if defined(QTOL_HAVE_ASSIMP)
-    QVERIFY(QTOL_HAVE_ASSIMP == 0 || QTOL_HAVE_ASSIMP == 1);
+#if defined(MLQT_HAVE_ASSIMP)
+    QVERIFY(MLQT_HAVE_ASSIMP == 0 || MLQT_HAVE_ASSIMP == 1);
 #endif
-#if defined(QTOL_HAVE_PROJ)
-    QVERIFY(QTOL_HAVE_PROJ == 0 || QTOL_HAVE_PROJ == 1);
+#if defined(MLQT_HAVE_PROJ)
+    QVERIFY(MLQT_HAVE_PROJ == 0 || MLQT_HAVE_PROJ == 1);
 #endif
     QVERIFY(true);
 }

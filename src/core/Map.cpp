@@ -1,8 +1,8 @@
-#include "qtopenlayers/core/Map.h"
+#include "maplite/core/Map.h"
 
 #include <algorithm>
 
-namespace ol {
+namespace maplite {
 
 Map::Map(QObject* parent)
     : QObject(parent)
@@ -116,4 +116,4 @@ std::shared_ptr<layer::Model3DLayer> Map::model3DLayer() const
     return nullptr;
 }
 
-} // namespace ol
+} // namespace maplite

@@ -1,4 +1,4 @@
-# QtOpenLayers 技术方案与实施规划
+# MapLiteQt 技术方案与实施规划
 
 > 基于 Qt Widgets（`MapWidget : QOpenGLWidget`）+ OpenGL 3.3 Core 的 OpenLayers 风格 C++ 地图组件  
 > 支持 2D/3D 双模式、地形、3D 模型、XYZ/离线/矢量瓦片、已加载底图动态重投影
@@ -56,7 +56,7 @@
 flowchart TD
     App["Qt Widgets 桌面应用 / Demo GUI"] --> QtBind
 
-    subgraph QtBind["Qt 绑定与兼容层 (ol::qt)"]
+    subgraph QtBind["Qt 绑定与兼容层 (maplite::qt)"]
         Compat["QtCompat.h (Qt 5.15 / Qt 6 API 桥接)"]
         MW["MapWidget (QOpenGLWidget + Q_PROPERTY + Signals/Slots + Child-Widget HUD)"]
         LM["LayerListModel (QAbstractListModel)"]
@@ -64,7 +64,7 @@ flowchart TD
 
     QtBind --> CoreMap
 
-    subgraph CoreMap["OpenLayers 核心控制层 (ol::)"]
+    subgraph CoreMap["OpenLayers 核心控制层 (maplite::)"]
         Map["Map (图层栈管理 / 信号转发)"]
         View["View (2D/3D 状态 / 多投影中心与尺度换算)"]
         Proj["ProjectionRegistry & TileGrid (3857 / 4326 / 3395 / UTM + 可选 PROJ)"]
@@ -74,7 +74,7 @@ flowchart TD
 
     CoreMap --> Layers
 
-    subgraph Layers["图层与数据源层 (ol::layer / ol::source / ol::format)"]
+    subgraph Layers["图层与数据源层 (maplite::layer / maplite::source / maplite::format)"]
         TL["TileLayer + XYZ / OfflineDirectory / MBTiles / Procedural"]
         VTL["VectorTileLayer + VectorTileSource + MvtFormat (v2.1 + zlib) / GeoJSON"]
         VL["VectorLayer + VectorSource + GeoJsonFormat + Ear-Clipping"]
@@ -84,7 +84,7 @@ flowchart TD
 
     Layers --> Render
 
-    subgraph Render["统一 OpenGL 3.3 Core 渲染层 (ol::render)"]
+    subgraph Render["统一 OpenGL 3.3 Core 渲染层 (maplite::render)"]
         Cam["MapCamera (2D 正交 / 3D 透视轨道 / 射线拾取 / 视锥裁剪)"]
         Mesh["TerrainMeshBuilder (Tile-Aligned + 法线 + 防裂缝裙边)"]
         Pick["RayPicker (Ray-AABB 3D 模型拾取)"]
@@ -98,7 +98,7 @@ flowchart TD
 
 ### 3.1 Qt 5.15 / Qt 6 兼容层（`QtCompat.h`）
 
-- **CMake 双版本探测**：支持 `QTOL_QT_VERSION=AUTO|6|5`，分别探测 Qt6（含 `OpenGL` / `OpenGLWidgets`）或 Qt5 5.15。
+- **CMake 双版本探测**：支持 `MLQT_QT_VERSION=AUTO|6|5`，分别探测 Qt6（含 `OpenGL` / `OpenGLWidgets`）或 Qt5 5.15。
 - **API 差异封装**：
   - `getGL33Functions(QOpenGLContext*)`：Qt 6 使用 `QOpenGLVersionFunctionsFactory`；Qt 5.15 使用 `versionFunctions<>()`。
   - `mousePos` / `wheelPos`：统一鼠标与滚轮坐标读取。
@@ -109,15 +109,15 @@ flowchart TD
   - **禁止在 `paintGL()` 内对 `QOpenGLWidget` 直接使用 `QPainter`**，HUD 通过透明子 `QWidget` 叠加；
   - **禁止 `glLineWidth(w)` 且 `w > 1.0f`**，粗线以三角带几何渲染。
 
-### 3.2 核心类型与投影（`ol::` / `ol::proj`）
+### 3.2 核心类型与投影（`maplite::` / `maplite::proj`）
 
 ```text
-ol::Coordinate          { double x, y, z; bool hasZ; }
-ol::Extent              width/height/center/contains/intersects/expand/empty/world3857/world4326
-ol::TileCoord           { int z, x, y; }
-ol::TileGrid            origin/extent/resolutions/tileSize；tileExtent / tileRangeForExtent / zoomForResolution
-ol::proj::Projection    code/extent/units/canWrapX/tileGrid
-ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
+maplite::Coordinate          { double x, y, z; bool hasZ; }
+maplite::Extent              width/height/center/contains/intersects/expand/empty/world3857/world4326
+maplite::TileCoord           { int z, x, y; }
+maplite::TileGrid            origin/extent/resolutions/tileSize；tileExtent / tileRangeForExtent / zoomForResolution
+maplite::proj::Projection    code/extent/units/canWrapX/tileGrid
+maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 ```
 
 - **内置投影（零外部依赖）**：
@@ -125,7 +125,7 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
   - `EPSG:4326`：WGS84 等距经纬度（`2×1` 根瓦片网格，`[-180,-90,180,90]`）；
   - `EPSG:3395`：WGS84 椭球世界墨卡托；
   - `EPSG:32601..32660` / `EPSG:32701..32760`：WGS84 UTM 南北分带。
-- **可选 PROJ 9**（`QTOL_HAVE_PROJ`）：按 EPSG 代码动态注册扩展投影。
+- **可选 PROJ 9**（`MLQT_HAVE_PROJ`）：按 EPSG 代码动态注册扩展投影。
 - **换算**：`resolution = INITIAL_RESOLUTION / pow(2, zoom)`，`INITIAL_RESOLUTION ≈ 156543.033928 m/px`（3857）；`mercatorScaleAtLat(lat) = cos(lat)`。
 
 ### 3.3 视图、地图与图层（`View` / `Map` / `layer::*`）
@@ -135,7 +135,7 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 - **图层类型**：`TileLayer`、`VectorLayer`、`VectorTileLayer`、`TerrainLayer`、`Model3DLayer`（均继承 `BaseLayer`：`id/name/visible/opacity/zIndex/minZoom/maxZoom`）。
 - **`LayerListModel`**：`QAbstractListModel` 绑定图层列表，支持勾选显隐、透明度、上下移动。
 
-### 3.4 在线瓦片、离线瓦片（`ol::source`）
+### 3.4 在线瓦片、离线瓦片（`maplite::source`）
 
 1. **`XYZTileSource`**
    - 预设：OSM / Esri World Imagery / ArcGIS World Street / OfflineGrid；
@@ -145,7 +145,7 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 2. **`OfflineDirectoryTileSource`**：扫描 `{dir}/{z}/{x}/{y}.{ext}`，自动发现 `minZoom`/`maxZoom`/`dataExtent()`，可指定源投影。
 3. **`MBTilesTileSource`**：`Qt::Sql` + `QSQLITE`；解析 `metadata` 与 `tiles`（XYZ↔TMS `tile_row` 翻转）；支撑栅格与矢量包。
 
-### 3.5 已加载底图动态重投影（`ol::reproj`）
+### 3.5 已加载底图动态重投影（`maplite::reproj`）
 
 复刻 OpenLayers 客户端瓦片重投影管线：
 
@@ -159,7 +159,7 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 - **场景 A**：已加载底图运行时切换投影（如 3857 → 4326 / 3395 / 32650）；
 - **场景 B**：异源投影叠加（源投影 ≠ 视图投影时 `TileLayer` 透明重投影）。
 
-### 3.6 矢量数据与矢量瓦片（`ol::format` / `ol::geom`）
+### 3.6 矢量数据与矢量瓦片（`maplite::format` / `maplite::geom`）
 
 - **几何**：`Point` / `LineString` / `Polygon`（耳切三角化）；`Feature` + `Style`（Fill/Stroke/Circle/Text）。
 - **`GeoJsonFormat`**：FeatureCollection 解析/导出，坐标按 `dataProjection` → `featureProjection` 变换。
@@ -191,7 +191,7 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 - 变换：局部偏移 × HPR × 纬度米制校正（`/cosφ`）；Y-up → Z-up；
 - Blinn-Phong 光照；Ray-AABB 拾取；2D 锚点屏幕命中。
 
-### 3.9 统一渲染与 `MapWidget`（`ol::render` / `ol::qt`）
+### 3.9 统一渲染与 `MapWidget`（`maplite::render` / `maplite::qt`）
 
 #### 大坐标防抖动（RTE）
 
@@ -210,10 +210,20 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 3. `vector`：点线面（耳切），3D 贴地防 Z-fighting  
 4. `model3d`：Blinn-Phong + 选中高亮 + 雾  
 
+#### HiDPI / Retina 显示
+
+- **像素比**：`effectivePixelRatio = clamp(devicePixelRatio × displayScale, 1, 4)`，驱动瓦片光栅化分辨率与 GL 点/线尺寸。
+- **显示倍率**：`MapWidget::DisplayScaleMode`（Auto/100/125/150/200）；矢量与占位瓦片字号 = `basePx × 内容像素比 × 显示倍率`。
+- **栅格缩放偏移**：栅格底图按 `round(log2(显示倍率))` 请求更低层级瓦片并放大显示，矢量源与离线网格偏移为 0。
+- **@2x 与缓存**：CARTO Voyager 在像素比 ≥1.5 时请求 `@2x` 瓦片，`sourceId` 追加 `@2x` 以隔离磁盘缓存；矢量瓦片磁盘缓存保存原始 PBF，按当前像素比重新光栅化。
+- **纹理质量**：瓦片纹理使用 `GL_LINEAR_MIPMAP_LINEAR` + `glGenerateMipmap`，检测到扩展时启用各向异性过滤（上限 8）。
+- **屏幕空间标签**：`XYZTileSource` 解析 MVT 点要素文字并缓存；`MapRenderer` 在 2D（MVP 投影）与 3D（球面投影 + 背面剔除）收集 `ScreenLabel`，`MapWidget::drawScreenLabels` 用 `QPainter` 绘制，带碰撞避让、白色光晕，最多 200 条。
+- **纹理预算**：显示倍率变化时纹理数量预算按 `max(64, 256 / r²)` 调整，避免高分屏显存膨胀。
+
 #### `MapWidget` 对外接口（摘要）
 
-- **属性**：`viewMode`、`centerLon/Lat`、`zoom`、`rotationDeg`、`pitchDeg`、`verticalExaggeration`
-- **槽**：`setViewMode`、`toggleViewMode`、`zoomIn/Out`、`flyTo`、`fitExtent`、`loadTerrainFile`、`loadModelFile`、`setBaseMapPreset`
+- **属性**：`viewMode`、`centerLon/Lat`、`zoom`、`rotationDeg`、`pitchDeg`、`verticalExaggeration`、`displayScalePercent`、`screenSpaceLabelsEnabled`
+- **槽**：`setViewMode`、`toggleViewMode`、`zoomIn/Out`、`flyTo`、`fitExtent`、`loadTerrainFile`、`loadModelFile`、`setBaseMapPreset`、`setDisplayScaleMode`、`setDisplayScalePercent`、`setScreenSpaceLabelsEnabled`
 - **信号**：`viewChanged`、`modeChanged`、`cursorGeoMoved`、`featureClicked`、`modelClicked`、`mapClicked`、`terrainLoaded`、`modelLoaded`
 
 ---
@@ -221,12 +231,12 @@ ol::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 ## 四、工程目录结构
 
 ```text
-demo-qt-openlayers/
+demo-maplite-qt/
 ├── CMakeLists.txt
 ├── README.md
 ├── docs/
 │   └── TECHNICAL_DESIGN.md          # 本文件
-├── include/qtopenlayers/
+├── include/maplite/
 │   ├── core/       # Types, Coordinate, Extent, TileGrid, Projection, View, Map
 │   ├── geom/       # Geometry (Point/LineString/Polygon)
 │   ├── feature/    # Style, Feature, GeoJsonFormat
@@ -272,13 +282,13 @@ demo-qt-openlayers/
 
 ```bash
 # Qt 6
-cmake -S . -B build-qt6 -G Ninja -DQTOL_QT_VERSION=6 \
+cmake -S . -B build-qt6 -G Ninja -DMLQT_QT_VERSION=6 \
   -DCMAKE_PREFIX_PATH="/opt/homebrew;/opt/homebrew/opt/qtbase;/opt/homebrew/opt/qttools"
 cmake --build build-qt6
 ctest --test-dir build-qt6 --output-on-failure
 
 # Qt 5.15
-cmake -S . -B build-qt5 -G Ninja -DQTOL_QT_VERSION=5 \
+cmake -S . -B build-qt5 -G Ninja -DMLQT_QT_VERSION=5 \
   -DCMAKE_PREFIX_PATH="/opt/homebrew/opt/qt@5"
 cmake --build build-qt5
 ctest --test-dir build-qt5 --output-on-failure
