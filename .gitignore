@@ -1,0 +1,15 @@
+build*/
+cmake-build-*/
+.idea/
+.vscode/
+*.user
+*.autosave
+.DS_Store
+CMakeUserPresets.json
+*.o
+*.a
+*.dylib
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+*.moc

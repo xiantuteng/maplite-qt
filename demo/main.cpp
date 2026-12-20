@@ -1,0 +1,24 @@
+#include "MainWindow.h"
+#include "qtopenlayers/qt/QtCompat.h"
+
+#include <QApplication>
+#include <QSurfaceFormat>
+
+int main(int argc, char* argv[])
+{
+    ol::qt::configureHighDpi();
+
+    QSurfaceFormat fmt;
+    fmt.setVersion(3, 3);
+    fmt.setProfile(QSurfaceFormat::CoreProfile);
+    fmt.setDepthBufferSize(24);
+    QSurfaceFormat::setDefaultFormat(fmt);
+
+    QApplication app(argc, argv);
+    ol::qt::registerMetaTypes();
+
+    MainWindow w;
+    w.resize(1280, 800);
+    w.show();
+    return app.exec();
+}

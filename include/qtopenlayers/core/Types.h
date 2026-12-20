@@ -1,0 +1,84 @@
+#pragma once
+
+#include <QtGlobal>
+#include <QMetaType>
+#include <QString>
+
+namespace ol {
+
+enum class ViewMode {
+    Mode2D = 0,
+    Mode3D = 1
+};
+
+enum class GeometryType {
+    Unknown = 0,
+    Point,
+    LineString,
+    Polygon,
+    MultiPoint,
+    MultiLineString,
+    MultiPolygon,
+    GeometryCollection
+};
+
+enum class LayerType {
+    Unknown = 0,
+    Tile = 1,
+    Vector = 2,
+    VectorTile = 3,
+    Terrain = 4,
+    Model3D = 5
+};
+
+enum class TerrainRenderMode {
+    ImageryDrape = 0,
+    Hypsometric = 1,
+    Hillshade = 2
+};
+
+struct TileCoord {
+    int z = 0;
+    int x = 0;
+    int y = 0;
+
+    bool operator==(const TileCoord& o) const noexcept
+    {
+        return z == o.z && x == o.x && y == o.y;
+    }
+    bool operator!=(const TileCoord& o) const noexcept { return !(*this == o); }
+};
+
+inline uint qHash(const TileCoord& c, uint seed = 0)
+{
+    return ::qHash(static_cast<quint64>(c.z) << 48
+                       | (static_cast<quint64>(static_cast<quint32>(c.x)) << 24)
+                       | static_cast<quint64>(static_cast<quint32>(c.y) & 0xFFFFFF),
+                   seed);
+}
+
+inline QString viewModeToString(ViewMode mode)
+{
+    return mode == ViewMode::Mode3D ? QStringLiteral("3D") : QStringLiteral("2D");
+}
+
+inline QString layerTypeToString(LayerType type)
+{
+    switch (type) {
+    case LayerType::Tile: return QStringLiteral("Tile");
+    case LayerType::Vector: return QStringLiteral("Vector");
+    case LayerType::VectorTile: return QStringLiteral("VectorTile");
+    case LayerType::Terrain: return QStringLiteral("Terrain");
+    case LayerType::Model3D: return QStringLiteral("Model3D");
+    case LayerType::Unknown: break;
+    }
+    return QStringLiteral("Unknown");
+}
+
+} // namespace ol
+
+Q_DECLARE_METATYPE(ol::ViewMode)
+Q_DECLARE_METATYPE(ol::GeometryType)
+Q_DECLARE_METATYPE(ol::LayerType)
+Q_DECLARE_METATYPE(ol::TerrainRenderMode)
+Q_DECLARE_METATYPE(ol::TileCoord)

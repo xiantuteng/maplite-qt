@@ -1,0 +1,11 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {"type":"Feature","id":"poi-tiananmen","properties":{"name":"Tiananmen"},
+     "geometry":{"type":"Point","coordinates":[116.3974,39.9093]}},
+    {"type":"Feature","id":"road-demo","properties":{"name":"Demo Road"},
+     "geometry":{"type":"LineString","coordinates":[[116.38,39.90],[116.40,39.91],[116.42,39.90]]}},
+    {"type":"Feature","id":"park-demo","properties":{"name":"Demo Park"},
+     "geometry":{"type":"Polygon","coordinates":[[[116.39,39.905],[116.405,39.905],[116.405,39.915],[116.39,39.915],[116.39,39.905]]]}}
+  ]
+}

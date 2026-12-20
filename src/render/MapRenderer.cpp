@@ -1,0 +1,1923 @@
+#include "qtopenlayers/render/MapRenderer.h"
+
+#include "qtopenlayers/core/Projection.h"
+#include "qtopenlayers/core/TileGrid.h"
+#include "qtopenlayers/core/View.h"
+#include "qtopenlayers/feature/Feature.h"
+#include "qtopenlayers/geom/Geometry.h"
+#include "qtopenlayers/layer/BaseLayer.h"
+#include "qtopenlayers/qt/QtCompat.h"
+#include "qtopenlayers/render/RayPicker.h"
+#include "qtopenlayers/render/TerrainMeshBuilder.h"
+#include "qtopenlayers/source/ProceduralTileGenerator.h"
+#include "qtopenlayers/source/TileCoord.h"
+#include "qtopenlayers/source/VectorSource.h"
+
+#include <QImage>
+#include <QtMath>
+#include <algorithm>
+#include <cmath>
+
+namespace ol {
+namespace render {
+namespace {
+
+const char* kSkyVS = R"(#version 330 core
+layout(location=0) in vec2 aPos;
+out vec2 vUV;
+void main(){
+  vUV = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+)";
+
+const char* kSkyFS = R"(#version 330 core
+in vec2 vUV;
+out vec4 FragColor;
+uniform vec3 uTop;
+uniform vec3 uBottom;
+void main(){
+  float h = smoothstep(0.42, 1.0, vUV.y);
+  FragColor = vec4(mix(uBottom, uTop, h), 1.0);
+}
+)";
+
+const char* kTerrainVS = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+uniform mat4 uMVP;
+out vec3 vN;
+out vec2 vUV;
+out float vElev;
+out float vDist;
+out float vScreenY;
+void main(){
+  vN = aNormal;
+  vUV = aUV;
+  vElev = aPos.z;
+  vDist = length(aPos.xy);
+  vec4 clip = uMVP * vec4(aPos, 1.0);
+  vScreenY = (clip.y / max(clip.w, 1e-4)) * 0.5 + 0.5;
+  gl_Position = clip;
+}
+)";
+
+const char* kTerrainFS = R"(#version 330 core
+in vec3 vN;
+in vec2 vUV;
+in float vElev;
+in float vDist;
+in float vScreenY;
+out vec4 FragColor;
+uniform sampler2D uTex;
+uniform int uMode; // 0 imagery, 1 hypsometric, 2 hillshade
+uniform vec3 uLightDir;
+uniform float uOpacity;
+uniform int uFogEnabled;
+uniform float uFogStartY;
+uniform float uHorizonY;
+uniform vec3 uSkyTop;
+uniform vec3 uSkyBottom;
+void main(){
+  vec3 n = normalize(vN);
+  float ndl = max(dot(n, normalize(uLightDir)), 0.15);
+  vec4 tex = texture(uTex, vUV);
+  vec3 hypo = mix(vec3(0.15,0.45,0.20), vec3(0.85,0.75,0.55), clamp(vElev/800.0, 0.0, 1.0));
+  vec3 color;
+  if (uMode == 1) color = hypo * ndl;
+  else if (uMode == 2) color = vec3(ndl);
+  else color = tex.rgb * ndl;
+  float alpha = uOpacity;
+  if (uFogEnabled == 1) {
+    // Purely horizontal Amap-style horizon haze line driven by tilt angle.
+    float fogT = smoothstep(uFogStartY, uHorizonY, vScreenY);
+    float skyH = smoothstep(0.42, 1.0, clamp(vScreenY, 0.0, 1.0));
+    vec3 skyCol = mix(uSkyBottom, uSkyTop, skyH);
+    color = mix(color, skyCol, fogT);
+    alpha *= (1.0 - smoothstep(0.90, 1.0, fogT));
+  }
+  FragColor = vec4(color, alpha);
+}
+)";
+
+const char* kVectorVS = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+uniform mat4 uMVP;
+void main(){ gl_Position = uMVP * vec4(aPos, 1.0); }
+)";
+
+const char* kVectorFS = R"(#version 330 core
+uniform vec4 uColor;
+out vec4 FragColor;
+void main(){ FragColor = uColor; }
+)";
+
+const char* kModelVS = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+uniform mat4 uMVP;
+uniform mat4 uModel;
+out vec3 vN;
+out vec2 vUV;
+out vec3 vWorld;
+void main(){
+  vec4 w = uModel * vec4(aPos, 1.0);
+  vWorld = w.xyz;
+  vN = mat3(uModel) * aNormal;
+  vUV = aUV;
+  gl_Position = uMVP * w;
+}
+)";
+
+const char* kModelFS = R"(#version 330 core
+in vec3 vN;
+in vec2 vUV;
+in vec3 vWorld;
+out vec4 FragColor;
+uniform vec3 uDiffuse;
+uniform vec3 uAmbient;
+uniform vec3 uSpecular;
+uniform float uShininess;
+uniform vec3 uLightDir;
+uniform vec3 uEye;
+uniform int uSelected;
+void main(){
+  vec3 n = normalize(vN);
+  vec3 l = normalize(uLightDir);
+  float ndl = max(dot(n, l), 0.0);
+  vec3 v = normalize(uEye - vWorld);
+  vec3 h = normalize(l + v);
+  float spec = pow(max(dot(n, h), 0.0), uShininess);
+  vec3 color = uAmbient + uDiffuse * ndl + uSpecular * spec;
+  if (uSelected == 1) color = mix(color, vec3(1.0, 0.85, 0.2), 0.35);
+  FragColor = vec4(color, 1.0);
+}
+)";
+
+const char* kGlobeVS = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+layout(location=2) in vec2 aUV;
+uniform mat4 uMVP;
+out vec3 vN;
+out vec3 vPos;
+out vec2 vUV;
+void main(){
+  vN = aNormal;
+  vPos = aPos;
+  vUV = aUV;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)";
+
+const char* kGlobeFS = R"(#version 330 core
+in vec3 vN;
+in vec3 vPos;
+in vec2 vUV;
+out vec4 FragColor;
+uniform sampler2D uTex;
+uniform vec3 uLightDir;
+uniform vec3 uEye;
+uniform float uOpacity;
+void main(){
+  vec3 n = normalize(vN);
+  vec3 l = normalize(uLightDir);
+  vec3 v = normalize(uEye - vPos);
+  float ndl = max(dot(n, l), 0.0);
+  float light = 0.68 + 0.32 * ndl;
+  float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+  vec3 tex = texture(uTex, vUV).rgb;
+  vec3 col = tex * light + vec3(0.28, 0.56, 0.98) * rim * 0.35;
+  FragColor = vec4(col, uOpacity);
+}
+)";
+
+const char* kAtmoVS = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNormal;
+uniform mat4 uMVP;
+out vec3 vN;
+out vec3 vPos;
+void main(){
+  vN = aNormal;
+  vPos = aPos;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}
+)";
+
+const char* kAtmoFS = R"(#version 330 core
+in vec3 vN;
+in vec3 vPos;
+out vec4 FragColor;
+uniform vec3 uEye;
+void main(){
+  vec3 n = normalize(vN);
+  vec3 v = normalize(uEye - vPos);
+  float intensity = pow(clamp(0.65 - dot(-n, v), 0.0, 1.0), 3.0);
+  FragColor = vec4(0.32, 0.62, 1.0, intensity * 0.75);
+}
+)";
+
+const char* kStarVS = R"(#version 330 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aColor;
+layout(location=2) in float aSize;
+uniform mat4 uVP;
+out vec3 vColor;
+out float vSize;
+void main(){
+  vColor = aColor;
+  vSize = aSize;
+  gl_PointSize = aSize;
+  vec4 clip = uVP * vec4(aPos, 1.0);
+  gl_Position = clip;
+}
+)";
+
+const char* kStarFS = R"(#version 330 core
+in vec3 vColor;
+in float vSize;
+uniform int uMode; // 0 star dot, 1 galaxy glow, 2 hover ring
+out vec4 FragColor;
+void main(){
+  vec2 d = gl_PointCoord - vec2(0.5);
+  float r = length(d) * 2.0;
+  if (r > 1.0) discard;
+  if (uMode == 2) {
+    float ring = smoothstep(0.70, 0.78, r) * (1.0 - smoothstep(0.86, 0.96, r));
+    float core = exp(-r * r * 5.0) * 0.45;
+    FragColor = vec4(mix(vColor, vec3(0.45, 0.90, 1.0), 0.75), clamp(ring + core, 0.0, 1.0));
+  } else if (uMode == 1) {
+    float halo = pow(1.0 - r, 1.8) * 0.85;
+    float core = exp(-r * r * 10.0) * 1.1;
+    vec3 col = mix(vColor, vec3(1.0), clamp(core * 0.55, 0.0, 0.7));
+    FragColor = vec4(col, clamp(halo + core, 0.0, 1.0));
+  } else {
+    float halo = pow(1.0 - r, 1.15) * 0.8;
+    float core = exp(-r * r * 8.0) * 1.0;
+    FragColor = vec4(vColor, clamp(halo * 0.55 + core, 0.0, 1.0));
+  }
+}
+)";
+
+QVector3D spherePointFromLonLat(double lonDeg, double latDeg, double radius = 1.0)
+{
+    const double lon = lonDeg * proj::kPi / 180.0;
+    const double lat = latDeg * proj::kPi / 180.0;
+    const double cl = std::cos(lat);
+    return QVector3D(static_cast<float>(radius * cl * std::cos(lon)),
+                     static_cast<float>(radius * cl * std::sin(lon)),
+                     static_cast<float>(radius * std::sin(lat)));
+}
+
+double mercatorYToLatDeg(double yMerc)
+{
+    const double rad = yMerc / proj::kEarthRadius;
+    return (2.0 * std::atan(std::exp(rad)) - proj::kPi * 0.5) * 180.0 / proj::kPi;
+}
+
+GLuint compileShader(QOpenGLFunctions_3_3_Core* gl, GLenum type, const char* src)
+{
+    GLuint s = gl->glCreateShader(type);
+    gl->glShaderSource(s, 1, &src, nullptr);
+    gl->glCompileShader(s);
+    return s;
+}
+
+} // namespace
+
+MapRenderer::~MapRenderer()
+{
+    release();
+}
+
+bool MapRenderer::compileProgram(const char* vs, const char* fs, GLuint& outProgram)
+{
+    const GLuint v = compileShader(gl_, GL_VERTEX_SHADER, vs);
+    const GLuint f = compileShader(gl_, GL_FRAGMENT_SHADER, fs);
+    outProgram = gl_->glCreateProgram();
+    gl_->glAttachShader(outProgram, v);
+    gl_->glAttachShader(outProgram, f);
+    gl_->glLinkProgram(outProgram);
+    gl_->glDeleteShader(v);
+    gl_->glDeleteShader(f);
+    GLint ok = 0;
+    gl_->glGetProgramiv(outProgram, GL_LINK_STATUS, &ok);
+    return ok == GL_TRUE;
+}
+
+bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
+{
+    if (!gl) {
+        return false;
+    }
+    release();
+    gl_ = gl;
+    if (!compileProgram(kSkyVS, kSkyFS, progSky_)
+        || !compileProgram(kTerrainVS, kTerrainFS, progTerrain_)
+        || !compileProgram(kGlobeVS, kGlobeFS, progGlobe_)
+        || !compileProgram(kAtmoVS, kAtmoFS, progAtmo_)
+        || !compileProgram(kStarVS, kStarFS, progStars_)
+        || !compileProgram(kVectorVS, kVectorFS, progVector_)
+        || !compileProgram(kModelVS, kModelFS, progModel_)) {
+        release();
+        return false;
+    }
+
+    // Fullscreen quad for sky (-1..1)
+    const float sky[] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
+    gl_->glGenVertexArrays(1, &skyVao_);
+    gl_->glGenBuffers(1, &skyVbo_);
+    gl_->glBindVertexArray(skyVao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, skyVbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, sizeof(sky), sky, GL_STATIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+
+    // Unit tile quad in local XY with UV (positions filled per-tile via uniforms or dynamic VBO)
+    gl_->glGenVertexArrays(1, &quadVao_);
+    gl_->glGenBuffers(1, &quadVbo_);
+    gl_->glBindVertexArray(quadVao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, 8 * 8 * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), nullptr);
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                               reinterpret_cast<void*>(3 * sizeof(float)));
+    gl_->glEnableVertexAttribArray(2);
+    gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                               reinterpret_cast<void*>(6 * sizeof(float)));
+
+    gl_->glGenVertexArrays(1, &lineVao_);
+    gl_->glGenBuffers(1, &lineVbo_);
+    gl_->glBindVertexArray(lineVao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_DYNAMIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    gl_->glBindVertexArray(0);
+
+    atmosphereMesh_ = buildAtmosphereMesh(160, 80, 1.038f);
+    northCapMesh_ = buildPolarCapMesh(true, 160);
+    southCapMesh_ = buildPolarCapMesh(false, 160);
+    initCelestialCatalog();
+    ready_ = true;
+    fadeTimer_.start();
+    return true;
+}
+
+void MapRenderer::release()
+{
+    if (!gl_) {
+        ready_ = false;
+        return;
+    }
+    for (auto it = textureCache_.begin(); it != textureCache_.end(); ++it) {
+        destroyTexture(it.value());
+    }
+    textureCache_.clear();
+    for (auto it = terrainMeshCache_.begin(); it != terrainMeshCache_.end(); ++it) {
+        destroyMesh(it.value());
+    }
+    terrainMeshCache_.clear();
+    for (auto it = globeMeshCache_.begin(); it != globeMeshCache_.end(); ++it) {
+        destroyMesh(it.value());
+    }
+    globeMeshCache_.clear();
+    destroyMesh(atmosphereMesh_);
+    destroyMesh(northCapMesh_);
+    destroyMesh(southCapMesh_);
+    if (starVbo_) {
+        gl_->glDeleteBuffers(1, &starVbo_);
+        starVbo_ = 0;
+    }
+    if (starVao_) {
+        gl_->glDeleteVertexArrays(1, &starVao_);
+        starVao_ = 0;
+    }
+    if (galaxyVbo_) {
+        gl_->glDeleteBuffers(1, &galaxyVbo_);
+        galaxyVbo_ = 0;
+    }
+    if (galaxyVao_) {
+        gl_->glDeleteVertexArrays(1, &galaxyVao_);
+        galaxyVao_ = 0;
+    }
+    starVertexCount_ = 0;
+    for (ModelGpu& m : models_) {
+        for (GpuMesh& mesh : m.meshes) {
+            destroyMesh(mesh);
+        }
+    }
+    models_.clear();
+
+    auto delProg = [&](GLuint& p) {
+        if (p) {
+            gl_->glDeleteProgram(p);
+            p = 0;
+        }
+    };
+    delProg(progSky_);
+    delProg(progTerrain_);
+    delProg(progGlobe_);
+    delProg(progAtmo_);
+    delProg(progStars_);
+    delProg(progVector_);
+    delProg(progModel_);
+
+    auto delBuf = [&](GLuint& vao, GLuint& vbo) {
+        if (vbo) {
+            gl_->glDeleteBuffers(1, &vbo);
+            vbo = 0;
+        }
+        if (vao) {
+            gl_->glDeleteVertexArrays(1, &vao);
+            vao = 0;
+        }
+    };
+    delBuf(skyVao_, skyVbo_);
+    delBuf(quadVao_, quadVbo_);
+    delBuf(lineVao_, lineVbo_);
+
+    ready_ = false;
+    gl_ = nullptr;
+}
+
+void MapRenderer::destroyTexture(GpuTexture& tex)
+{
+    if (gl_ && tex.prevId) {
+        gl_->glDeleteTextures(1, &tex.prevId);
+    }
+    if (gl_ && tex.id) {
+        gl_->glDeleteTextures(1, &tex.id);
+    }
+    tex = {};
+}
+
+void MapRenderer::updateTileTexture(const TileCoord& coord, const QImage& image)
+{
+    if (!gl_ || image.isNull()) {
+        return;
+    }
+    if (!fadeTimer_.isValid()) {
+        fadeTimer_.start();
+    }
+    const QString key = QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
+    GpuTexture next = uploadTexture(image);
+    next.isPlaceholder = false;
+    auto it = textureCache_.find(key);
+    if (it != textureCache_.end()) {
+        if (tileFadeDurationMs_ > 0 && it.value().id != 0) {
+            if (it.value().prevId) {
+                gl_->glDeleteTextures(1, &it.value().prevId);
+            }
+            next.prevId = it.value().id;
+            next.fading = true;
+            next.fadeStartMs = fadeTimer_.elapsed();
+            it.value() = next;
+        } else {
+            destroyTexture(it.value());
+            it.value() = next;
+        }
+    } else {
+        if (tileFadeDurationMs_ > 0) {
+            next.fading = true;
+            next.fadeStartMs = fadeTimer_.elapsed();
+        }
+        textureCache_.insert(key, next);
+    }
+}
+
+void MapRenderer::clearTileTextures()
+{
+    if (!gl_) {
+        textureCache_.clear();
+        return;
+    }
+    for (auto it = textureCache_.begin(); it != textureCache_.end();) {
+        if (it.key() == QStringLiteral("__white__")
+            || it.key() == QStringLiteral("__north_cap__")
+            || it.key() == QStringLiteral("__south_cap__")) {
+            ++it;
+            continue;
+        }
+        destroyTexture(it.value());
+        it = textureCache_.erase(it);
+    }
+}
+
+void MapRenderer::destroyMesh(GpuMesh& mesh)
+{
+    if (!gl_) {
+        mesh = {};
+        return;
+    }
+    if (mesh.ebo) {
+        gl_->glDeleteBuffers(1, &mesh.ebo);
+    }
+    if (mesh.vbo) {
+        gl_->glDeleteBuffers(1, &mesh.vbo);
+    }
+    if (mesh.vao) {
+        gl_->glDeleteVertexArrays(1, &mesh.vao);
+    }
+    mesh = {};
+}
+
+MapRenderer::GpuTexture MapRenderer::uploadTexture(const QImage& image)
+{
+    GpuTexture t;
+    if (!gl_ || image.isNull()) {
+        return t;
+    }
+    QImage img = image.convertToFormat(QImage::Format_RGBA8888);
+    img = qt::flipVertical(img);
+    gl_->glGenTextures(1, &t.id);
+    gl_->glBindTexture(GL_TEXTURE_2D, t.id);
+    gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    gl_->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gl_->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width(), img.height(), 0, GL_RGBA,
+                      GL_UNSIGNED_BYTE, img.constBits());
+    t.w = img.width();
+    t.h = img.height();
+    return t;
+}
+
+void MapRenderer::clearModels()
+{
+    for (ModelGpu& m : models_) {
+        for (GpuMesh& mesh : m.meshes) {
+            destroyMesh(mesh);
+        }
+    }
+    models_.clear();
+}
+
+void MapRenderer::addModel(const source::ModelInstance& instance,
+                           std::shared_ptr<source::ModelAsset> asset)
+{
+    if (!ready_ || !asset) {
+        return;
+    }
+    ModelGpu gpu;
+    gpu.instance = instance;
+    gpu.asset = std::move(asset);
+    for (const source::ModelSubMesh& sm : gpu.asset->meshes) {
+        GpuMesh mesh;
+        gl_->glGenVertexArrays(1, &mesh.vao);
+        gl_->glGenBuffers(1, &mesh.vbo);
+        gl_->glGenBuffers(1, &mesh.ebo);
+        gl_->glBindVertexArray(mesh.vao);
+        gl_->glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+        gl_->glBufferData(GL_ARRAY_BUFFER,
+                          static_cast<GLsizeiptr>(sm.vertices.size() * sizeof(source::ModelVertex)),
+                          sm.vertices.data(), GL_STATIC_DRAW);
+        gl_->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ebo);
+        gl_->glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                          static_cast<GLsizeiptr>(sm.indices.size() * sizeof(uint32_t)),
+                          sm.indices.data(), GL_STATIC_DRAW);
+        gl_->glEnableVertexAttribArray(0);
+        gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(source::ModelVertex), nullptr);
+        gl_->glEnableVertexAttribArray(1);
+        gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(source::ModelVertex),
+                                   reinterpret_cast<void*>(3 * sizeof(float)));
+        gl_->glEnableVertexAttribArray(2);
+        gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(source::ModelVertex),
+                                   reinterpret_cast<void*>(6 * sizeof(float)));
+        mesh.indexCount = static_cast<int>(sm.indices.size());
+        gpu.meshes.push_back(mesh);
+    }
+    models_.push_back(std::move(gpu));
+}
+
+QString MapRenderer::pickModel(const Ray& ray) const
+{
+    QString hitId;
+    float bestT = 1e30f;
+    for (const ModelGpu& m : models_) {
+        if (!m.instance.visible || !m.worldBounds.valid) {
+            continue;
+        }
+        float tNear = 0.f;
+        float tFar = 0.f;
+        if (RayPicker::intersectAABB(ray, m.worldBounds, tNear, tFar) && tNear < bestT) {
+            bestT = tNear;
+            hitId = m.instance.id;
+        }
+    }
+    return hitId;
+}
+
+Extent MapRenderer::visibleExtent(const Map& map, const MapCamera& camera) const
+{
+    Q_UNUSED(camera);
+    const View* view = map.view();
+    const double res = view->resolution();
+    // Approximate from typical viewport; caller usually has camera size.
+    const double halfW = 0.5 * 1024.0 * res;
+    const double halfH = 0.5 * 768.0 * res;
+    const Coordinate c = view->center();
+    return Extent(c.x - halfW, c.y - halfH, c.x + halfW, c.y + halfH);
+}
+
+int MapRenderer::visibleZoom(const Map& map) const
+{
+    return std::clamp(static_cast<int>(std::lround(map.view()->zoom())), 0, 22);
+}
+
+void MapRenderer::drawSky(const MapCamera& camera, bool spaceBackdrop)
+{
+    Q_UNUSED(camera);
+    gl_->glDisable(GL_DEPTH_TEST);
+    gl_->glUseProgram(progSky_);
+    if (spaceBackdrop) {
+        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uTop"), 0.01f, 0.02f, 0.05f);
+        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uBottom"), 0.03f, 0.06f, 0.13f);
+    } else {
+        // Amap-style soft atmospheric sky gradient blending into pale misty horizon.
+        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uTop"), 0.56f, 0.71f, 0.89f);
+        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uBottom"), 0.91f, 0.95f, 0.99f);
+    }
+    gl_->glBindVertexArray(skyVao_);
+    gl_->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    gl_->glEnable(GL_DEPTH_TEST);
+}
+
+MapRenderer::GpuMesh MapRenderer::buildAtmosphereMesh(int lonSegs, int latSegs, float radius) const
+{
+    GpuMesh mesh;
+    if (!gl_) {
+        return mesh;
+    }
+    QVector<float> verts;
+    QVector<uint32_t> indices;
+    verts.reserve((lonSegs + 1) * (latSegs + 1) * 6);
+    for (int iy = 0; iy <= latSegs; ++iy) {
+        const double latDeg = -90.0 + 180.0 * static_cast<double>(iy) / latSegs;
+        for (int ix = 0; ix <= lonSegs; ++ix) {
+            const double lonDeg = -180.0 + 360.0 * static_cast<double>(ix) / lonSegs;
+            const QVector3D n = spherePointFromLonLat(lonDeg, latDeg, 1.0);
+            const QVector3D p = n * radius;
+            verts << p.x() << p.y() << p.z() << n.x() << n.y() << n.z();
+        }
+    }
+    const int stride = lonSegs + 1;
+    for (int iy = 0; iy < latSegs; ++iy) {
+        for (int ix = 0; ix < lonSegs; ++ix) {
+            const uint32_t a = static_cast<uint32_t>(iy * stride + ix);
+            const uint32_t b = a + 1;
+            const uint32_t c = static_cast<uint32_t>((iy + 1) * stride + ix);
+            const uint32_t d = c + 1;
+            indices << a << b << c << b << d << c;
+        }
+    }
+    gl_->glGenVertexArrays(1, &mesh.vao);
+    gl_->glGenBuffers(1, &mesh.vbo);
+    gl_->glGenBuffers(1, &mesh.ebo);
+    gl_->glBindVertexArray(mesh.vao);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    gl_->glBufferData(GL_ARRAY_BUFFER, verts.size() * int(sizeof(float)),
+                      verts.constData(), GL_STATIC_DRAW);
+    gl_->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ebo);
+    gl_->glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * int(sizeof(uint32_t)),
+                      indices.constData(), GL_STATIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), nullptr);
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float),
+                               reinterpret_cast<void*>(3 * sizeof(float)));
+    gl_->glBindVertexArray(0);
+    mesh.indexCount = indices.size();
+    return mesh;
+}
+
+MapRenderer::GpuMesh MapRenderer::buildPolarCapMesh(bool north, int lonSegs) const
+{
+    GpuMesh mesh;
+    if (!gl_) {
+        return mesh;
+    }
+    const double edgeLat = north ? 85.05112878 : -85.05112878;
+    const double poleLat = north ? 90.0 : -90.0;
+    const QVector3D poleN = spherePointFromLonLat(0.0, poleLat, 1.0);
+
+    QVector<float> verts;
+    QVector<uint32_t> indices;
+    verts.reserve((lonSegs + 2) * 8);
+    // Vertex 0: pole
+    verts << poleN.x() << poleN.y() << poleN.z()
+          << poleN.x() << poleN.y() << poleN.z()
+          << 0.5f << (north ? 1.f : 0.f);
+    for (int i = 0; i <= lonSegs; ++i) {
+        const double lonDeg = -180.0 + 360.0 * static_cast<double>(i) / lonSegs;
+        const QVector3D p = spherePointFromLonLat(lonDeg, edgeLat, 1.0);
+        verts << p.x() << p.y() << p.z()
+              << p.x() << p.y() << p.z()
+              << static_cast<float>(i) / lonSegs << (north ? 0.99f : 0.01f);
+    }
+    for (int i = 1; i <= lonSegs; ++i) {
+        if (north) {
+            indices << 0 << static_cast<uint32_t>(i) << static_cast<uint32_t>(i + 1);
+        } else {
+            indices << 0 << static_cast<uint32_t>(i + 1) << static_cast<uint32_t>(i);
+        }
+    }
+    gl_->glGenVertexArrays(1, &mesh.vao);
+    gl_->glGenBuffers(1, &mesh.vbo);
+    gl_->glGenBuffers(1, &mesh.ebo);
+    gl_->glBindVertexArray(mesh.vao);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    gl_->glBufferData(GL_ARRAY_BUFFER, verts.size() * int(sizeof(float)),
+                      verts.constData(), GL_STATIC_DRAW);
+    gl_->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ebo);
+    gl_->glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * int(sizeof(uint32_t)),
+                      indices.constData(), GL_STATIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), nullptr);
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                               reinterpret_cast<void*>(3 * sizeof(float)));
+    gl_->glEnableVertexAttribArray(2);
+    gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                               reinterpret_cast<void*>(6 * sizeof(float)));
+    gl_->glBindVertexArray(0);
+    mesh.indexCount = indices.size();
+    return mesh;
+}
+
+void MapRenderer::initCelestialCatalog()
+{
+    celestialObjects_.clear();
+    if (!gl_) {
+        return;
+    }
+
+    constexpr double kSkyRadius = 12.0;
+    auto raDecToPos = [&](double raHours, double decDeg) -> QVector3D {
+        const double lonDeg = raHours * 15.0;
+        return spherePointFromLonLat(lonDeg, decDeg, kSkyRadius);
+    };
+
+    struct CatalogEntry {
+        const char* id;
+        const char* name;
+        const char* type;
+        const char* constellation;
+        const char* distance;
+        double raHours;
+        double decDeg;
+        float mag;
+        float r, g, b;
+        float size;
+    };
+
+    // Real J2000 equatorial coordinates for major galaxies & deep-space objects.
+    static const CatalogEntry kCatalog[] = {
+        {"M31", "M31 仙女座星系 (Andromeda)", "旋涡星系 (SA(s)b)", "仙女座", "254 万光年", 0.712, 41.269, 3.4f, 1.0f, 0.90f, 0.72f, 34.f},
+        {"M33", "M33 三角座星系 (Triangulum)", "旋涡星系 (SA(s)cd)", "三角座", "273 万光年", 1.564, 30.660, 5.7f, 0.78f, 0.88f, 1.0f, 26.f},
+        {"LMC", "大麦哲伦星系 (LMC)", "不规则矮星系", "剑鱼座/山案座", "16.3 万光年", 5.393, -69.756, 0.9f, 0.82f, 0.90f, 1.0f, 38.f},
+        {"SMC", "小麦哲伦星系 (SMC)", "不规则矮星系", "杜鹃座", "20 万光年", 0.878, -72.800, 2.7f, 0.85f, 0.92f, 1.0f, 30.f},
+        {"M51", "M51 涡状星系 (Whirlpool)", "旋涡星系 (SA(s)bc)", "猎犬座", "2300 万光年", 13.498, 47.195, 8.4f, 0.80f, 0.88f, 1.0f, 24.f},
+        {"M81", "M81 波德星系 (Bode's)", "旋涡星系 (SA(s)ab)", "大熊座", "1200 万光年", 9.926, 69.065, 6.9f, 1.0f, 0.92f, 0.78f, 26.f},
+        {"M82", "M82 雪茄星系 (Cigar)", "星暴星系 (I0)", "大熊座", "1200 万光年", 9.931, 69.680, 8.4f, 1.0f, 0.74f, 0.62f, 24.f},
+        {"M101", "M101 风车星系 (Pinwheel)", "旋涡星系 (SAB(rs)cd)", "大熊座", "2100 万光年", 14.054, 54.349, 7.9f, 0.84f, 0.92f, 1.0f, 24.f},
+        {"M104", "M104 草帽星系 (Sombrero)", "旋涡星系 (SA(s)a)", "室女座", "2900 万光年", 12.667, -11.623, 8.0f, 1.0f, 0.88f, 0.68f, 26.f},
+        {"M87", "M87 室女座 A (Virgo A)", "巨椭圆星系 (E0)", "室女座", "5350 万光年", 12.514, 12.391, 8.6f, 1.0f, 0.82f, 0.64f, 24.f},
+        {"NGC5128", "NGC 5128 半人马座 A", "透镜/射电星系", "半人马座", "1300 万光年", 13.424, -43.019, 6.8f, 1.0f, 0.86f, 0.70f, 26.f},
+        {"NGC253", "NGC 253 玉夫座星系", "星暴旋涡星系", "玉夫座", "1140 万光年", 0.793, -25.288, 7.2f, 0.95f, 0.88f, 0.76f, 24.f},
+        {"M42", "M42 猎户座大星云 (Orion)", "弥漫发射星云", "猎户座", "1344 光年", 5.588, -5.391, 4.0f, 1.0f, 0.68f, 0.84f, 32.f},
+        {"M45", "M45 昴星团 (Pleiades)", "疏散星团", "金牛座", "444 光年", 3.784, 24.117, 1.6f, 0.70f, 0.86f, 1.0f, 30.f},
+        {"M13", "M13 武仙座球状星团", "球状星团", "武仙座", "2.2 万光年", 16.695, 36.461, 5.8f, 1.0f, 0.94f, 0.80f, 26.f},
+        {"M64", "M64 黑眼星系 (Black Eye)", "旋涡星系", "后发座", "1700 万光年", 12.945, 21.683, 8.5f, 0.96f, 0.88f, 0.74f, 22.f},
+        {"M66", "M66 狮子座三重星系", "棒旋星系", "狮子座", "3100 万光年", 11.338, 12.991, 8.9f, 0.92f, 0.88f, 0.82f, 22.f},
+        {"NGC6946", "NGC 6946 焰火星系", "中间旋涡星系", "仙王座/天鹅座", "2520 万光年", 20.581, 60.154, 9.6f, 0.84f, 0.92f, 1.0f, 22.f},
+        {"M32", "M32 仙女座伴星系", "矮椭圆星系", "仙女座", "249 万光年", 0.712, 40.865, 8.1f, 1.0f, 0.92f, 0.78f, 20.f},
+        {"NGC4565", "NGC 4565 针状星系", "侧向旋涡星系", "后发座", "4000 万光年", 12.606, 25.988, 9.6f, 1.0f, 0.90f, 0.74f, 22.f},
+    };
+
+    QVector<float> galaxyVerts;
+    galaxyVerts.reserve(int(sizeof(kCatalog) / sizeof(kCatalog[0])) * 7);
+    for (const CatalogEntry& e : kCatalog) {
+        CelestialObject obj;
+        obj.id = QString::fromLatin1(e.id);
+        obj.name = QString::fromUtf8(e.name);
+        obj.type = QString::fromUtf8(e.type);
+        obj.constellation = QString::fromUtf8(e.constellation);
+        obj.distance = QString::fromUtf8(e.distance);
+        obj.raHours = e.raHours;
+        obj.decDeg = e.decDeg;
+        obj.magnitude = e.mag;
+        obj.position = raDecToPos(e.raHours, e.decDeg);
+        obj.color = QVector3D(e.r, e.g, e.b);
+        obj.pointSize = e.size;
+        celestialObjects_.append(obj);
+        galaxyVerts << obj.position.x() << obj.position.y() << obj.position.z()
+                    << obj.color.x() << obj.color.y() << obj.color.z()
+                    << obj.pointSize;
+    }
+
+    gl_->glGenVertexArrays(1, &galaxyVao_);
+    gl_->glGenBuffers(1, &galaxyVbo_);
+    gl_->glBindVertexArray(galaxyVao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, galaxyVbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, galaxyVerts.size() * int(sizeof(float)),
+                      galaxyVerts.constData(), GL_STATIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), nullptr);
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+                               reinterpret_cast<void*>(3 * sizeof(float)));
+    gl_->glEnableVertexAttribArray(2);
+    gl_->glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+                               reinterpret_cast<void*>(6 * sizeof(float)));
+
+    // Deterministic background starfield (1000 stars concentrated subtly near galactic band).
+    auto nextRand = [](uint32_t& state) -> float {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>((state >> 8) & 0xFFFFFF) / static_cast<float>(0x1000000);
+    };
+    uint32_t rng = 0x20261220u;
+    constexpr int kStarCount = 1000;
+    QVector<float> starVerts;
+    starVerts.reserve(kStarCount * 7);
+    for (int i = 0; i < kStarCount; ++i) {
+        const float u = nextRand(rng);
+        float z = nextRand(rng) * 2.f - 1.f;
+        // Concentrate ~40% of stars near a tilted galactic plane.
+        if (i % 5 < 2) {
+            z *= 0.25f;
+        }
+        const double lon = u * 2.0 * proj::kPi;
+        const double rxy = std::sqrt(std::max(0.0, 1.0 - double(z) * double(z)));
+        QVector3D dir(static_cast<float>(rxy * std::cos(lon)),
+                      static_cast<float>(rxy * std::sin(lon)), z);
+        if (i % 5 < 2) {
+            QMatrix4x4 tilt;
+            tilt.rotate(60.f, 1, 0, 0);
+            tilt.rotate(28.f, 0, 1, 0);
+            dir = tilt.mapVector(dir).normalized();
+        }
+        const QVector3D pos = dir * static_cast<float>(kSkyRadius + 0.5);
+        const float temp = nextRand(rng);
+        const float brightness = 0.68f + 0.32f * nextRand(rng);
+        QVector3D col;
+        if (temp < 0.25f) {
+            col = QVector3D(0.76f, 0.88f, 1.0f) * brightness;
+        } else if (temp < 0.80f) {
+            col = QVector3D(0.98f, 0.98f, 1.0f) * brightness;
+        } else {
+            col = QVector3D(1.0f, 0.86f, 0.68f) * brightness;
+        }
+        const float rSize = nextRand(rng);
+        const float size = (rSize > 0.92f) ? 6.5f : ((rSize > 0.65f) ? 4.8f : 3.4f);
+        starVerts << pos.x() << pos.y() << pos.z()
+                  << col.x() << col.y() << col.z()
+                  << size;
+    }
+    starVertexCount_ = kStarCount;
+
+    gl_->glGenVertexArrays(1, &starVao_);
+    gl_->glGenBuffers(1, &starVbo_);
+    gl_->glBindVertexArray(starVao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, starVbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, starVerts.size() * int(sizeof(float)),
+                      starVerts.constData(), GL_STATIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), nullptr);
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+                               reinterpret_cast<void*>(3 * sizeof(float)));
+    gl_->glEnableVertexAttribArray(2);
+    gl_->glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+                               reinterpret_cast<void*>(6 * sizeof(float)));
+    gl_->glBindVertexArray(0);
+}
+
+void MapRenderer::drawStarField(const QMatrix4x4& vp)
+{
+    if (!starFieldEnabled_ || !progStars_) {
+        return;
+    }
+    gl_->glDisable(GL_DEPTH_TEST);
+    gl_->glDepthMask(GL_FALSE);
+    gl_->glEnable(GL_PROGRAM_POINT_SIZE);
+    gl_->glUseProgram(progStars_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progStars_, "uVP"), 1, GL_FALSE,
+                            vp.constData());
+    const GLint locMode = gl_->glGetUniformLocation(progStars_, "uMode");
+
+    // 1. Background starfield
+    if (starVao_ && starVertexCount_ > 0) {
+        gl_->glUniform1i(locMode, 0);
+        gl_->glBindVertexArray(starVao_);
+        gl_->glDrawArrays(GL_POINTS, 0, starVertexCount_);
+    }
+
+    // 2. Real catalog galaxies (soft glow)
+    if (galaxyVao_ && !celestialObjects_.isEmpty()) {
+        gl_->glUniform1i(locMode, 1);
+        gl_->glBindVertexArray(galaxyVao_);
+        gl_->glDrawArrays(GL_POINTS, 0, celestialObjects_.size());
+
+        // 3. Hover ring highlight when interactive mode is enabled
+        if (starFieldInteractive_ && !hoveredCelestialId_.isEmpty()) {
+            for (int i = 0; i < celestialObjects_.size(); ++i) {
+                if (celestialObjects_[i].id == hoveredCelestialId_) {
+                    gl_->glUniform1i(locMode, 2);
+                    gl_->glPointSize(celestialObjects_[i].pointSize + 24.f);
+                    gl_->glDisable(GL_PROGRAM_POINT_SIZE);
+                    gl_->glDrawArrays(GL_POINTS, i, 1);
+                    gl_->glEnable(GL_PROGRAM_POINT_SIZE);
+                    break;
+                }
+            }
+        }
+    }
+
+    gl_->glDisable(GL_PROGRAM_POINT_SIZE);
+    gl_->glDepthMask(GL_TRUE);
+    gl_->glEnable(GL_DEPTH_TEST);
+}
+
+QString MapRenderer::pickCelestialObject(double sx, double sy, const QSize& viewport,
+                                         QString* outName, QString* outInfo) const
+{
+    if (!starFieldEnabled_ || !starFieldInteractive_ || !hasLastGlobeVP_) {
+        return QString();
+    }
+    const double w = std::max(1, viewport.width());
+    const double h = std::max(1, viewport.height());
+
+    // Reject hits occluded by the unit Earth sphere.
+    const QVector3D rayO = lastGlobeEye_;
+    bool invOk = false;
+    const QMatrix4x4 invVP = lastGlobeVP_.inverted(&invOk);
+    if (invOk) {
+        const float ndcX = static_cast<float>((sx / w) * 2.0 - 1.0);
+        const float ndcY = static_cast<float>(1.0 - (sy / h) * 2.0);
+        const QVector3D farP = invVP.map(QVector3D(ndcX, ndcY, 1.f));
+        const QVector3D rayD = (farP - rayO).normalized();
+        const float b = QVector3D::dotProduct(rayO, rayD);
+        const float c = QVector3D::dotProduct(rayO, rayO) - 1.0f;
+        const float disc = b * b - c;
+        if (disc >= 0.f && (-b - std::sqrt(disc)) > 0.f) {
+            return QString();
+        }
+    }
+
+    QString bestId;
+    int bestIdx = -1;
+    double bestDist2 = 24.0 * 24.0; // px^2 hit radius
+    for (int i = 0; i < celestialObjects_.size(); ++i) {
+        const CelestialObject& obj = celestialObjects_[i];
+        const QVector4D clip4 = lastGlobeVP_ * QVector4D(obj.position, 1.f);
+        if (clip4.w() <= 0.f) {
+            continue;
+        }
+        const float ndcX = clip4.x() / clip4.w();
+        const float ndcY = clip4.y() / clip4.w();
+        const float ndcZ = clip4.z() / clip4.w();
+        if (ndcZ < -1.f || ndcZ > 1.f) {
+            continue;
+        }
+        const double px = (ndcX * 0.5 + 0.5) * w;
+        const double py = (1.0 - (ndcY * 0.5 + 0.5)) * h;
+        const double dx = px - sx;
+        const double dy = py - sy;
+        const double d2 = dx * dx + dy * dy;
+        if (d2 < bestDist2) {
+            bestDist2 = d2;
+            bestId = obj.id;
+            bestIdx = i;
+        }
+    }
+
+    if (bestIdx >= 0) {
+        const CelestialObject& obj = celestialObjects_[bestIdx];
+        if (outName) {
+            *outName = obj.name;
+        }
+        if (outInfo) {
+            *outInfo = QStringLiteral("%1 | %2 | %3 | 星等 %4 | RA %5h Dec %6°")
+                           .arg(obj.type)
+                           .arg(obj.constellation)
+                           .arg(obj.distance)
+                           .arg(obj.magnitude, 0, 'f', 1)
+                           .arg(obj.raHours, 0, 'f', 2)
+                           .arg(obj.decDeg, 0, 'f', 1);
+        }
+    }
+    return bestId;
+}
+
+MapRenderer::GpuMesh MapRenderer::buildGlobeTileMesh(const TileCoord& coord, int segments) const
+{
+    GpuMesh mesh;
+    if (!gl_) {
+        return mesh;
+    }
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const Extent te = grid.tileExtent(coord);
+    const int n = std::max(2, segments);
+
+    QVector<float> verts;
+    QVector<uint32_t> indices;
+    verts.reserve((n + 1) * (n + 1) * 8);
+    indices.reserve(n * n * 6);
+
+    for (int iy = 0; iy <= n; ++iy) {
+        const double ty = static_cast<double>(iy) / n;
+        // ty=0 is top (north, maxY), ty=1 is bottom (south, minY)
+        const double yMerc = te.maxY + (te.minY - te.maxY) * ty;
+        const double latDeg = mercatorYToLatDeg(yMerc);
+        const float v = static_cast<float>(1.0 - ty);
+        for (int ix = 0; ix <= n; ++ix) {
+            const double tx = static_cast<double>(ix) / n;
+            const double xMerc = te.minX + (te.maxX - te.minX) * tx;
+            const double lonDeg = (xMerc / proj::kHalfWorld3857) * 180.0;
+            const float u = static_cast<float>(tx);
+
+            double radius = 1.0;
+            if (terrain_ && terrain_->isValid()) {
+                float elev = 0.f;
+                if (terrain_->sampleElevation(lonDeg, latDeg, elev)) {
+                    radius += (static_cast<double>(elev) * verticalExaggeration_)
+                        / proj::kEarthRadius;
+                }
+            }
+            const QVector3D normal = spherePointFromLonLat(lonDeg, latDeg, 1.0);
+            const QVector3D pos = normal * static_cast<float>(radius);
+            verts << pos.x() << pos.y() << pos.z()
+                  << normal.x() << normal.y() << normal.z()
+                  << u << v;
+        }
+    }
+
+    const int stride = n + 1;
+    for (int iy = 0; iy < n; ++iy) {
+        for (int ix = 0; ix < n; ++ix) {
+            const uint32_t a = static_cast<uint32_t>(iy * stride + ix);
+            const uint32_t b = a + 1;
+            const uint32_t c = static_cast<uint32_t>((iy + 1) * stride + ix);
+            const uint32_t d = c + 1;
+            indices << a << c << b << b << c << d;
+        }
+    }
+
+    gl_->glGenVertexArrays(1, &mesh.vao);
+    gl_->glGenBuffers(1, &mesh.vbo);
+    gl_->glGenBuffers(1, &mesh.ebo);
+    gl_->glBindVertexArray(mesh.vao);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, mesh.vbo);
+    gl_->glBufferData(GL_ARRAY_BUFFER, verts.size() * int(sizeof(float)),
+                      verts.constData(), GL_STATIC_DRAW);
+    gl_->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh.ebo);
+    gl_->glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * int(sizeof(uint32_t)),
+                      indices.constData(), GL_STATIC_DRAW);
+    gl_->glEnableVertexAttribArray(0);
+    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), nullptr);
+    gl_->glEnableVertexAttribArray(1);
+    gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                               reinterpret_cast<void*>(3 * sizeof(float)));
+    gl_->glEnableVertexAttribArray(2);
+    gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                               reinterpret_cast<void*>(6 * sizeof(float)));
+    gl_->glBindVertexArray(0);
+    mesh.indexCount = indices.size();
+    return mesh;
+}
+
+void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
+{
+    activeTileFades_ = false;
+    if (!fadeTimer_.isValid()) {
+        fadeTimer_.start();
+    }
+    const qint64 nowMs = fadeTimer_.elapsed();
+
+    const View* view = map.view();
+    const Coordinate ll = proj::toLonLat(view->center());
+    const double lonRad = ll.x * proj::kPi / 180.0;
+    const QVector3D surface = spherePointFromLonLat(ll.x, ll.y, 1.0);
+    const QVector3D up = surface.normalized();
+    const QVector3D east = QVector3D(static_cast<float>(-std::sin(lonRad)),
+                                     static_cast<float>(std::cos(lonRad)), 0.f).normalized();
+    const QVector3D north = QVector3D::crossProduct(up, east).normalized();
+
+    const double pitchRad = std::clamp(view->pitch(), 0.0, 75.0) * proj::kPi / 180.0;
+    const double bearing = view->rotation();
+
+    // Compute exact altitude from Web Mercator resolution so 3D tile scale matches 2D 1:1 at every zoom level.
+    const QSize vp = camera.viewportSize();
+    const double vpH = std::max(1, vp.height());
+    const double cosLat = std::max(0.15, std::cos(ll.y * proj::kPi / 180.0));
+    const double resMeters = (proj::kInitialResolution3857 * cosLat) / std::pow(2.0, view->zoom());
+    const double distMeters = (vpH * resMeters) / (2.0 * std::tan(22.5 * proj::kPi / 180.0));
+    const double altitude = std::clamp(distMeters / proj::kEarthRadius, 1e-6, 3.8);
+
+    const QVector3D horizDir =
+        (-north * static_cast<float>(std::cos(bearing))
+         + east * static_cast<float>(std::sin(bearing))).normalized();
+    const QVector3D eye = surface
+        + up * static_cast<float>(altitude * std::cos(pitchRad))
+        + horizDir * static_cast<float>(altitude * std::sin(pitchRad));
+
+    QVector3D camUp = (north * static_cast<float>(std::cos(pitchRad * 0.85))
+                       + up * static_cast<float>(std::sin(pitchRad * 0.85))).normalized();
+    if (std::abs(QVector3D::dotProduct((surface - eye).normalized(), camUp)) > 0.98f) {
+        camUp = north;
+    }
+
+    const float aspect = static_cast<float>(std::max(1, vp.width()))
+        / static_cast<float>(std::max(1, vp.height()));
+    const float nearPlane = std::max(1e-7f, static_cast<float>(altitude * 0.05));
+    QMatrix4x4 projMat;
+    projMat.perspective(45.0f, aspect, nearPlane, 40.0f);
+
+    // Blend look-at target toward Earth center (0,0,0) when zoomed out so the globe stays dead-center.
+    const float centerBlend = static_cast<float>(std::clamp((altitude - 0.35) / 0.9, 0.0, 1.0));
+    const QVector3D target = surface * (1.f - centerBlend);
+    QMatrix4x4 viewMat;
+    viewMat.lookAt(eye, target, camUp);
+    const QMatrix4x4 mvp = projMat * viewMat;
+    lastGlobeVP_ = mvp;
+    lastGlobeEye_ = eye;
+    hasLastGlobeVP_ = true;
+
+    // 0. Deep-space starfield & real galaxy catalog behind the globe
+    drawStarField(mvp);
+
+    // 1. Atmospheric rim glow behind/around globe limb
+    if (atmosphereMesh_.vao && atmosphereMesh_.indexCount > 0) {
+        gl_->glEnable(GL_CULL_FACE);
+        gl_->glCullFace(GL_FRONT);
+        gl_->glDepthMask(GL_FALSE);
+        gl_->glUseProgram(progAtmo_);
+        gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progAtmo_, "uMVP"), 1, GL_FALSE,
+                                mvp.constData());
+        gl_->glUniform3f(gl_->glGetUniformLocation(progAtmo_, "uEye"), eye.x(), eye.y(), eye.z());
+        gl_->glBindVertexArray(atmosphereMesh_.vao);
+        gl_->glDrawElements(GL_TRIANGLES, atmosphereMesh_.indexCount, GL_UNSIGNED_INT, nullptr);
+        gl_->glDepthMask(GL_TRUE);
+        gl_->glCullFace(GL_BACK);
+    }
+
+    // 2. Textured globe tiles (aligned with View::kMaxZoom / TileGrid maxZoom = 22)
+    const int z = std::clamp(visibleZoom(map), 1, 22);
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const int maxTileIdx = (1 << z) - 1;
+    const Coordinate merc = proj::fromLonLat(ll.x, ll.y);
+    const double tileSpan = static_cast<double>(grid.tileSize()) * grid.resolution(z);
+    const double centerTileX = (merc.x - grid.origin().x) / tileSpan;
+    const double centerTileY = (grid.origin().y - merc.y) / tileSpan;
+
+    if (baseMap_) {
+        baseMap_->setFocusTile(z, centerTileX, centerTileY);
+    }
+
+    const int segments = (z <= 1) ? 48
+        : ((z == 2) ? 36
+        : ((z == 3) ? 24
+        : ((z == 4) ? 16
+        : ((z <= 7) ? 10 : ((z <= 14) ? 4 : 2)))));
+
+    gl_->glEnable(GL_DEPTH_TEST);
+    gl_->glEnable(GL_CULL_FACE);
+    gl_->glCullFace(GL_BACK);
+    gl_->glUseProgram(progGlobe_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progGlobe_, "uMVP"), 1, GL_FALSE,
+                            mvp.constData());
+    const QVector3D lightDir = (eye + up * 1.5f + east * 0.8f).normalized();
+    gl_->glUniform3f(gl_->glGetUniformLocation(progGlobe_, "uLightDir"),
+                     lightDir.x(), lightDir.y(), lightDir.z());
+    gl_->glUniform3f(gl_->glGetUniformLocation(progGlobe_, "uEye"), eye.x(), eye.y(), eye.z());
+    const GLint locOpacity = gl_->glGetUniformLocation(progGlobe_, "uOpacity");
+    gl_->glUniform1i(gl_->glGetUniformLocation(progGlobe_, "uTex"), 0);
+    gl_->glUniform1f(locOpacity, 1.f);
+
+    // Draw full sphere at z <= 3; at higher zoom draw a solid global z=2 shell underneath
+    // plus detailed patches around the camera center.
+    auto drawGlobePatch = [&](const TileCoord& tc, double dist2, int segs) {
+        const QString mKey = QStringLiteral("g/%1/%2/%3/%4").arg(tc.z).arg(tc.x).arg(tc.y).arg(segs);
+        if (!globeMeshCache_.contains(mKey)) {
+            globeMeshCache_.insert(mKey, buildGlobeTileMesh(tc, segs));
+        }
+        const GpuMesh& mesh = globeMeshCache_[mKey];
+        if (!mesh.vao || mesh.indexCount <= 0) {
+            return;
+        }
+
+        const QString tKey = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
+        if (baseMap_) {
+            if (!textureCache_.contains(tKey)) {
+                QImage img = baseMap_->getMemoryCachedTile(tc);
+                if (!img.isNull()) {
+                    GpuTexture tex = uploadTexture(img);
+                    tex.isPlaceholder = false;
+                    if (tileFadeDurationMs_ > 0) {
+                        tex.fading = true;
+                        tex.fadeStartMs = nowMs;
+                    }
+                    textureCache_.insert(tKey, tex);
+                } else {
+                    GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(tc));
+                    tex.isPlaceholder = true;
+                    textureCache_.insert(tKey, tex);
+                    baseMap_->requestTile(tc, dist2);
+                }
+            } else if (textureCache_[tKey].isPlaceholder) {
+                QImage img = baseMap_->getMemoryCachedTile(tc);
+                if (!img.isNull()) {
+                    GpuTexture& cur = textureCache_[tKey];
+                    GpuTexture next = uploadTexture(img);
+                    next.isPlaceholder = false;
+                    if (tileFadeDurationMs_ > 0 && cur.id != 0) {
+                        if (cur.prevId) {
+                            gl_->glDeleteTextures(1, &cur.prevId);
+                        }
+                        next.prevId = cur.id;
+                        next.fading = true;
+                        next.fadeStartMs = nowMs;
+                        cur = next;
+                    } else {
+                        destroyTexture(cur);
+                        cur = next;
+                    }
+                } else {
+                    baseMap_->requestTile(tc, dist2);
+                }
+            }
+        }
+        if (!textureCache_.contains(tKey)) {
+            return;
+        }
+
+        GpuTexture& tex = textureCache_[tKey];
+        float opacity = 1.f;
+        if (!tex.isPlaceholder && tex.fading && tileFadeDurationMs_ > 0) {
+            const float t = std::clamp(
+                static_cast<float>(nowMs - tex.fadeStartMs) / static_cast<float>(tileFadeDurationMs_),
+                0.f, 1.f);
+            const float inv = 1.f - t;
+            opacity = 1.f - inv * inv * inv;
+            if (t < 1.f) {
+                activeTileFades_ = true;
+            } else {
+                tex.fading = false;
+                if (tex.prevId) {
+                    gl_->glDeleteTextures(1, &tex.prevId);
+                    tex.prevId = 0;
+                }
+            }
+        }
+
+        gl_->glUniform1f(locOpacity, opacity);
+        gl_->glActiveTexture(GL_TEXTURE0);
+        gl_->glBindTexture(GL_TEXTURE_2D, tex.id);
+        gl_->glBindVertexArray(mesh.vao);
+        gl_->glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+    };
+
+    if (z <= 3) {
+        struct PatchItem {
+            TileCoord coord;
+            double dist2;
+        };
+        QVector<PatchItem> items;
+        for (int x = 0; x <= maxTileIdx; ++x) {
+            for (int y = 0; y <= maxTileIdx; ++y) {
+                const double dx = (x + 0.5) - centerTileX;
+                const double dy = (y + 0.5) - centerTileY;
+                items.append(PatchItem{TileCoord{z, x, y}, dx * dx + dy * dy});
+            }
+        }
+        std::sort(items.begin(), items.end(),
+                  [](const PatchItem& a, const PatchItem& b) { return a.dist2 < b.dist2; });
+        for (const PatchItem& it : items) {
+            drawGlobePatch(it.coord, it.dist2, segments);
+        }
+    } else {
+        // Base global sphere shell at z=2 so the horizon/back of the Earth is always solid.
+        for (int x = 0; x < 4; ++x) {
+            for (int y = 0; y < 4; ++y) {
+                drawGlobePatch(TileCoord{2, x, y}, 1e5, 36);
+            }
+        }
+        // Higher-detail patches around view center.
+        gl_->glDepthFunc(GL_LEQUAL);
+        const int cxi = static_cast<int>(std::floor(centerTileX));
+        const int cyi = static_cast<int>(std::floor(centerTileY));
+        const int halfSpan = (z >= 10) ? 5 : 4;
+        const int minX = std::clamp(cxi - halfSpan, 0, maxTileIdx);
+        const int maxX = std::clamp(cxi + halfSpan, 0, maxTileIdx);
+        const int minY = std::clamp(cyi - halfSpan, 0, maxTileIdx);
+        const int maxY = std::clamp(cyi + halfSpan, 0, maxTileIdx);
+        struct PatchItem {
+            TileCoord coord;
+            double dist2;
+        };
+        QVector<PatchItem> items;
+        for (int x = minX; x <= maxX; ++x) {
+            for (int y = minY; y <= maxY; ++y) {
+                const double dx = (x + 0.5) - centerTileX;
+                const double dy = (y + 0.5) - centerTileY;
+                items.append(PatchItem{TileCoord{z, x, y}, dx * dx + dy * dy});
+            }
+        }
+        std::sort(items.begin(), items.end(),
+                  [](const PatchItem& a, const PatchItem& b) { return a.dist2 < b.dist2; });
+        for (const PatchItem& it : items) {
+            drawGlobePatch(it.coord, it.dist2, segments);
+        }
+        gl_->glDepthFunc(GL_LESS);
+    }
+
+    // 2.5 Close the Web Mercator ±85.0511° polar holes with solid polar caps
+    if (northCapMesh_.vao && northCapMesh_.indexCount > 0) {
+        if (!textureCache_.contains(QStringLiteral("__north_cap__"))) {
+            QImage cap(1, 1, QImage::Format_RGBA8888);
+            cap.fill(QColor(215, 228, 240));
+            textureCache_.insert(QStringLiteral("__north_cap__"), uploadTexture(cap));
+        }
+        gl_->glUniform1f(locOpacity, 1.f);
+        gl_->glActiveTexture(GL_TEXTURE0);
+        gl_->glBindTexture(GL_TEXTURE_2D, textureCache_[QStringLiteral("__north_cap__")].id);
+        gl_->glBindVertexArray(northCapMesh_.vao);
+        gl_->glDrawElements(GL_TRIANGLES, northCapMesh_.indexCount, GL_UNSIGNED_INT, nullptr);
+    }
+    if (southCapMesh_.vao && southCapMesh_.indexCount > 0) {
+        if (!textureCache_.contains(QStringLiteral("__south_cap__"))) {
+            QImage cap(1, 1, QImage::Format_RGBA8888);
+            cap.fill(QColor(235, 242, 248));
+            textureCache_.insert(QStringLiteral("__south_cap__"), uploadTexture(cap));
+        }
+        gl_->glUniform1f(locOpacity, 1.f);
+        gl_->glActiveTexture(GL_TEXTURE0);
+        gl_->glBindTexture(GL_TEXTURE_2D, textureCache_[QStringLiteral("__south_cap__")].id);
+        gl_->glBindVertexArray(southCapMesh_.vao);
+        gl_->glDrawElements(GL_TRIANGLES, southCapMesh_.indexCount, GL_UNSIGNED_INT, nullptr);
+    }
+
+    gl_->glUniform1f(locOpacity, 1.f);
+    gl_->glDisable(GL_CULL_FACE);
+}
+
+void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
+{
+    activeTileFades_ = false;
+    if (!baseMap_) {
+        return;
+    }
+    if (!fadeTimer_.isValid()) {
+        fadeTimer_.start();
+    }
+    const qint64 nowMs = fadeTimer_.elapsed();
+    const View* view = map.view();
+    const int z = visibleZoom(map);
+    const TileGrid grid = TileGrid::createForProjection(view->projectionCode());
+    const QSize vp = camera.viewportSize();
+    const double res = view->resolution();
+    const double pitchDeg = view->pitch();
+    const bool tilted = pitchDeg > 1.0;
+    const double halfW = 0.5 * std::max(1, vp.width()) * res;
+    const double halfH = 0.5 * std::max(1, vp.height()) * res;
+    const Coordinate c = view->center();
+    // Use viewport half-diagonal with margin so any 2D rotation angle (0..360 deg) stays fully covered.
+    const double diag = std::hypot(halfW, halfH) * 1.25;
+    double extMinX = c.x - diag;
+    double extMaxX = c.x + diag;
+    double extMinY = c.y - diag;
+    double extMaxY = c.y + diag;
+    if (tilted) {
+        // Expand extent to cover the tilted perspective frustum toward the horizon.
+        const double maxReach = halfH * 4.5;
+        const double sampleX[] = {0.0, static_cast<double>(vp.width()) * 0.5, static_cast<double>(vp.width())};
+        const double sampleY[] = {static_cast<double>(vp.height()) * 0.2,
+                                  static_cast<double>(vp.height()) * 0.5,
+                                  static_cast<double>(vp.height())};
+        for (double sx : sampleX) {
+            for (double sy : sampleY) {
+                const Coordinate g = camera.screenToGround(sx, sy);
+                if (!g.isFinite()) {
+                    continue;
+                }
+                const double dx = std::clamp(g.x - c.x, -maxReach, maxReach);
+                const double dy = std::clamp(g.y - c.y, -maxReach, maxReach);
+                extMinX = std::min(extMinX, c.x + dx);
+                extMaxX = std::max(extMaxX, c.x + dx);
+                extMinY = std::min(extMinY, c.y + dy);
+                extMaxY = std::max(extMaxY, c.y + dy);
+            }
+        }
+        // Symmetric pad so rotating the tilted map never reveals missing corners.
+        const double pad = std::max(extMaxX - c.x, std::max(c.x - extMinX,
+                            std::max(extMaxY - c.y, c.y - extMinY)));
+        const double clampedPad = std::min(pad * 1.08, maxReach);
+        extMinX = c.x - clampedPad;
+        extMaxX = c.x + clampedPad;
+        extMinY = c.y - clampedPad;
+        extMaxY = c.y + clampedPad;
+    }
+    const Extent ext(extMinX, extMinY, extMaxX, extMaxY);
+
+    int minX = 0, maxX = 0, minY = 0, maxY = 0;
+    grid.tileRangeForExtent(ext, z, minX, maxX, minY, maxY);
+
+    const double gridRes = grid.resolution(z);
+    const double tileSpan = static_cast<double>(grid.tileSize()) * gridRes;
+    const double centerTileX = (c.x - grid.origin().x) / tileSpan;
+    const double centerTileY = (grid.origin().y - c.y) / tileSpan;
+
+    // Cap tile count symmetrically around the center tile (wider when rotated/tilted).
+    const int maxHalfSpan = tilted ? 8 : 6;
+    const int centerXi = static_cast<int>(std::floor(centerTileX));
+    const int centerYi = static_cast<int>(std::floor(centerTileY));
+    minX = std::max(minX, centerXi - maxHalfSpan);
+    maxX = std::min(maxX, centerXi + maxHalfSpan);
+    minY = std::max(minY, centerYi - maxHalfSpan);
+    maxY = std::min(maxY, centerYi + maxHalfSpan);
+
+    if (view->projectionCode().compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) == 0
+        && z >= 0 && z < 30) {
+        const int maxIdx = (1 << z) - 1;
+        minX = std::clamp(minX, 0, maxIdx);
+        maxX = std::clamp(maxX, 0, maxIdx);
+        minY = std::clamp(minY, 0, maxIdx);
+        maxY = std::clamp(maxY, 0, maxIdx);
+    }
+
+    baseMap_->setFocusTile(z, centerTileX, centerTileY);
+
+    struct PrioritizedTile {
+        TileCoord coord;
+        double dist2 = 0.0;
+    };
+    QVector<PrioritizedTile> tiles;
+    tiles.reserve((maxX - minX + 1) * (maxY - minY + 1));
+    for (int x = minX; x <= maxX; ++x) {
+        for (int y = minY; y <= maxY; ++y) {
+            const double dx = (x + 0.5) - centerTileX;
+            const double dy = (y + 0.5) - centerTileY;
+            tiles.append(PrioritizedTile{TileCoord{z, x, y}, dx * dx + dy * dy});
+        }
+    }
+    std::sort(tiles.begin(), tiles.end(),
+              [](const PrioritizedTile& a, const PrioritizedTile& b) { return a.dist2 < b.dist2; });
+
+    const QMatrix4x4 mvp = camera.viewProjection();
+    gl_->glDisable(GL_DEPTH_TEST);
+    gl_->glUseProgram(progTerrain_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progTerrain_, "uMVP"), 1, GL_FALSE,
+                            mvp.constData());
+    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uMode"), 0);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), 0.4f, 0.3f, 0.85f);
+    const GLint locOpacity = gl_->glGetUniformLocation(progTerrain_, "uOpacity");
+    gl_->glUniform1f(locOpacity, 1.f);
+    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uTex"), 0);
+    // Straight horizontal horizon line height driven directly by the tilt angle.
+    const float pitchNorm = static_cast<float>(std::clamp(pitchDeg / 75.0, 0.0, 1.0));
+    const float horizonY = 1.0f - 0.16f * pitchNorm;
+    const float fogStartY = horizonY - (0.12f + 0.20f * pitchNorm);
+
+    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uFogEnabled"), tilted ? 1 : 0);
+    gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uFogStartY"), fogStartY);
+    gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uHorizonY"), horizonY);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyTop"), 0.56f, 0.71f, 0.89f);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyBottom"), 0.91f, 0.95f, 0.99f);
+
+    auto drawQuad = [&](const Extent& te, GLuint texId,
+                        float u0, float v0, float u1, float v1,
+                        float opacity = 1.f) {
+        const float x0 = static_cast<float>(te.minX - c.x);
+        const float y0 = static_cast<float>(te.minY - c.y);
+        const float x1 = static_cast<float>(te.maxX - c.x);
+        const float y1 = static_cast<float>(te.maxY - c.y);
+        // pos.xyz, normal.xyz, uv
+        const float verts[] = {
+            x0, y0, 0, 0, 0, 1, u0, v0, x1, y0, 0, 0, 0, 1, u1, v0,
+            x0, y1, 0, 0, 0, 1, u0, v1, x1, y1, 0, 0, 0, 1, u1, v1,
+        };
+        gl_->glUniform1f(locOpacity, opacity);
+        gl_->glBindVertexArray(quadVao_);
+        gl_->glBindBuffer(GL_ARRAY_BUFFER, quadVbo_);
+        gl_->glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(verts), verts);
+        gl_->glActiveTexture(GL_TEXTURE0);
+        gl_->glBindTexture(GL_TEXTURE_2D, texId);
+        gl_->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    };
+
+    auto drawCachedPreview = [&](const TileCoord& tc, const Extent& te) -> bool {
+        if (!tilePreviewEnabled_) {
+            return false;
+        }
+        // Preview 1 (zoom-in): reuse nearest cached real ancestor tile with cropped UVs.
+        const int maxLevelsUp = std::min(tc.z, 6);
+        for (int up = 1; up <= maxLevelsUp; ++up) {
+            const source::ParentTileFallback fb = source::parentFallback(tc, up);
+            const QString pKey =
+                QStringLiteral("%1/%2/%3").arg(fb.parent.z).arg(fb.parent.x).arg(fb.parent.y);
+            auto pit = textureCache_.constFind(pKey);
+            if (pit != textureCache_.constEnd() && !pit.value().isPlaceholder) {
+                const float u0 = fb.uOffset;
+                const float u1 = fb.uOffset + fb.uScale;
+                // flipVertical puts tile top (localY=0) at v=1.0 in OpenGL texture space.
+                const float v0 = 1.f - (fb.vOffset + fb.vScale);
+                const float v1 = 1.f - fb.vOffset;
+                drawQuad(te, pit.value().id, u0, v0, u1, v1, 1.f);
+                return true;
+            }
+        }
+        // Preview 2 (zoom-out): overlay cached real child tiles.
+        bool drewAnyChild = false;
+        for (int dz = 1; dz <= 2; ++dz) {
+            const int cz = tc.z + dz;
+            if (cz > 22) {
+                break;
+            }
+            const int span = 1 << dz;
+            const int startX = tc.x << dz;
+            const int startY = tc.y << dz;
+            for (int dx = 0; dx < span; ++dx) {
+                for (int dy = 0; dy < span; ++dy) {
+                    const TileCoord cc{cz, startX + dx, startY + dy};
+                    const QString cKey =
+                        QStringLiteral("%1/%2/%3").arg(cc.z).arg(cc.x).arg(cc.y);
+                    auto cit = textureCache_.constFind(cKey);
+                    if (cit != textureCache_.constEnd() && !cit.value().isPlaceholder) {
+                        drawQuad(grid.tileExtent(cc), cit.value().id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        drewAnyChild = true;
+                    }
+                }
+            }
+            if (drewAnyChild) {
+                break;
+            }
+        }
+        return drewAnyChild;
+    };
+
+    for (const PrioritizedTile& item : tiles) {
+        const TileCoord tc = item.coord;
+        const QString key = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
+        if (!textureCache_.contains(key)) {
+            QImage img = baseMap_->getMemoryCachedTile(tc);
+            if (!img.isNull()) {
+                GpuTexture tex = uploadTexture(img);
+                tex.isPlaceholder = false;
+                if (tileFadeDurationMs_ > 0) {
+                    tex.fading = true;
+                    tex.fadeStartMs = nowMs;
+                }
+                textureCache_.insert(key, tex);
+            } else {
+                GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(tc));
+                tex.isPlaceholder = true;
+                textureCache_.insert(key, tex);
+                baseMap_->requestTile(tc, item.dist2);
+            }
+        } else if (textureCache_[key].isPlaceholder) {
+            QImage img = baseMap_->getMemoryCachedTile(tc);
+            if (!img.isNull()) {
+                GpuTexture& cur = textureCache_[key];
+                GpuTexture next = uploadTexture(img);
+                next.isPlaceholder = false;
+                if (tileFadeDurationMs_ > 0 && cur.id != 0) {
+                    if (cur.prevId) {
+                        gl_->glDeleteTextures(1, &cur.prevId);
+                    }
+                    next.prevId = cur.id;
+                    next.fading = true;
+                    next.fadeStartMs = nowMs;
+                    cur = next;
+                } else {
+                    destroyTexture(cur);
+                    cur = next;
+                }
+            } else {
+                // Re-prioritize still-loading tiles toward the current map center.
+                baseMap_->requestTile(tc, item.dist2);
+            }
+        }
+        if (!textureCache_.contains(key)) {
+            continue;
+        }
+        const Extent te = grid.tileExtent(tc);
+        GpuTexture& curTex = textureCache_[key];
+        if (!curTex.isPlaceholder) {
+            if (curTex.fading && tileFadeDurationMs_ > 0) {
+                const float t = std::clamp(
+                    static_cast<float>(nowMs - curTex.fadeStartMs)
+                        / static_cast<float>(tileFadeDurationMs_),
+                    0.f, 1.f);
+                // Smooth cubic ease-out fade-in
+                const float inv = 1.f - t;
+                const float alpha = 1.f - inv * inv * inv;
+                if (t < 1.f) {
+                    activeTileFades_ = true;
+                    if (!drawCachedPreview(tc, te) && curTex.prevId != 0) {
+                        drawQuad(te, curTex.prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
+                    }
+                    drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, alpha);
+                    continue;
+                }
+                curTex.fading = false;
+                if (curTex.prevId) {
+                    gl_->glDeleteTextures(1, &curTex.prevId);
+                    curTex.prevId = 0;
+                }
+            }
+            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
+            continue;
+        }
+
+        if (!tilePreviewEnabled_) {
+            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
+            continue;
+        }
+
+        // Draw placeholder underneath only if no ancestor preview fully covers the tile.
+        if (!drawCachedPreview(tc, te)) {
+            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
+        }
+    }
+    gl_->glUniform1f(locOpacity, 1.f);
+    gl_->glEnable(GL_DEPTH_TEST);
+}
+
+void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
+{
+    const View* view = map.view();
+    const Coordinate c = view->center();
+    const Coordinate ll = proj::toLonLat(c);
+    std::shared_ptr<source::TerrainSource> terrain = terrain_;
+    if (!terrain || !terrain->isValid()) {
+        terrain = std::make_shared<source::ProceduralTerrainSource>(600.f);
+    }
+
+    // Base imagery draped when available; otherwise hypsometric.
+    if (baseMap_ && terrainMode_ == TerrainRenderMode::ImageryDrape) {
+        // Draw draped tile meshes.
+    }
+
+    const int z = std::clamp(visibleZoom(map), 8, 14);
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const QSize vp = camera.viewportSize();
+    const double res = view->resolution();
+    const double halfW = 0.5 * std::max(1, vp.width()) * res;
+    const double halfH = 0.5 * std::max(1, vp.height()) * res;
+    const Extent ext(c.x - halfW * 1.1, c.y - halfH * 1.1, c.x + halfW * 1.1, c.y + halfH * 1.1);
+    int minX = 0, maxX = 0, minY = 0, maxY = 0;
+    grid.tileRangeForExtent(ext, z, minX, maxX, minY, maxY);
+    maxX = std::min(maxX, minX + 4);
+    maxY = std::min(maxY, minY + 4);
+
+    TerrainMeshOptions opt;
+    opt.resolution = 33;
+    opt.verticalExaggeration = verticalExaggeration_;
+    opt.centerLatDeg = ll.y;
+
+    const QMatrix4x4 mvp = camera.viewProjection();
+    gl_->glUseProgram(progTerrain_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progTerrain_, "uMVP"), 1, GL_FALSE,
+                            mvp.constData());
+    const int mode = terrainMode_ == TerrainRenderMode::Hillshade
+                         ? 2
+                         : (terrainMode_ == TerrainRenderMode::Hypsometric ? 1 : 1);
+    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uMode"), mode);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), 0.35f, 0.25f, 0.9f);
+    gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uOpacity"), 1.f);
+    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uFogEnabled"), 0);
+
+    // 1x1 white texture fallback for non-imagery modes
+    static const uchar white[] = {255, 255, 255, 255};
+    GpuTexture fallback;
+    if (!textureCache_.contains(QStringLiteral("__white__"))) {
+        QImage img(white, 1, 1, QImage::Format_RGBA8888);
+        textureCache_.insert(QStringLiteral("__white__"), uploadTexture(img.copy()));
+    }
+    fallback = textureCache_[QStringLiteral("__white__")];
+
+    for (int x = minX; x <= maxX; ++x) {
+        for (int y = minY; y <= maxY; ++y) {
+            const TileCoord tc{z, x, y};
+            const QString key = QStringLiteral("tm/%1/%2/%3/%4")
+                                    .arg(z)
+                                    .arg(x)
+                                    .arg(y)
+                                    .arg(terrain->revision());
+            if (!terrainMeshCache_.contains(key)) {
+                const Extent te = grid.tileExtent(tc);
+                TerrainMesh mesh = TerrainMeshBuilder::buildTileMesh(tc, te, *terrain, opt);
+                // Convert absolute mercator to RTE local
+                for (TerrainVertex& v : mesh.vertices) {
+                    v.x = static_cast<float>(static_cast<double>(v.x) - c.x);
+                    v.y = static_cast<float>(static_cast<double>(v.y) - c.y);
+                }
+                GpuMesh gpu;
+                gl_->glGenVertexArrays(1, &gpu.vao);
+                gl_->glGenBuffers(1, &gpu.vbo);
+                gl_->glGenBuffers(1, &gpu.ebo);
+                gl_->glBindVertexArray(gpu.vao);
+                gl_->glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
+                gl_->glBufferData(GL_ARRAY_BUFFER,
+                                  mesh.vertices.size() * int(sizeof(TerrainVertex)),
+                                  mesh.vertices.constData(), GL_STATIC_DRAW);
+                gl_->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gpu.ebo);
+                gl_->glBufferData(GL_ELEMENT_ARRAY_BUFFER,
+                                  mesh.indices.size() * int(sizeof(uint32_t)),
+                                  mesh.indices.constData(), GL_STATIC_DRAW);
+                gl_->glEnableVertexAttribArray(0);
+                gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(TerrainVertex), nullptr);
+                gl_->glEnableVertexAttribArray(1);
+                gl_->glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(TerrainVertex),
+                                           reinterpret_cast<void*>(3 * sizeof(float)));
+                gl_->glEnableVertexAttribArray(2);
+                gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(TerrainVertex),
+                                           reinterpret_cast<void*>(6 * sizeof(float)));
+                gpu.indexCount = mesh.indices.size();
+                terrainMeshCache_.insert(key, gpu);
+            }
+            const GpuMesh& gpu = terrainMeshCache_[key];
+            gl_->glActiveTexture(GL_TEXTURE0);
+            gl_->glBindTexture(GL_TEXTURE_2D, fallback.id);
+            gl_->glBindVertexArray(gpu.vao);
+            gl_->glDrawElements(GL_TRIANGLES, gpu.indexCount, GL_UNSIGNED_INT, nullptr);
+        }
+    }
+}
+
+void MapRenderer::drawVectors(const Map& map, const MapCamera& camera)
+{
+    const Coordinate origin = camera.origin();
+    const QMatrix4x4 mvp = camera.viewProjection();
+    gl_->glUseProgram(progVector_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progVector_, "uMVP"), 1, GL_FALSE,
+                            mvp.constData());
+    gl_->glDisable(GL_DEPTH_TEST);
+
+    for (const auto& layer : map.layers()) {
+        if (!layer || !layer->visible() || layer->layerType() != LayerType::Vector) {
+            continue;
+        }
+        auto* vl = dynamic_cast<layer::VectorLayer*>(layer.get());
+        if (!vl || !vl->source()) {
+            continue;
+        }
+        for (const auto& feat : vl->source()->features()) {
+            if (!feat || !feat->geometry()) {
+                continue;
+            }
+            QVector<float> pts;
+            const auto* ls = dynamic_cast<const geom::LineString*>(feat->geometry().get());
+            const auto* pt = dynamic_cast<const geom::Point*>(feat->geometry().get());
+            const auto* poly = dynamic_cast<const geom::Polygon*>(feat->geometry().get());
+            if (ls) {
+                for (const Coordinate& c : ls->coordinates()) {
+                    pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
+                        << 1.f;
+                }
+                gl_->glUniform4f(gl_->glGetUniformLocation(progVector_, "uColor"), 0.1f, 0.7f, 1.f,
+                                 static_cast<float>(layer->opacity()));
+                gl_->glBindVertexArray(lineVao_);
+                gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+                gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
+                                  GL_DYNAMIC_DRAW);
+                gl_->glDrawArrays(GL_LINE_STRIP, 0, pts.size() / 3);
+            } else if (pt) {
+                const Coordinate& c = pt->coordinate();
+                pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
+                    << 2.f;
+                gl_->glUniform4f(gl_->glGetUniformLocation(progVector_, "uColor"), 1.f, 0.4f, 0.2f,
+                                 static_cast<float>(layer->opacity()));
+                gl_->glBindVertexArray(lineVao_);
+                gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+                gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
+                                  GL_DYNAMIC_DRAW);
+                gl_->glPointSize(6.f);
+                gl_->glDrawArrays(GL_POINTS, 0, 1);
+            } else if (poly && !poly->rings().isEmpty()) {
+                for (const Coordinate& c : poly->rings().first()) {
+                    pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
+                        << 1.f;
+                }
+                gl_->glUniform4f(gl_->glGetUniformLocation(progVector_, "uColor"), 0.2f, 0.85f, 0.45f,
+                                 0.45f * static_cast<float>(layer->opacity()));
+                gl_->glBindVertexArray(lineVao_);
+                gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
+                gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
+                                  GL_DYNAMIC_DRAW);
+                gl_->glDrawArrays(GL_LINE_LOOP, 0, pts.size() / 3);
+            }
+        }
+    }
+    gl_->glEnable(GL_DEPTH_TEST);
+}
+
+void MapRenderer::drawModels(const Map& map, const MapCamera& camera)
+{
+    Q_UNUSED(map);
+    const Coordinate origin = camera.origin();
+    const QMatrix4x4 vp = camera.viewProjection();
+    gl_->glUseProgram(progModel_);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progModel_, "uLightDir"), 0.4f, 0.2f, 0.9f);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progModel_, "uEye"), 0.f, 0.f,
+                      static_cast<float>(camera.cameraDistance()));
+
+    for (ModelGpu& m : models_) {
+        if (!m.instance.visible) {
+            continue;
+        }
+        const Coordinate merc = proj::fromLonLat(m.instance.lon, m.instance.lat);
+        float elev = static_cast<float>(m.instance.altitude);
+        if (m.instance.clampToTerrain && terrain_ && terrain_->isValid()) {
+            float e = 0.f;
+            if (terrain_->sampleElevation(m.instance.lon, m.instance.lat, e)) {
+                elev = e * static_cast<float>(verticalExaggeration_);
+            }
+        }
+        const float scale = static_cast<float>(m.instance.scale);
+        const float latScale = static_cast<float>(1.0 / std::max(0.2, std::cos(m.instance.lat * proj::kPi / 180.0)));
+
+        QMatrix4x4 model;
+        model.translate(static_cast<float>(merc.x - origin.x),
+                        static_cast<float>(merc.y - origin.y), elev);
+        model.rotate(static_cast<float>(m.instance.heading), 0, 0, 1);
+        model.rotate(static_cast<float>(m.instance.pitch), 1, 0, 0);
+        model.rotate(static_cast<float>(m.instance.roll), 0, 1, 0);
+        // Y-up asset -> Z-up world
+        model.rotate(-90.f, 1, 0, 0);
+        model.scale(scale * latScale, scale, scale);
+
+        m.worldBounds = {};
+        if (m.asset && m.asset->totalBounds.valid) {
+            const QVector3D corners[8] = {
+                {m.asset->totalBounds.min.x(), m.asset->totalBounds.min.y(), m.asset->totalBounds.min.z()},
+                {m.asset->totalBounds.max.x(), m.asset->totalBounds.min.y(), m.asset->totalBounds.min.z()},
+                {m.asset->totalBounds.min.x(), m.asset->totalBounds.max.y(), m.asset->totalBounds.min.z()},
+                {m.asset->totalBounds.max.x(), m.asset->totalBounds.max.y(), m.asset->totalBounds.min.z()},
+                {m.asset->totalBounds.min.x(), m.asset->totalBounds.min.y(), m.asset->totalBounds.max.z()},
+                {m.asset->totalBounds.max.x(), m.asset->totalBounds.min.y(), m.asset->totalBounds.max.z()},
+                {m.asset->totalBounds.min.x(), m.asset->totalBounds.max.y(), m.asset->totalBounds.max.z()},
+                {m.asset->totalBounds.max.x(), m.asset->totalBounds.max.y(), m.asset->totalBounds.max.z()},
+            };
+            for (const QVector3D& p : corners) {
+                m.worldBounds.expand(model.map(p));
+            }
+        }
+
+        gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progModel_, "uMVP"), 1, GL_FALSE,
+                                vp.constData());
+        gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progModel_, "uModel"), 1, GL_FALSE,
+                                model.constData());
+        gl_->glUniform1i(gl_->glGetUniformLocation(progModel_, "uSelected"),
+                         m.instance.selected ? 1 : 0);
+
+        for (int i = 0; i < m.meshes.size(); ++i) {
+            const source::ModelMaterial mat =
+                (m.asset && i < static_cast<int>(m.asset->meshes.size()))
+                    ? m.asset->meshes[static_cast<size_t>(i)].material
+                    : source::ModelMaterial{};
+            gl_->glUniform3f(gl_->glGetUniformLocation(progModel_, "uDiffuse"), mat.diffuse.x(),
+                             mat.diffuse.y(), mat.diffuse.z());
+            gl_->glUniform3f(gl_->glGetUniformLocation(progModel_, "uAmbient"), mat.ambient.x(),
+                             mat.ambient.y(), mat.ambient.z());
+            gl_->glUniform3f(gl_->glGetUniformLocation(progModel_, "uSpecular"), mat.specular.x(),
+                             mat.specular.y(), mat.specular.z());
+            gl_->glUniform1f(gl_->glGetUniformLocation(progModel_, "uShininess"), mat.shininess);
+            gl_->glBindVertexArray(m.meshes[i].vao);
+            gl_->glDrawElements(GL_TRIANGLES, m.meshes[i].indexCount, GL_UNSIGNED_INT, nullptr);
+        }
+    }
+}
+
+void MapRenderer::render(const Map& map, const MapCamera& camera)
+{
+    if (!ready_ || !gl_) {
+        return;
+    }
+    const bool mode3d = map.view()->mode() == ViewMode::Mode3D;
+    gl_->glClearColor(mode3d ? 0.01f : 0.08f, mode3d ? 0.02f : 0.12f,
+                      mode3d ? 0.05f : 0.18f, 1.f);
+    gl_->glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    gl_->glEnable(GL_DEPTH_TEST);
+    gl_->glEnable(GL_BLEND);
+    gl_->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    drawSky(camera, mode3d);
+
+    if (mode3d) {
+        drawGlobe3D(map, camera);
+    } else {
+        drawTiles2D(map, camera);
+        drawVectors(map, camera);
+        drawModels(map, camera);
+    }
+}
+
+} // namespace render
+} // namespace ol
