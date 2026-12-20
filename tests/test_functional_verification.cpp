@@ -26,6 +26,7 @@ private slots:
     void verifyAssetsPresent();
     void verifyOfflineTilesAndMbtiles();
     void verifyMapWidgetDemoWorkflow();
+    void verifyBrowsingCachesStayBounded();
     void verifyReprojectionSwitch();
 };
 
@@ -92,6 +93,43 @@ void TestFunctionalVerification::verifyMapWidgetDemoWorkflow()
 
     w.show();
     QTest::qWait(50);
+    w.hide();
+}
+
+void TestFunctionalVerification::verifyBrowsingCachesStayBounded()
+{
+    MapWidget w;
+    w.resize(480, 360);
+    w.setBaseMapPreset(static_cast<int>(source::BaseMapPreset::OfflineGrid));
+    w.renderer()->setTileTextureCacheCapacity(48);
+    w.renderer()->setGlobeMeshCacheCapacity(128);
+    w.renderer()->setTerrainMeshCacheCapacity(32);
+    w.flyTo(116.4, 39.9, 10.0);
+    w.show();
+    QTest::qWait(50);
+    if (!w.renderer()->isReady()) {
+        QSKIP("OpenGL context unavailable in this environment");
+    }
+
+    for (int i = 0; i < 40; ++i) {
+        w.setCenterLon(116.4 + (i % 8) * 0.02);
+        w.setCenterLat(39.9 + (i / 8) * 0.02);
+        w.setZoom(10.0 + (i % 3));
+        QTest::qWait(5);
+    }
+    w.repaint();
+    QTest::qWait(20);
+    QVERIFY(w.renderer()->cachedTileTextureCount() <= 48);
+
+    w.setViewMode(ViewMode::Mode3D);
+    for (int i = 0; i < 12; ++i) {
+        w.setCenterLon(116.4 + i * 0.05);
+        w.setZoom(8.0 + (i % 3));
+        QTest::qWait(5);
+    }
+    w.repaint();
+    QTest::qWait(20);
+    QVERIFY(w.renderer()->cachedGlobeMeshCount() <= 160);
     w.hide();
 }
 

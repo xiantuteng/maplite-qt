@@ -17,6 +17,7 @@
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace ol {
 namespace render {
@@ -178,6 +179,7 @@ in vec3 vPos;
 in vec2 vUV;
 out vec4 FragColor;
 uniform sampler2D uTex;
+uniform vec4 uUvRect;
 uniform vec3 uLightDir;
 uniform vec3 uEye;
 uniform float uOpacity;
@@ -188,7 +190,8 @@ void main(){
   float ndl = max(dot(n, l), 0.0);
   float light = 0.68 + 0.32 * ndl;
   float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-  vec3 tex = texture(uTex, vUV).rgb;
+  vec2 uv = uUvRect.xy + vUV * uUvRect.zw;
+  vec3 tex = texture(uTex, uv).rgb;
   vec3 col = tex * light + vec3(0.28, 0.56, 0.98) * rim * 0.35;
   FragColor = vec4(col, uOpacity);
 }
@@ -380,11 +383,11 @@ void MapRenderer::release()
     }
     textureCache_.clear();
     for (auto it = terrainMeshCache_.begin(); it != terrainMeshCache_.end(); ++it) {
-        destroyMesh(it.value());
+        destroyMesh(it->mesh);
     }
     terrainMeshCache_.clear();
     for (auto it = globeMeshCache_.begin(); it != globeMeshCache_.end(); ++it) {
-        destroyMesh(it.value());
+        destroyMesh(it->mesh);
     }
     globeMeshCache_.clear();
     destroyMesh(atmosphereMesh_);
@@ -468,6 +471,7 @@ void MapRenderer::updateTileTexture(const TileCoord& coord, const QImage& image)
     const QString key = QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
     GpuTexture next = uploadTexture(image);
     next.isPlaceholder = false;
+    next.lastUsed = ++useClock_;
     auto it = textureCache_.find(key);
     if (it != textureCache_.end()) {
         if (tileFadeDurationMs_ > 0 && it.value().id != 0) {
@@ -507,6 +511,69 @@ void MapRenderer::clearTileTextures()
         destroyTexture(it.value());
         it = textureCache_.erase(it);
     }
+}
+
+void MapRenderer::trimGpuCaches()
+{
+    if (!gl_) {
+        return;
+    }
+    const auto isSpecialTexture = [](const QString& key) {
+        return key == QLatin1String("__white__")
+            || key == QLatin1String("__north_cap__")
+            || key == QLatin1String("__south_cap__");
+    };
+
+    // Release fade backup textures for entries not rendered this frame.
+    for (auto it = textureCache_.begin(); it != textureCache_.end(); ++it) {
+        if (it.value().prevId && it.value().lastUsed <= frameStartClock_) {
+            gl_->glDeleteTextures(1, &it.value().prevId);
+            it.value().prevId = 0;
+            it.value().fading = false;
+        }
+    }
+
+    while (textureCache_.size() > tileTextureCacheCapacity_) {
+        auto victim = textureCache_.end();
+        quint64 oldest = std::numeric_limits<quint64>::max();
+        for (auto it = textureCache_.begin(); it != textureCache_.end(); ++it) {
+            if (isSpecialTexture(it.key()) || it.value().lastUsed > frameStartClock_) {
+                continue;
+            }
+            if (it.value().lastUsed < oldest) {
+                oldest = it.value().lastUsed;
+                victim = it;
+            }
+        }
+        if (victim == textureCache_.end()) {
+            break;
+        }
+        destroyTexture(victim.value());
+        textureCache_.erase(victim);
+    }
+
+    auto trimMeshes = [&](QHash<QString, CachedMesh>& cache, int capacity) {
+        while (cache.size() > capacity) {
+            auto victim = cache.end();
+            quint64 oldest = std::numeric_limits<quint64>::max();
+            for (auto it = cache.begin(); it != cache.end(); ++it) {
+                if (it->lastUsed > frameStartClock_) {
+                    continue;
+                }
+                if (it->lastUsed < oldest) {
+                    oldest = it->lastUsed;
+                    victim = it;
+                }
+            }
+            if (victim == cache.end()) {
+                break;
+            }
+            destroyMesh(victim->mesh);
+            cache.erase(victim);
+        }
+    };
+    trimMeshes(globeMeshCache_, globeMeshCacheCapacity_);
+    trimMeshes(terrainMeshCache_, terrainMeshCacheCapacity_);
 }
 
 void MapRenderer::destroyMesh(GpuMesh& mesh)
@@ -1135,22 +1202,28 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
 
     const float aspect = static_cast<float>(std::max(1, vp.width()))
         / static_cast<float>(std::max(1, vp.height()));
-    const float nearPlane = std::max(1e-7f, static_cast<float>(altitude * 0.05));
+    const float nearPlane = std::max(1e-6f, static_cast<float>(altitude * 0.12));
+    // Tighten far plane for globe depth precision; starfield draws with depth test disabled.
+    const float starFarPlane = 40.0f;
+    const float globeFarPlane = static_cast<float>(altitude + 2.5);
+    QMatrix4x4 starProjMat;
+    starProjMat.perspective(45.0f, aspect, nearPlane, starFarPlane);
     QMatrix4x4 projMat;
-    projMat.perspective(45.0f, aspect, nearPlane, 40.0f);
+    projMat.perspective(45.0f, aspect, nearPlane, globeFarPlane);
 
     // Blend look-at target toward Earth center (0,0,0) when zoomed out so the globe stays dead-center.
     const float centerBlend = static_cast<float>(std::clamp((altitude - 0.35) / 0.9, 0.0, 1.0));
     const QVector3D target = surface * (1.f - centerBlend);
     QMatrix4x4 viewMat;
     viewMat.lookAt(eye, target, camUp);
+    const QMatrix4x4 starMvp = starProjMat * viewMat;
     const QMatrix4x4 mvp = projMat * viewMat;
-    lastGlobeVP_ = mvp;
+    lastGlobeVP_ = starMvp;
     lastGlobeEye_ = eye;
     hasLastGlobeVP_ = true;
 
     // 0. Deep-space starfield & real galaxy catalog behind the globe
-    drawStarField(mvp);
+    drawStarField(starMvp);
 
     // 1. Atmospheric rim glow behind/around globe limb
     if (atmosphereMesh_.vao && atmosphereMesh_.indexCount > 0) {
@@ -1197,28 +1270,109 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                      lightDir.x(), lightDir.y(), lightDir.z());
     gl_->glUniform3f(gl_->glGetUniformLocation(progGlobe_, "uEye"), eye.x(), eye.y(), eye.z());
     const GLint locOpacity = gl_->glGetUniformLocation(progGlobe_, "uOpacity");
+    const GLint locUvRect = gl_->glGetUniformLocation(progGlobe_, "uUvRect");
     gl_->glUniform1i(gl_->glGetUniformLocation(progGlobe_, "uTex"), 0);
     gl_->glUniform1f(locOpacity, 1.f);
+    gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
+
+    auto getGlobeMesh = [&](const TileCoord& tc, int segs) -> const GpuMesh* {
+        const QString mKey = QStringLiteral("g/%1/%2/%3/%4").arg(tc.z).arg(tc.x).arg(tc.y).arg(segs);
+        auto it = globeMeshCache_.find(mKey);
+        if (it == globeMeshCache_.end()) {
+            CachedMesh entry;
+            entry.mesh = buildGlobeTileMesh(tc, segs);
+            entry.lastUsed = ++useClock_;
+            it = globeMeshCache_.insert(mKey, entry);
+        } else {
+            it->lastUsed = ++useClock_;
+        }
+        const GpuMesh& mesh = it->mesh;
+        if (!mesh.vao || mesh.indexCount <= 0) {
+            return nullptr;
+        }
+        return &mesh;
+    };
+
+    auto drawGlobeMesh = [&](const GpuMesh& mesh, GLuint texId,
+                             float u0, float v0, float uScale, float vScale,
+                             float opacity) {
+        gl_->glUniform4f(locUvRect, u0, v0, uScale, vScale);
+        gl_->glUniform1f(locOpacity, opacity);
+        gl_->glActiveTexture(GL_TEXTURE0);
+        gl_->glBindTexture(GL_TEXTURE_2D, texId);
+        gl_->glBindVertexArray(mesh.vao);
+        gl_->glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+    };
+
+    auto drawGlobeCachedPreview = [&](const TileCoord& tc, const GpuMesh& targetMesh, int segs) -> bool {
+        if (!tilePreviewEnabled_) {
+            return false;
+        }
+        // Preview 1 (zoom-in): reuse nearest cached real ancestor tile with cropped UVs.
+        bool drewAncestor = false;
+        for (int up = 1; up <= tc.z; ++up) {
+            const source::ParentTileFallback fb = source::parentFallback(tc, up);
+            const QString pKey =
+                QStringLiteral("%1/%2/%3").arg(fb.parent.z).arg(fb.parent.x).arg(fb.parent.y);
+            auto pit = textureCache_.find(pKey);
+            if (pit != textureCache_.end() && !pit->isPlaceholder) {
+                pit->lastUsed = ++useClock_;
+                // flipVertical puts tile top (localY=0) at v=1.0 in OpenGL texture space.
+                const float v0 = 1.f - (fb.vOffset + fb.vScale);
+                drawGlobeMesh(targetMesh, pit->id,
+                              fb.uOffset, v0, fb.uScale, fb.vScale, 1.f);
+                drewAncestor = true;
+                break;
+            }
+        }
+        // Preview 2 (zoom-out): overlay any cached real child tiles on top.
+        bool drewAllChildren = false;
+        for (int dz = 1; dz <= 3; ++dz) {
+            const int cz = tc.z + dz;
+            if (cz > 22) {
+                break;
+            }
+            const int span = 1 << dz;
+            const int totalChildren = span * span;
+            const int startX = tc.x << dz;
+            const int startY = tc.y << dz;
+            int hitCount = 0;
+            const int childSegs = std::max(2, segs / 2);
+            for (int dx = 0; dx < span; ++dx) {
+                for (int dy = 0; dy < span; ++dy) {
+                    const TileCoord cc{cz, startX + dx, startY + dy};
+                    const QString cKey =
+                        QStringLiteral("%1/%2/%3").arg(cc.z).arg(cc.x).arg(cc.y);
+                    auto cit = textureCache_.find(cKey);
+                    if (cit != textureCache_.end() && !cit->isPlaceholder) {
+                        if (const GpuMesh* childMesh = getGlobeMesh(cc, childSegs)) {
+                            cit->lastUsed = ++useClock_;
+                            drawGlobeMesh(*childMesh, cit->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                            ++hitCount;
+                        }
+                    }
+                }
+            }
+            if (hitCount > 0) {
+                drewAllChildren = (hitCount == totalChildren);
+                break;
+            }
+        }
+        return drewAncestor || drewAllChildren;
+    };
 
     // Draw full sphere at z <= 3; at higher zoom draw a solid global z=2 shell underneath
     // plus detailed patches around the camera center.
-    auto drawGlobePatch = [&](const TileCoord& tc, double dist2, int segs) {
-        const QString mKey = QStringLiteral("g/%1/%2/%3/%4").arg(tc.z).arg(tc.x).arg(tc.y).arg(segs);
-        if (!globeMeshCache_.contains(mKey)) {
-            globeMeshCache_.insert(mKey, buildGlobeTileMesh(tc, segs));
-        }
-        const GpuMesh& mesh = globeMeshCache_[mKey];
-        if (!mesh.vao || mesh.indexCount <= 0) {
-            return;
-        }
-
+    auto ensureTileTexture = [&](const TileCoord& tc, double dist2) -> GpuTexture* {
         const QString tKey = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
         if (baseMap_) {
-            if (!textureCache_.contains(tKey)) {
+            auto it = textureCache_.find(tKey);
+            if (it == textureCache_.end()) {
                 QImage img = baseMap_->getMemoryCachedTile(tc);
                 if (!img.isNull()) {
                     GpuTexture tex = uploadTexture(img);
                     tex.isPlaceholder = false;
+                    tex.lastUsed = ++useClock_;
                     if (tileFadeDurationMs_ > 0) {
                         tex.fading = true;
                         tex.fadeStartMs = nowMs;
@@ -1227,15 +1381,18 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                 } else {
                     GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(tc));
                     tex.isPlaceholder = true;
+                    tex.lastUsed = ++useClock_;
                     textureCache_.insert(tKey, tex);
                     baseMap_->requestTile(tc, dist2);
                 }
-            } else if (textureCache_[tKey].isPlaceholder) {
+            } else if (it->isPlaceholder) {
+                it->lastUsed = ++useClock_;
                 QImage img = baseMap_->getMemoryCachedTile(tc);
                 if (!img.isNull()) {
-                    GpuTexture& cur = textureCache_[tKey];
+                    GpuTexture& cur = it.value();
                     GpuTexture next = uploadTexture(img);
                     next.isPlaceholder = false;
+                    next.lastUsed = ++useClock_;
                     if (tileFadeDurationMs_ > 0 && cur.id != 0) {
                         if (cur.prevId) {
                             gl_->glDeleteTextures(1, &cur.prevId);
@@ -1251,36 +1408,60 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                 } else {
                     baseMap_->requestTile(tc, dist2);
                 }
+            } else {
+                it->lastUsed = ++useClock_;
             }
         }
-        if (!textureCache_.contains(tKey)) {
+        auto it = textureCache_.find(tKey);
+        return (it != textureCache_.end()) ? &it.value() : nullptr;
+    };
+
+    auto drawGlobePatch = [&](const TileCoord& tc, double dist2, int segs, bool usePreview) {
+        const GpuMesh* mesh = getGlobeMesh(tc, segs);
+        if (!mesh) {
+            return;
+        }
+        GpuTexture* tex = ensureTileTexture(tc, dist2);
+        if (!tex) {
             return;
         }
 
-        GpuTexture& tex = textureCache_[tKey];
-        float opacity = 1.f;
-        if (!tex.isPlaceholder && tex.fading && tileFadeDurationMs_ > 0) {
-            const float t = std::clamp(
-                static_cast<float>(nowMs - tex.fadeStartMs) / static_cast<float>(tileFadeDurationMs_),
-                0.f, 1.f);
-            const float inv = 1.f - t;
-            opacity = 1.f - inv * inv * inv;
-            if (t < 1.f) {
-                activeTileFades_ = true;
-            } else {
-                tex.fading = false;
-                if (tex.prevId) {
-                    gl_->glDeleteTextures(1, &tex.prevId);
-                    tex.prevId = 0;
+        if (!tex->isPlaceholder) {
+            if (tex->fading && tileFadeDurationMs_ > 0) {
+                const float t = std::clamp(
+                    static_cast<float>(nowMs - tex->fadeStartMs)
+                        / static_cast<float>(tileFadeDurationMs_),
+                    0.f, 1.f);
+                const float inv = 1.f - t;
+                const float opacity = 1.f - inv * inv * inv;
+                if (t < 1.f) {
+                    activeTileFades_ = true;
+                    const bool hadPreview = usePreview && drawGlobeCachedPreview(tc, *mesh, segs);
+                    if (!hadPreview && tex->prevId != 0) {
+                        drawGlobeMesh(*mesh, tex->prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
+                    }
+                    drawGlobeMesh(*mesh, tex->id, 0.f, 0.f, 1.f, 1.f, opacity);
+                    return;
+                }
+                tex->fading = false;
+                if (tex->prevId) {
+                    gl_->glDeleteTextures(1, &tex->prevId);
+                    tex->prevId = 0;
                 }
             }
+            drawGlobeMesh(*mesh, tex->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+            return;
         }
 
-        gl_->glUniform1f(locOpacity, opacity);
-        gl_->glActiveTexture(GL_TEXTURE0);
-        gl_->glBindTexture(GL_TEXTURE_2D, tex.id);
-        gl_->glBindVertexArray(mesh.vao);
-        gl_->glDrawElements(GL_TRIANGLES, mesh.indexCount, GL_UNSIGNED_INT, nullptr);
+        if (!usePreview || !tilePreviewEnabled_) {
+            drawGlobeMesh(*mesh, tex->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+            return;
+        }
+
+        // Only draw procedural blue grid if no cached ancestor/complete child preview exists.
+        if (!drawGlobeCachedPreview(tc, *mesh, segs)) {
+            drawGlobeMesh(*mesh, tex->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+        }
     };
 
     if (z <= 3) {
@@ -1299,17 +1480,22 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         std::sort(items.begin(), items.end(),
                   [](const PatchItem& a, const PatchItem& b) { return a.dist2 < b.dist2; });
         for (const PatchItem& it : items) {
-            drawGlobePatch(it.coord, it.dist2, segments);
+            drawGlobePatch(it.coord, it.dist2, segments, true);
         }
     } else {
         // Base global sphere shell at z=2 so the horizon/back of the Earth is always solid.
         for (int x = 0; x < 4; ++x) {
             for (int y = 0; y < 4; ++y) {
-                drawGlobePatch(TileCoord{2, x, y}, 1e5, 36);
+                drawGlobePatch(TileCoord{2, x, y}, 1e5, 36, false);
             }
         }
         // Higher-detail patches around view center.
+        // Disable depth writes and apply negative polygon offset to completely eliminate
+        // Z-fighting / flickering against the z=2 base shell and overlapping preview layers.
         gl_->glDepthFunc(GL_LEQUAL);
+        gl_->glDepthMask(GL_FALSE);
+        gl_->glEnable(GL_POLYGON_OFFSET_FILL);
+        gl_->glPolygonOffset(-2.0f, -2.0f);
         const int cxi = static_cast<int>(std::floor(centerTileX));
         const int cyi = static_cast<int>(std::floor(centerTileY));
         const int halfSpan = (z >= 10) ? 5 : 4;
@@ -1332,12 +1518,15 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         std::sort(items.begin(), items.end(),
                   [](const PatchItem& a, const PatchItem& b) { return a.dist2 < b.dist2; });
         for (const PatchItem& it : items) {
-            drawGlobePatch(it.coord, it.dist2, segments);
+            drawGlobePatch(it.coord, it.dist2, segments, true);
         }
+        gl_->glDisable(GL_POLYGON_OFFSET_FILL);
+        gl_->glDepthMask(GL_TRUE);
         gl_->glDepthFunc(GL_LESS);
     }
 
     // 2.5 Close the Web Mercator ±85.0511° polar holes with solid polar caps
+    gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
     if (northCapMesh_.vao && northCapMesh_.indexCount > 0) {
         if (!textureCache_.contains(QStringLiteral("__north_cap__"))) {
             QImage cap(1, 1, QImage::Format_RGBA8888);
@@ -1363,6 +1552,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         gl_->glDrawElements(GL_TRIANGLES, southCapMesh_.indexCount, GL_UNSIGNED_INT, nullptr);
     }
 
+    gl_->glUniform4f(locUvRect, 0.f, 0.f, 1.f, 1.f);
     gl_->glUniform1f(locOpacity, 1.f);
     gl_->glDisable(GL_CULL_FACE);
 }
@@ -1516,76 +1706,87 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             return false;
         }
         // Preview 1 (zoom-in): reuse nearest cached real ancestor tile with cropped UVs.
-        const int maxLevelsUp = std::min(tc.z, 6);
-        for (int up = 1; up <= maxLevelsUp; ++up) {
+        bool drewAncestor = false;
+        for (int up = 1; up <= tc.z; ++up) {
             const source::ParentTileFallback fb = source::parentFallback(tc, up);
             const QString pKey =
                 QStringLiteral("%1/%2/%3").arg(fb.parent.z).arg(fb.parent.x).arg(fb.parent.y);
-            auto pit = textureCache_.constFind(pKey);
-            if (pit != textureCache_.constEnd() && !pit.value().isPlaceholder) {
+            auto pit = textureCache_.find(pKey);
+            if (pit != textureCache_.end() && !pit->isPlaceholder) {
+                pit->lastUsed = ++useClock_;
                 const float u0 = fb.uOffset;
                 const float u1 = fb.uOffset + fb.uScale;
                 // flipVertical puts tile top (localY=0) at v=1.0 in OpenGL texture space.
                 const float v0 = 1.f - (fb.vOffset + fb.vScale);
                 const float v1 = 1.f - fb.vOffset;
-                drawQuad(te, pit.value().id, u0, v0, u1, v1, 1.f);
-                return true;
+                drawQuad(te, pit->id, u0, v0, u1, v1, 1.f);
+                drewAncestor = true;
+                break;
             }
         }
-        // Preview 2 (zoom-out): overlay cached real child tiles.
-        bool drewAnyChild = false;
-        for (int dz = 1; dz <= 2; ++dz) {
+        // Preview 2 (zoom-out): overlay cached real child tiles on top of ancestor.
+        bool drewAllChildren = false;
+        for (int dz = 1; dz <= 3; ++dz) {
             const int cz = tc.z + dz;
             if (cz > 22) {
                 break;
             }
             const int span = 1 << dz;
+            const int totalChildren = span * span;
             const int startX = tc.x << dz;
             const int startY = tc.y << dz;
+            int hitCount = 0;
             for (int dx = 0; dx < span; ++dx) {
                 for (int dy = 0; dy < span; ++dy) {
                     const TileCoord cc{cz, startX + dx, startY + dy};
                     const QString cKey =
                         QStringLiteral("%1/%2/%3").arg(cc.z).arg(cc.x).arg(cc.y);
-                    auto cit = textureCache_.constFind(cKey);
-                    if (cit != textureCache_.constEnd() && !cit.value().isPlaceholder) {
-                        drawQuad(grid.tileExtent(cc), cit.value().id, 0.f, 0.f, 1.f, 1.f, 1.f);
-                        drewAnyChild = true;
+                    auto cit = textureCache_.find(cKey);
+                    if (cit != textureCache_.end() && !cit->isPlaceholder) {
+                        cit->lastUsed = ++useClock_;
+                        drawQuad(grid.tileExtent(cc), cit->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        ++hitCount;
                     }
                 }
             }
-            if (drewAnyChild) {
+            if (hitCount > 0) {
+                drewAllChildren = (hitCount == totalChildren);
                 break;
             }
         }
-        return drewAnyChild;
+        return drewAncestor || drewAllChildren;
     };
 
     for (const PrioritizedTile& item : tiles) {
         const TileCoord tc = item.coord;
         const QString key = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
-        if (!textureCache_.contains(key)) {
+        auto texIt = textureCache_.find(key);
+        if (texIt == textureCache_.end()) {
             QImage img = baseMap_->getMemoryCachedTile(tc);
             if (!img.isNull()) {
                 GpuTexture tex = uploadTexture(img);
                 tex.isPlaceholder = false;
+                tex.lastUsed = ++useClock_;
                 if (tileFadeDurationMs_ > 0) {
                     tex.fading = true;
                     tex.fadeStartMs = nowMs;
                 }
-                textureCache_.insert(key, tex);
+                texIt = textureCache_.insert(key, tex);
             } else {
                 GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(tc));
                 tex.isPlaceholder = true;
-                textureCache_.insert(key, tex);
+                tex.lastUsed = ++useClock_;
+                texIt = textureCache_.insert(key, tex);
                 baseMap_->requestTile(tc, item.dist2);
             }
-        } else if (textureCache_[key].isPlaceholder) {
+        } else if (texIt->isPlaceholder) {
+            texIt->lastUsed = ++useClock_;
             QImage img = baseMap_->getMemoryCachedTile(tc);
             if (!img.isNull()) {
-                GpuTexture& cur = textureCache_[key];
+                GpuTexture& cur = texIt.value();
                 GpuTexture next = uploadTexture(img);
                 next.isPlaceholder = false;
+                next.lastUsed = ++useClock_;
                 if (tileFadeDurationMs_ > 0 && cur.id != 0) {
                     if (cur.prevId) {
                         gl_->glDeleteTextures(1, &cur.prevId);
@@ -1602,12 +1803,11 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                 // Re-prioritize still-loading tiles toward the current map center.
                 baseMap_->requestTile(tc, item.dist2);
             }
-        }
-        if (!textureCache_.contains(key)) {
-            continue;
+        } else {
+            texIt->lastUsed = ++useClock_;
         }
         const Extent te = grid.tileExtent(tc);
-        GpuTexture& curTex = textureCache_[key];
+        GpuTexture& curTex = texIt.value();
         if (!curTex.isPlaceholder) {
             if (curTex.fading && tileFadeDurationMs_ > 0) {
                 const float t = std::clamp(
@@ -1710,7 +1910,8 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
                                     .arg(x)
                                     .arg(y)
                                     .arg(terrain->revision());
-            if (!terrainMeshCache_.contains(key)) {
+            auto mit = terrainMeshCache_.find(key);
+            if (mit == terrainMeshCache_.end()) {
                 const Extent te = grid.tileExtent(tc);
                 TerrainMesh mesh = TerrainMeshBuilder::buildTileMesh(tc, te, *terrain, opt);
                 // Convert absolute mercator to RTE local
@@ -1740,9 +1941,14 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
                 gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(TerrainVertex),
                                            reinterpret_cast<void*>(6 * sizeof(float)));
                 gpu.indexCount = mesh.indices.size();
-                terrainMeshCache_.insert(key, gpu);
+                CachedMesh entry;
+                entry.mesh = gpu;
+                entry.lastUsed = ++useClock_;
+                mit = terrainMeshCache_.insert(key, entry);
+            } else {
+                mit->lastUsed = ++useClock_;
             }
-            const GpuMesh& gpu = terrainMeshCache_[key];
+            const GpuMesh& gpu = mit->mesh;
             gl_->glActiveTexture(GL_TEXTURE0);
             gl_->glBindTexture(GL_TEXTURE_2D, fallback.id);
             gl_->glBindVertexArray(gpu.vao);
@@ -1900,6 +2106,7 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
     if (!ready_ || !gl_) {
         return;
     }
+    frameStartClock_ = useClock_;
     const bool mode3d = map.view()->mode() == ViewMode::Mode3D;
     gl_->glClearColor(mode3d ? 0.01f : 0.08f, mode3d ? 0.02f : 0.12f,
                       mode3d ? 0.05f : 0.18f, 1.f);
@@ -1917,6 +2124,7 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
         drawVectors(map, camera);
         drawModels(map, camera);
     }
+    trimGpuCaches();
 }
 
 } // namespace render

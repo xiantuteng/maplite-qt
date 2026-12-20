@@ -466,9 +466,11 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
         return;
     }
     if (offlineMode_ || preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()) {
-        const QImage fallback = makeFallback(coord);
-        memoryCache_.insert(key, new QImage(fallback));
-        emit tileReady(coord, fallback);
+        if (preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()) {
+            const QImage fallback = makeFallback(coord);
+            memoryCache_.insert(key, new QImage(fallback));
+            emit tileReady(coord, fallback);
+        }
         return;
     }
     if (inflight_.contains(key) || recentFailures_.contains(key)) {
@@ -498,12 +500,17 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
     }
 
     if (hasDiskTile(coord)) {
+        constexpr int kMaxPendingDiskQueue = 160;
         pendingDiskQueue_.append(PendingRequest{coord, key, effectivePriority});
         pendingDiskKeys_.insert(key);
         std::sort(pendingDiskQueue_.begin(), pendingDiskQueue_.end(),
                   [](const PendingRequest& a, const PendingRequest& b) {
                       return a.priority < b.priority;
                   });
+        while (pendingDiskQueue_.size() > kMaxPendingDiskQueue) {
+            const PendingRequest dropped = pendingDiskQueue_.takeLast();
+            pendingDiskKeys_.remove(dropped.key);
+        }
         scheduleDiskLoad();
         return;
     }
@@ -576,9 +583,12 @@ void XYZTileSource::onNetworkFinished()
     const TileCoord coord = inflight_.take(key);
 
     if (reply->error() != QNetworkReply::NoError) {
+        if (recentFailures_.size() >= 1024) {
+            recentFailures_.clear();
+        }
         recentFailures_.insert(key);
         ++consecutiveFailures_;
-        if (consecutiveFailures_ >= 3) {
+        if (consecutiveFailures_ >= 8) {
             setOfflineMode(true);
         }
         emit tileFailed(coord, reply->errorString());

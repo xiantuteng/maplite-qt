@@ -11,6 +11,7 @@
 #include <QHash>
 #include <QOpenGLFunctions_3_3_Core>
 #include <QString>
+#include <algorithm>
 #include <memory>
 
 namespace ol {
@@ -51,6 +52,17 @@ public:
     /** Remove all cached base map tile textures (must be called with GL context current). */
     void clearTileTextures();
 
+    /** Bounds for GPU caches (LRU; tiles/meshes used in the current frame are never evicted). */
+    void setTileTextureCacheCapacity(int tiles) { tileTextureCacheCapacity_ = std::max(1, tiles); }
+    int tileTextureCacheCapacity() const { return tileTextureCacheCapacity_; }
+    int cachedTileTextureCount() const { return textureCache_.size(); }
+    void setGlobeMeshCacheCapacity(int meshes) { globeMeshCacheCapacity_ = std::max(1, meshes); }
+    int globeMeshCacheCapacity() const { return globeMeshCacheCapacity_; }
+    int cachedGlobeMeshCount() const { return globeMeshCache_.size(); }
+    void setTerrainMeshCacheCapacity(int meshes) { terrainMeshCacheCapacity_ = std::max(1, meshes); }
+    int terrainMeshCacheCapacity() const { return terrainMeshCacheCapacity_; }
+    int cachedTerrainMeshCount() const { return terrainMeshCache_.size(); }
+
     void clearModels();
     void addModel(const source::ModelInstance& instance, std::shared_ptr<source::ModelAsset> asset);
 
@@ -78,12 +90,17 @@ private:
         bool isPlaceholder = false;
         bool fading = false;
         qint64 fadeStartMs = 0;
+        quint64 lastUsed = 0;
     };
     struct GpuMesh {
         GLuint vao = 0;
         GLuint vbo = 0;
         GLuint ebo = 0;
         int indexCount = 0;
+    };
+    struct CachedMesh {
+        GpuMesh mesh;
+        quint64 lastUsed = 0;
     };
     struct ModelGpu {
         source::ModelInstance instance;
@@ -122,6 +139,7 @@ private:
     GpuMesh buildGlobeTileMesh(const TileCoord& coord, int segments) const;
     GpuMesh buildPolarCapMesh(bool north, int lonSegs) const;
     GpuMesh buildAtmosphereMesh(int lonSegs, int latSegs, float radius) const;
+    void trimGpuCaches();
 
     Extent visibleExtent(const Map& map, const MapCamera& camera) const;
     int visibleZoom(const Map& map) const;
@@ -151,7 +169,7 @@ private:
     GpuMesh atmosphereMesh_;
     GpuMesh northCapMesh_;
     GpuMesh southCapMesh_;
-    QHash<QString, GpuMesh> globeMeshCache_;
+    QHash<QString, CachedMesh> globeMeshCache_;
     QVector<CelestialObject> celestialObjects_;
     bool starFieldEnabled_ = true;
     bool starFieldInteractive_ = false;
@@ -170,8 +188,13 @@ private:
     QElapsedTimer fadeTimer_;
 
     QHash<QString, GpuTexture> textureCache_;
-    QHash<QString, GpuMesh> terrainMeshCache_;
+    QHash<QString, CachedMesh> terrainMeshCache_;
     QVector<ModelGpu> models_;
+    quint64 useClock_ = 0;
+    quint64 frameStartClock_ = 0;
+    int tileTextureCacheCapacity_ = 256;
+    int globeMeshCacheCapacity_ = 128;
+    int terrainMeshCacheCapacity_ = 64;
 };
 
 } // namespace render
