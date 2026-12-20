@@ -167,6 +167,9 @@ void MapWidget::setPitchDeg(double deg)
 
 void MapWidget::setVerticalExaggeration(double v)
 {
+    if (!std::isfinite(v) || v < 0.0) {
+        return;
+    }
     verticalExaggeration_ = v;
     renderer_.setVerticalExaggeration(v);
     if (auto t = map_->terrainLayer()) {
@@ -532,22 +535,30 @@ void MapWidget::setInertiaEnabled(bool enabled)
 {
     inertiaEnabled_ = enabled;
     if (!enabled) {
+        const bool wasInertia = inertiaActive_;
         inertiaActive_ = false;
         inertiaVelX_ = 0.0;
         inertiaVelY_ = 0.0;
         if (!flyActive_) {
             animTimer_.stop();
         }
+        if (wasInertia) {
+            update();
+        }
     }
 }
 
 void MapWidget::stopAnimations()
 {
+    const bool wasInertia = inertiaActive_;
     inertiaActive_ = false;
     inertiaVelX_ = 0.0;
     inertiaVelY_ = 0.0;
     flyActive_ = false;
     animTimer_.stop();
+    if (wasInertia) {
+        update();
+    }
 }
 
 void MapWidget::ensureAnimTimerRunning()
@@ -602,6 +613,7 @@ void MapWidget::onAnimationTick()
             inertiaActive_ = false;
             inertiaVelX_ = 0.0;
             inertiaVelY_ = 0.0;
+            update();
         }
     }
 
@@ -891,10 +903,58 @@ void MapWidget::resizeGL(int w, int h)
 void MapWidget::syncCamera()
 {
     camera_.setViewportSize(size());
-    const Coordinate ll = proj::transform(map_->view()->center(), map_->view()->projectionCode(),
-                                          QStringLiteral("EPSG:4326"));
-    const double elev = sampleElevation(ll.x, ll.y) * verticalExaggeration_;
-    camera_.updateFromView(*map_->view(), elev);
+
+    const bool terrainRelief = viewMode() == ViewMode::Mode2D && pitchDeg() > 10.0 && terrain_
+                               && terrain_->isValid();
+    if (!terrainRelief) {
+        // 3D、低倾角或无有效地形时立即回到零平面。
+        cameraElevation_ = 0.0;
+    } else if (dragging_ || inertiaActive_) {
+        // 拖拽与惯性期间冻结相机高度，避免跨峰谷时可见跳变。
+    } else {
+        const Coordinate ll = proj::transform(map_->view()->center(), map_->view()->projectionCode(),
+                                              QStringLiteral("EPSG:4326"));
+        const double centerElev =
+            static_cast<double>(sampleElevation(ll.x, ll.y)) * verticalExaggeration_;
+        const double res = map_->view()->resolution();
+        const double h = std::max(1, size().height());
+        constexpr double fovY = 45.0 * proj::kPi / 180.0;
+        const double distance = (h * res) / (2.0 * std::tan(fovY * 0.5));
+        const double pitchRad = pitchDeg() * proj::kPi / 180.0;
+        const double eyeZFromZero = distance * std::cos(pitchRad);
+        const double minClearance = std::max(10.0, std::max(1.0, distance * 0.005));
+        double targetElevation = 0.0;
+        if (eyeZFromZero < centerElev + minClearance) {
+            targetElevation = std::max(0.0, centerElev - eyeZFromZero + minClearance);
+        }
+
+        constexpr double kElevEpsilon = 0.5;
+        const double gap = targetElevation - cameraElevation_;
+        if (std::abs(gap) <= kElevEpsilon) {
+            cameraElevation_ = targetElevation;
+        } else {
+            // 空闲时指数平滑逼近目标高度，并限制单帧步长，避免松手后突变。
+            constexpr double kEaseAlpha = 0.22;
+            double step = gap * kEaseAlpha;
+            const double maxStep =
+                std::max(20.0, std::max(distance * 0.18, std::abs(targetElevation) * 0.06));
+            step = std::clamp(step, -maxStep, maxStep);
+            if (std::abs(step) > std::abs(gap)) {
+                step = gap;
+            }
+            cameraElevation_ += step;
+            if (std::abs(targetElevation - cameraElevation_) > kElevEpsilon
+                && !elevationSettleScheduled_) {
+                elevationSettleScheduled_ = true;
+                QTimer::singleShot(16, this, [this]() {
+                    elevationSettleScheduled_ = false;
+                    update();
+                });
+            }
+        }
+    }
+
+    camera_.updateFromView(*map_->view(), cameraElevation_);
 }
 
 void MapWidget::paintGL()
@@ -1055,7 +1115,9 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
     inertiaVelX_ = 0.0;
     inertiaVelY_ = 0.0;
     dragTimer_.restart();
-    const Coordinate g = camera_.screenToGround(lastMouse_.x(), lastMouse_.y());
+    // 锁定当前相机平面，拖动过程中 screenToGround 使用同一高度。
+    dragGroundZ_ = cameraElevation_;
+    const Coordinate g = camera_.screenToGround(lastMouse_.x(), lastMouse_.y(), cameraElevation_);
     const Coordinate ll =
         proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
     const float elev = sampleElevation(ll.x, ll.y);
@@ -1119,24 +1181,35 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
         return;
     }
     if (dragging_) {
-        const Coordinate a = camera_.screenToGround(lastMouse_.x(), lastMouse_.y());
-        const Coordinate b = camera_.screenToGround(p.x(), p.y());
-        const double dx = a.x - b.x;
-        const double dy = a.y - b.y;
-        Coordinate c = map_->view()->center();
-        c.x += dx;
-        c.y += dy;
-        map_->view()->setCenter(c);
+        bool okA = false;
+        bool okB = false;
+        const Coordinate a =
+            camera_.screenToGround(lastMouse_.x(), lastMouse_.y(), dragGroundZ_, &okA);
+        const Coordinate b = camera_.screenToGround(p.x(), p.y(), dragGroundZ_, &okB);
+        if (!okA || !okB) {
+            // 跨越地平线或打到天空时跳过平移，并清掉惯性，避免地图瞬移。
+            inertiaVelX_ = 0.0;
+            inertiaVelY_ = 0.0;
+            lastMouse_ = p;
+            dragTimer_.restart();
+        } else {
+            const double dx = a.x - b.x;
+            const double dy = a.y - b.y;
+            Coordinate c = map_->view()->center();
+            c.x += dx;
+            c.y += dy;
+            map_->view()->setCenter(c);
 
-        const qint64 elapsedMs = dragTimer_.restart();
-        if (elapsedMs > 0) {
-            const double dt = std::max(0.004, elapsedMs / 1000.0);
-            const double instVx = dx / dt;
-            const double instVy = dy / dt;
-            inertiaVelX_ = inertiaVelX_ * 0.4 + instVx * 0.6;
-            inertiaVelY_ = inertiaVelY_ * 0.4 + instVy * 0.6;
+            const qint64 elapsedMs = dragTimer_.restart();
+            if (elapsedMs > 0) {
+                const double dt = std::max(0.004, elapsedMs / 1000.0);
+                const double instVx = dx / dt;
+                const double instVy = dy / dt;
+                inertiaVelX_ = inertiaVelX_ * 0.4 + instVx * 0.6;
+                inertiaVelY_ = inertiaVelY_ * 0.4 + instVy * 0.6;
+            }
+            lastMouse_ = p;
         }
-        lastMouse_ = p;
     } else if (viewMode() == ViewMode::Mode3D && renderer_.starFieldInteractive()) {
         QString cName, cInfo;
         const QString cid = renderer_.pickCelestialObject(p.x(), p.y(), size(), &cName, &cInfo);
@@ -1151,7 +1224,7 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
             update();
         }
     }
-    const Coordinate g = camera_.screenToGround(p.x(), p.y());
+    const Coordinate g = camera_.screenToGround(p.x(), p.y(), cameraElevation_);
     const Coordinate ll =
         proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
     emit cursorGeoMoved(ll.x, ll.y, sampleElevation(ll.x, ll.y));
@@ -1173,6 +1246,7 @@ void MapWidget::mouseReleaseEvent(QMouseEvent* event)
         }
     }
     dragging_ = false;
+    update();
 }
 
 void MapWidget::mouseDoubleClickEvent(QMouseEvent* event)

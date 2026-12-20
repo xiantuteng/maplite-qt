@@ -198,6 +198,9 @@ private:
     bool rotating_ = false;
     bool inertiaEnabled_ = true;
     bool inertiaActive_ = false;
+    double cameraElevation_ = 0.0; // 倾斜 2D 相机离地高度；拖拽/惯性期间冻结，空闲时平滑逼近
+    double dragGroundZ_ = 0.0;     // 本次拖拽锁定的地面拾取高度，避免拖动中平面抖动
+    bool elevationSettleScheduled_ = false;
     double inertiaVelX_ = 0.0;
     double inertiaVelY_ = 0.0;
     QElapsedTimer dragTimer_;

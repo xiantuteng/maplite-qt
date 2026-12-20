@@ -23,11 +23,13 @@ void MapCamera::updateFromView(const View& view, double centerElevationLocal)
     projectionMatrix_.setToIdentity();
 
     if (view.pitch() < 1e-3) {
+        isOrtho_ = true;
         const double halfW = 0.5 * w * res;
         const double halfH = 0.5 * h * res;
         projectionMatrix_.ortho(-halfW, halfW, -halfH, halfH, -1e7, 1e7);
         viewMatrix_.rotate(static_cast<float>(-view.rotation() * 180.0 / proj::kPi), 0, 0, 1);
     } else {
+        isOrtho_ = false;
         const double near = std::max(1.0, distance_ * 0.005);
         const double far = std::max(50000.0, distance_ * 25.0);
         projectionMatrix_.perspective(45.0f, static_cast<float>(aspect), static_cast<float>(near),
@@ -71,15 +73,36 @@ Ray MapCamera::screenToRay(double sx, double sy) const
     return ray;
 }
 
-Coordinate MapCamera::screenToGround(double sx, double sy, double groundZ) const
+Coordinate MapCamera::screenToGround(double sx, double sy, double groundZ, bool* ok) const
 {
+    if (ok) {
+        *ok = false;
+    }
     const Ray ray = screenToRay(sx, sy);
-    if (std::abs(ray.direction.z()) < 1e-8f) {
+    const double dz = static_cast<double>(ray.direction.z());
+    if (std::abs(dz) < 1e-8) {
         return origin_;
     }
-    const float t = static_cast<float>((groundZ - ray.origin.z()) / ray.direction.z());
-    const QVector3D hit = ray.origin + ray.direction * t;
-    return Coordinate(origin_.x + hit.x(), origin_.y + hit.y(), groundZ);
+    const double t = (groundZ - static_cast<double>(ray.origin.z())) / dz;
+    if (isOrtho_) {
+        if (!std::isfinite(t)) {
+            return origin_;
+        }
+    } else {
+        if (!(t > 0.0) || !std::isfinite(t)) {
+            return origin_;
+        }
+        const double maxT = std::max(100.0, distance_ * 25.0);
+        if (t > maxT) {
+            return origin_;
+        }
+    }
+    const double hitX = static_cast<double>(ray.origin.x()) + static_cast<double>(ray.direction.x()) * t;
+    const double hitY = static_cast<double>(ray.origin.y()) + static_cast<double>(ray.direction.y()) * t;
+    if (ok) {
+        *ok = true;
+    }
+    return Coordinate(origin_.x + hitX, origin_.y + hitY, groundZ);
 }
 
 } // namespace render
