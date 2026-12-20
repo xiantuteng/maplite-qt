@@ -41,6 +41,22 @@ public:
 
     void fitExtent(const Extent& extent, int widthPx, int heightPx, double paddingPx = 0.0);
 
+    /** Visible map extent for a viewport of the given pixel size. */
+    Extent calculateExtent(int widthPx, int heightPx) const;
+
+    double minZoom() const { return minZoom_; }
+    void setMinZoom(double zoom);
+    double maxZoom() const { return maxZoom_; }
+    void setMaxZoom(double zoom);
+
+    Extent constrainExtent() const { return constrainExtent_; }
+    bool hasConstrainExtent() const { return constrainExtent_.isValid(); }
+    void setConstrainExtent(const Extent& extent);
+    void clearConstrainExtent();
+
+    bool constrainResolution() const { return constrainResolution_; }
+    void setConstrainResolution(bool constrain);
+
     static constexpr double kMinZoom = 0.0;
     static constexpr double kMaxZoom = 22.0;
     static constexpr double kMaxPitch3D = 75.0;
@@ -58,6 +74,8 @@ private:
     void emitViewChanged();
     double clampZoom(double z) const;
     double clampPitch(double p) const;
+    Coordinate applyCenterConstraints(const Coordinate& center) const;
+    double applyResolutionConstraint(double zoom) const;
 
     Coordinate center_{0.0, 0.0};
     double zoom_ = 2.0;
@@ -65,6 +83,10 @@ private:
     double pitch_ = 0.0;
     ViewMode mode_ = ViewMode::Mode2D;
     QString projectionCode_ = QStringLiteral("EPSG:3857");
+    double minZoom_ = kMinZoom;
+    double maxZoom_ = kMaxZoom;
+    Extent constrainExtent_ = Extent::empty();
+    bool constrainResolution_ = false;
 };
 
 } // namespace maplite

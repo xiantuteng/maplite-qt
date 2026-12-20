@@ -33,6 +33,7 @@ class MapWidget : public QOpenGLWidget {
     Q_PROPERTY(bool inertiaEnabled READ inertiaEnabled WRITE setInertiaEnabled)
     Q_PROPERTY(int displayScalePercent READ displayScalePercent WRITE setDisplayScalePercent)
     Q_PROPERTY(bool screenSpaceLabelsEnabled READ screenSpaceLabelsEnabled WRITE setScreenSpaceLabelsEnabled)
+    Q_PROPERTY(bool scaleLineEnabled READ scaleLineEnabled WRITE setScaleLineEnabled)
 public:
     /** 用户可选的界面显示倍率；Auto 跟随系统设备像素比。 */
     enum class DisplayScaleMode {
@@ -97,6 +98,8 @@ public:
     /** 是否启用屏幕空间矢量文字标签（由 QPainter 绘制，高分屏下保持清晰）。 */
     bool screenSpaceLabelsEnabled() const;
     void setScreenSpaceLabelsEnabled(bool enabled);
+    bool scaleLineEnabled() const { return scaleLineEnabled_; }
+    void setScaleLineEnabled(bool enabled);
 
     bool starFieldEnabled() const;
     void setStarFieldEnabled(bool enabled);
@@ -139,6 +142,8 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
 
 private:
@@ -148,11 +153,16 @@ private:
     void updateTileTextureBudget();
     double tileZoomBiasForSource() const;
     void drawScreenLabels();
+    void drawScaleLineHud();
+    bool dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseButton button, Qt::KeyboardModifiers modifiers);
+    bool dispatchInteractionsPointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers);
+    bool dispatchInteractionsPointerUp(const QPointF& pixel, Qt::MouseButton button, Qt::KeyboardModifiers modifiers);
     float sampleElevation(double lon, double lat) const;
     void onAnimationTick();
     void ensureAnimTimerRunning();
 
     Map* map_ = nullptr;
+    bool scaleLineEnabled_ = false;
     render::MapCamera camera_;
     render::MapRenderer renderer_;
     source::XYZTileSource* baseMap_ = nullptr;

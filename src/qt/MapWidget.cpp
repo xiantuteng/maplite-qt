@@ -1,5 +1,6 @@
 #include "maplite/qt/MapWidget.h"
 
+#include "maplite/control/Control.h"
 #include "maplite/core/Projection.h"
 #include "maplite/feature/GeoJsonFormat.h"
 #include "maplite/layer/BaseLayer.h"
@@ -12,9 +13,11 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPen>
 #include <QSurfaceFormat>
 #include <QWheelEvent>
 #include <algorithm>
@@ -33,8 +36,12 @@ MapWidget::MapWidget(QWidget* parent)
     setFormat(fmt);
     setContextMenuPolicy(Qt::PreventContextMenu);
     setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
 
     map_ = new Map(this);
+    auto scaleLine = std::make_shared<ScaleLineControl>();
+    scaleLine->setId(QStringLiteral("scale-line"));
+    map_->addControl(scaleLine);
     baseMap_ = new source::XYZTileSource(this);
     baseMap_->setPreset(source::BaseMapPreset::OfflineGrid);
     auto tileLayer = std::make_shared<layer::TileLayer>();
@@ -713,6 +720,9 @@ void MapWidget::initializeGL()
 void MapWidget::resizeGL(int w, int h)
 {
     camera_.setViewportSize(QSize(std::max(1, w), std::max(1, h)));
+    if (map_) {
+        map_->setViewportSize(w, h);
+    }
     if (gl_) {
         const qreal dpr = devicePixelRatioF();
         gl_->glViewport(0, 0, static_cast<GLsizei>(w * dpr), static_cast<GLsizei>(h * dpr));
@@ -747,9 +757,13 @@ void MapWidget::paintGL()
         pendingTileTextures_.clear();
     }
     syncCamera();
+    if (map_) {
+        map_->setViewportSize(width(), height());
+    }
     syncRendererSources();
     renderer_.render(*map_, camera_);
     drawScreenLabels();
+    drawScaleLineHud();
     if (renderer_.hasActiveTileFades() && !fadeRepaintScheduled_) {
         fadeRepaintScheduled_ = true;
         QTimer::singleShot(16, this, [this]() {
@@ -759,10 +773,102 @@ void MapWidget::paintGL()
     }
 }
 
+bool MapWidget::dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseButton button,
+                                               Qt::KeyboardModifiers modifiers)
+{
+    if (!map_) {
+        return false;
+    }
+    bool consumed = false;
+    for (const auto& interaction : map_->interactions()) {
+        if (interaction && interaction->active()
+            && interaction->handlePointerDown(pixel, button, modifiers)) {
+            consumed = true;
+        }
+    }
+    return consumed;
+}
+
+bool MapWidget::dispatchInteractionsPointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers)
+{
+    if (!map_) {
+        return false;
+    }
+    bool consumed = false;
+    for (const auto& interaction : map_->interactions()) {
+        if (interaction && interaction->active()
+            && interaction->handlePointerMove(pixel, modifiers)) {
+            consumed = true;
+        }
+    }
+    return consumed;
+}
+
+bool MapWidget::dispatchInteractionsPointerUp(const QPointF& pixel, Qt::MouseButton button,
+                                              Qt::KeyboardModifiers modifiers)
+{
+    if (!map_) {
+        return false;
+    }
+    bool consumed = false;
+    for (const auto& interaction : map_->interactions()) {
+        if (interaction && interaction->active()
+            && interaction->handlePointerUp(pixel, button, modifiers)) {
+            consumed = true;
+        }
+    }
+    return consumed;
+}
+
+void MapWidget::setScaleLineEnabled(bool enabled)
+{
+    if (scaleLineEnabled_ == enabled) {
+        return;
+    }
+    scaleLineEnabled_ = enabled;
+    update();
+}
+
+void MapWidget::drawScaleLineHud()
+{
+    if (!scaleLineEnabled_ || !map_) {
+        return;
+    }
+    ScaleLineControl* scale = nullptr;
+    for (const auto& control : map_->controls()) {
+        if (auto* s = dynamic_cast<ScaleLineControl*>(control.get())) {
+            if (s->visible()) {
+                scale = s;
+                break;
+            }
+        }
+    }
+    if (!scale) {
+        return;
+    }
+    const ScaleLineResult result = scale->compute(*map_->view());
+    if (!(result.widthPx > 1.0)) {
+        return;
+    }
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const double x = 12.0;
+    const double y = height() - 18.0;
+    p.setPen(QPen(QColor(20, 20, 20, 220), 2.0));
+    p.drawLine(QPointF(x, y), QPointF(x + result.widthPx, y));
+    p.drawLine(QPointF(x, y - 5.0), QPointF(x, y + 3.0));
+    p.drawLine(QPointF(x + result.widthPx, y - 5.0), QPointF(x + result.widthPx, y + 3.0));
+    p.drawText(QPointF(x, y - 8.0), result.label);
+    p.end();
+}
+
 void MapWidget::mousePressEvent(QMouseEvent* event)
 {
     stopAnimations();
     lastMouse_ = mousePos(event);
+    if (dispatchInteractionsPointerDown(lastMouse_, event->button(), event->modifiers())) {
+        return;
+    }
     const bool orbitGesture = (event->button() == Qt::RightButton)
         || (event->button() == Qt::MiddleButton)
         || (event->button() == Qt::LeftButton
@@ -844,6 +950,7 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
 void MapWidget::mouseMoveEvent(QMouseEvent* event)
 {
     const QPointF p = mousePos(event);
+    dispatchInteractionsPointerMove(p, event->modifiers());
     if (rotating_) {
         const double dx = p.x() - lastMouse_.x();
         const double dy = p.y() - lastMouse_.y();
@@ -895,7 +1002,7 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
 
 void MapWidget::mouseReleaseEvent(QMouseEvent* event)
 {
-    Q_UNUSED(event);
+    dispatchInteractionsPointerUp(mousePos(event), event->button(), event->modifiers());
     if (rotating_) {
         rotating_ = false;
         return;
@@ -909,6 +1016,33 @@ void MapWidget::mouseReleaseEvent(QMouseEvent* event)
         }
     }
     dragging_ = false;
+}
+
+void MapWidget::mouseDoubleClickEvent(QMouseEvent* event)
+{
+    if (!map_) {
+        return;
+    }
+    const QPointF p = mousePos(event);
+    for (const auto& interaction : map_->interactions()) {
+        if (interaction && interaction->active()) {
+            interaction->handleDoubleClick(p, event->button(), event->modifiers());
+        }
+    }
+}
+
+void MapWidget::keyPressEvent(QKeyEvent* event)
+{
+    if (map_ && event) {
+        for (const auto& interaction : map_->interactions()) {
+            if (interaction && interaction->active()
+                && interaction->handleKey(event->key(), event->modifiers())) {
+                event->accept();
+                return;
+            }
+        }
+    }
+    QOpenGLWidget::keyPressEvent(event);
 }
 
 void MapWidget::wheelEvent(QWheelEvent* event)

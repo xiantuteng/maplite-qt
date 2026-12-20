@@ -19,7 +19,8 @@ enum class GeometryType {
     MultiPoint,
     MultiLineString,
     MultiPolygon,
-    GeometryCollection
+    GeometryCollection,
+    Circle
 };
 
 enum class LayerType {
@@ -28,7 +29,8 @@ enum class LayerType {
     Vector = 2,
     VectorTile = 3,
     Terrain = 4,
-    Model3D = 5
+    Model3D = 5,
+    LayerGroup = 6
 };
 
 enum class TerrainRenderMode {
@@ -70,6 +72,7 @@ inline QString layerTypeToString(LayerType type)
     case LayerType::VectorTile: return QStringLiteral("VectorTile");
     case LayerType::Terrain: return QStringLiteral("Terrain");
     case LayerType::Model3D: return QStringLiteral("Model3D");
+    case LayerType::LayerGroup: return QStringLiteral("LayerGroup");
     case LayerType::Unknown: break;
     }
     return QStringLiteral("Unknown");

@@ -1,5 +1,7 @@
 #include "maplite/source/VectorSource.h"
 
+#include <limits>
+
 namespace maplite {
 namespace source {
 
@@ -91,6 +93,44 @@ Extent VectorSource::extent() const
         }
     }
     return e;
+}
+
+void VectorSource::forEachFeatureInExtent(
+    const Extent& extent,
+    const std::function<void(const std::shared_ptr<Feature>&)>& callback) const
+{
+    if (!callback || extent.isEmpty()) {
+        return;
+    }
+    for (const auto& f : features_) {
+        if (!f || !f->geometry()) {
+            continue;
+        }
+        if (f->geometry()->intersectsExtent(extent)) {
+            callback(f);
+        }
+    }
+}
+
+std::shared_ptr<Feature> VectorSource::getClosestFeatureToCoordinate(const Coordinate& coordinate) const
+{
+    std::shared_ptr<Feature> best;
+    double bestD = std::numeric_limits<double>::infinity();
+    for (const auto& f : features_) {
+        if (!f || !f->geometry()) {
+            continue;
+        }
+        const Coordinate closest = f->geometry()->closestPoint(coordinate);
+        if (!closest.isValid()) {
+            continue;
+        }
+        const double d = coordinate.distance2D(closest);
+        if (d < bestD) {
+            bestD = d;
+            best = f;
+        }
+    }
+    return best;
 }
 
 } // namespace source

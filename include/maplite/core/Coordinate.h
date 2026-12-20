@@ -2,6 +2,7 @@
 
 #include <QMetaType>
 #include <cmath>
+#include <limits>
 
 namespace maplite {
 
@@ -21,10 +22,20 @@ struct Coordinate {
     {
     }
 
+    /** 无效坐标（NaN），用于空几何的 closestPoint 等场景。 */
+    static Coordinate invalid() noexcept
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        return Coordinate(nan, nan);
+    }
+
     bool isFinite() const noexcept
     {
         return std::isfinite(x) && std::isfinite(y) && (!hasZ || std::isfinite(z));
     }
+
+    /** 坐标是否可用于距离/命中计算。 */
+    bool isValid() const noexcept { return isFinite(); }
 
     double distance2D(const Coordinate& other) const noexcept
     {

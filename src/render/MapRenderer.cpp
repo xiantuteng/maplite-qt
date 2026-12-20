@@ -2279,7 +2279,7 @@ void MapRenderer::drawVectors(const Map& map, const MapCamera& camera)
                 gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
                                   GL_DYNAMIC_DRAW);
                 gl_->glDrawArrays(GL_LINE_STRIP, 0, pts.size() / 3);
-            } else if (pt) {
+            } else if (pt && !pt->isEmpty()) {
                 const Coordinate& c = pt->coordinate();
                 pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
                     << 2.f;

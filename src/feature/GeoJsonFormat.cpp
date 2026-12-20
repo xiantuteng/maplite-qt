@@ -45,6 +45,17 @@ QVector<Coordinate> readLineCoords(const QJsonArray& arr)
     return coords;
 }
 
+QVector<QVector<Coordinate>> readPolygonRings(const QJsonArray& arr)
+{
+    QVector<QVector<Coordinate>> rings;
+    for (const QJsonValue& ringVal : arr) {
+        rings.push_back(readLineCoords(ringVal.toArray()));
+    }
+    return rings;
+}
+
+std::shared_ptr<geom::Geometry> readGeometryObject(const QJsonObject& obj);
+
 std::shared_ptr<geom::Geometry> readGeometryObject(const QJsonObject& obj)
 {
     const QString type = obj.value(QStringLiteral("type")).toString();
@@ -57,18 +68,47 @@ std::shared_ptr<geom::Geometry> readGeometryObject(const QJsonObject& obj)
         return std::make_shared<geom::LineString>(readLineCoords(coords));
     }
     if (type == QLatin1String("Polygon")) {
-        QVector<QVector<Coordinate>> rings;
-        for (const QJsonValue& ringVal : coords) {
-            rings.push_back(readLineCoords(ringVal.toArray()));
-        }
-        auto poly = std::make_shared<geom::Polygon>(rings);
+        auto poly = std::make_shared<geom::Polygon>(readPolygonRings(coords));
         poly->closeRings();
         return poly;
     }
-    if (type == QLatin1String("MultiPoint") || type == QLatin1String("MultiLineString")
-        || type == QLatin1String("MultiPolygon") || type == QLatin1String("GeometryCollection")) {
-        // v1: not fully expanded; treat as empty geometry collection substitute (null).
-        return nullptr;
+    if (type == QLatin1String("MultiPoint")) {
+        QVector<Coordinate> pts;
+        for (const QJsonValue& v : coords) {
+            pts.push_back(readPosition(v.toArray()));
+        }
+        return std::make_shared<geom::MultiPoint>(pts);
+    }
+    if (type == QLatin1String("MultiLineString")) {
+        QVector<QVector<Coordinate>> lines;
+        for (const QJsonValue& v : coords) {
+            lines.push_back(readLineCoords(v.toArray()));
+        }
+        return std::make_shared<geom::MultiLineString>(lines);
+    }
+    if (type == QLatin1String("MultiPolygon")) {
+        QVector<QVector<QVector<Coordinate>>> polys;
+        for (const QJsonValue& v : coords) {
+            auto rings = readPolygonRings(v.toArray());
+            geom::Polygon tmp(rings);
+            tmp.closeRings();
+            polys.push_back(tmp.rings());
+        }
+        return std::make_shared<geom::MultiPolygon>(polys);
+    }
+    if (type == QLatin1String("GeometryCollection")) {
+        QVector<std::shared_ptr<geom::Geometry>> geoms;
+        const QJsonArray arr = obj.value(QStringLiteral("geometries")).toArray();
+        for (const QJsonValue& v : arr) {
+            if (!v.isObject()) {
+                continue;
+            }
+            auto g = readGeometryObject(v.toObject());
+            if (g) {
+                geoms.push_back(g);
+            }
+        }
+        return std::make_shared<geom::GeometryCollection>(geoms);
     }
     return nullptr;
 }
@@ -85,6 +125,24 @@ void transformGeometry(geom::Geometry* g, const GeoJsonReadOptions& options)
     g->transform(options.dataProjection, options.featureProjection);
 }
 
+QJsonArray writeLineCoords(const QVector<Coordinate>& coords)
+{
+    QJsonArray arr;
+    for (const Coordinate& c : coords) {
+        arr.append(writePosition(c));
+    }
+    return arr;
+}
+
+QJsonArray writePolygonRings(const QVector<QVector<Coordinate>>& rings)
+{
+    QJsonArray arr;
+    for (const QVector<Coordinate>& ring : rings) {
+        arr.append(writeLineCoords(ring));
+    }
+    return arr;
+}
+
 QJsonObject writeGeometryObject(const geom::Geometry& g)
 {
     QJsonObject obj;
@@ -97,24 +155,56 @@ QJsonObject writeGeometryObject(const geom::Geometry& g)
     }
     case GeometryType::LineString: {
         obj.insert(QStringLiteral("type"), QStringLiteral("LineString"));
-        QJsonArray coords;
-        for (const Coordinate& c : static_cast<const geom::LineString&>(g).coordinates()) {
-            coords.append(writePosition(c));
-        }
-        obj.insert(QStringLiteral("coordinates"), coords);
+        obj.insert(QStringLiteral("coordinates"),
+                   writeLineCoords(static_cast<const geom::LineString&>(g).coordinates()));
         break;
     }
     case GeometryType::Polygon: {
         obj.insert(QStringLiteral("type"), QStringLiteral("Polygon"));
-        QJsonArray rings;
-        for (const QVector<Coordinate>& ring : static_cast<const geom::Polygon&>(g).rings()) {
-            QJsonArray coords;
-            for (const Coordinate& c : ring) {
-                coords.append(writePosition(c));
-            }
-            rings.append(coords);
+        obj.insert(QStringLiteral("coordinates"),
+                   writePolygonRings(static_cast<const geom::Polygon&>(g).rings()));
+        break;
+    }
+    case GeometryType::MultiPoint: {
+        obj.insert(QStringLiteral("type"), QStringLiteral("MultiPoint"));
+        obj.insert(QStringLiteral("coordinates"),
+                   writeLineCoords(static_cast<const geom::MultiPoint&>(g).coordinates()));
+        break;
+    }
+    case GeometryType::MultiLineString: {
+        obj.insert(QStringLiteral("type"), QStringLiteral("MultiLineString"));
+        QJsonArray lines;
+        for (const QVector<Coordinate>& line : static_cast<const geom::MultiLineString&>(g).lines()) {
+            lines.append(writeLineCoords(line));
         }
-        obj.insert(QStringLiteral("coordinates"), rings);
+        obj.insert(QStringLiteral("coordinates"), lines);
+        break;
+    }
+    case GeometryType::MultiPolygon: {
+        obj.insert(QStringLiteral("type"), QStringLiteral("MultiPolygon"));
+        QJsonArray polys;
+        for (const auto& rings : static_cast<const geom::MultiPolygon&>(g).polygons()) {
+            polys.append(writePolygonRings(rings));
+        }
+        obj.insert(QStringLiteral("coordinates"), polys);
+        break;
+    }
+    case GeometryType::GeometryCollection: {
+        obj.insert(QStringLiteral("type"), QStringLiteral("GeometryCollection"));
+        QJsonArray geoms;
+        for (const auto& child : static_cast<const geom::GeometryCollection&>(g).geometries()) {
+            if (child) {
+                geoms.append(writeGeometryObject(*child));
+            }
+        }
+        obj.insert(QStringLiteral("geometries"), geoms);
+        break;
+    }
+    case GeometryType::Circle: {
+        // GeoJSON has no Circle; emit a Point at the center.
+        obj.insert(QStringLiteral("type"), QStringLiteral("Point"));
+        const auto& c = static_cast<const geom::Circle&>(g);
+        obj.insert(QStringLiteral("coordinates"), writePosition(c.center()));
         break;
     }
     default:

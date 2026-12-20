@@ -88,14 +88,19 @@ set(MLQT_SOURCES
     src/core/Coordinate.cpp
     src/core/Extent.cpp
     src/core/Projection.cpp
+    src/core/Sphere.cpp
     src/core/TileGrid.cpp
     src/core/View.cpp
+    src/core/Overlay.cpp
     src/core/Map.cpp
     src/qt/QtCompat.cpp
     src/qt/LayerListModel.cpp
     src/geom/Geometry.cpp
     src/feature/GeoJsonFormat.cpp
+    src/format/WktFormat.cpp
     src/source/VectorSource.cpp
+    src/source/ClusterSource.cpp
+    src/source/TileWMSSource.cpp
     src/source/TileCoord.cpp
     src/source/ProceduralTileGenerator.cpp
     src/source/XYZTileSource.cpp
@@ -111,16 +116,23 @@ set(MLQT_SOURCES
     src/render/MapCamera.cpp
     src/render/MapRenderer.cpp
     src/layer/BaseLayer.cpp
+    src/interaction/Interaction.cpp
+    src/control/Control.cpp
     src/qt/MapWidget.cpp
     # Headers with Q_OBJECT must be listed for AUTOMOC.
     include/maplite/source/VectorSource.h
+    include/maplite/source/ClusterSource.h
+    include/maplite/source/TileWMSSource.h
     include/maplite/source/XYZTileSource.h
     include/maplite/source/OfflineDirectoryTileSource.h
     include/maplite/source/MBTilesTileSource.h
     include/maplite/source/VectorTileSource.h
     include/maplite/core/View.h
+    include/maplite/core/Overlay.h
     include/maplite/core/Map.h
     include/maplite/layer/BaseLayer.h
+    include/maplite/interaction/Interaction.h
+    include/maplite/control/Control.h
     include/maplite/qt/LayerListModel.h
     include/maplite/qt/MapWidget.h
 )
@@ -171,6 +183,10 @@ if(MLQT_BUILD_TESTS)
     mlqt_add_test(test_camera_and_map_widget tests/test_camera_and_map_widget.cpp)
     mlqt_add_test(test_hidpi_display tests/test_hidpi_display.cpp)
     mlqt_add_test(test_functional_verification tests/test_functional_verification.cpp)
+    mlqt_add_test(test_ol_core_and_sphere tests/test_ol_core_and_sphere.cpp)
+    mlqt_add_test(test_ol_geom_and_wkt tests/test_ol_geom_and_wkt.cpp)
+    mlqt_add_test(test_ol_style_layer_and_sources tests/test_ol_style_layer_and_sources.cpp)
+    mlqt_add_test(test_ol_overlay_interaction_control tests/test_ol_overlay_interaction_control.cpp)
 endif()
 
 if(MLQT_BUILD_DEMO)

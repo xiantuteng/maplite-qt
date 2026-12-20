@@ -1,10 +1,12 @@
 #pragma once
 
+#include "maplite/core/Coordinate.h"
 #include "maplite/core/Extent.h"
 #include "maplite/feature/Feature.h"
 
 #include <QObject>
 #include <QVector>
+#include <functional>
 #include <memory>
 
 namespace maplite {
@@ -26,6 +28,10 @@ public:
 
     QVector<std::shared_ptr<Feature>> getFeaturesInExtent(const Extent& extent) const;
     Extent extent() const;
+
+    void forEachFeatureInExtent(const Extent& extent,
+                                const std::function<void(const std::shared_ptr<Feature>&)>& callback) const;
+    std::shared_ptr<Feature> getClosestFeatureToCoordinate(const Coordinate& coordinate) const;
 
 signals:
     void changed();

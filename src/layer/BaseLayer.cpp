@@ -1,5 +1,6 @@
 #include "maplite/layer/BaseLayer.h"
 
+#include <QSet>
 #include <algorithm>
 
 namespace maplite {
@@ -59,6 +60,185 @@ void BaseLayer::setZIndex(int zIndex)
     zIndex_ = zIndex;
     emit zIndexChanged(zIndex_);
     emit changed();
+}
+
+void VectorLayer::setSource(source::VectorSource* source)
+{
+    source_ = source;
+    emit changed();
+}
+
+void VectorLayer::setStyle(const style::Style& style)
+{
+    style_ = style;
+    emit changed();
+}
+
+void VectorLayer::setStyleFunction(style::StyleFunction fn)
+{
+    styleFunction_ = std::move(fn);
+    emit changed();
+}
+
+style::Style VectorLayer::resolveStyle(const Feature& feature, double resolution) const
+{
+    if (feature.style()) {
+        return *feature.style();
+    }
+    if (styleFunction_) {
+        return styleFunction_(feature, resolution);
+    }
+    return style_;
+}
+
+void VectorTileLayer::setSource(source::VectorTileSource* source)
+{
+    source_ = source;
+    emit changed();
+}
+
+LayerGroup::LayerGroup(QObject* parent)
+    : BaseLayer(parent)
+{
+}
+
+void LayerGroup::addLayer(std::shared_ptr<BaseLayer> layer)
+{
+    if (!layer || layer.get() == this) {
+        return;
+    }
+    // 若待加入的组已经包含 this，再加入会形成环并导致递归死循环。
+    if (auto* group = dynamic_cast<LayerGroup*>(layer.get())) {
+        if (group->containsLayer(this)) {
+            return;
+        }
+    }
+    connect(layer.get(), &BaseLayer::changed, this, &BaseLayer::changed);
+    layers_.push_back(std::move(layer));
+    emit changed();
+}
+
+bool LayerGroup::containsLayer(const BaseLayer* layer) const
+{
+    QSet<const BaseLayer*> visited;
+    return containsLayerImpl(layer, visited);
+}
+
+bool LayerGroup::containsLayerImpl(const BaseLayer* layer, QSet<const BaseLayer*>& visited) const
+{
+    if (!layer || visited.contains(this)) {
+        return false;
+    }
+    visited.insert(this);
+    if (layer == this) {
+        return true;
+    }
+    for (const auto& child : layers_) {
+        if (!child) {
+            continue;
+        }
+        if (child.get() == layer) {
+            return true;
+        }
+        if (auto* nested = dynamic_cast<LayerGroup*>(child.get())) {
+            if (nested->containsLayerImpl(layer, visited)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool LayerGroup::removeLayer(const QString& id)
+{
+    for (int i = 0; i < layers_.size(); ++i) {
+        if (layers_.at(i) && layers_.at(i)->id() == id) {
+            layers_.removeAt(i);
+            emit changed();
+            return true;
+        }
+    }
+    return false;
+}
+
+void LayerGroup::clearLayers()
+{
+    if (layers_.isEmpty()) {
+        return;
+    }
+    layers_.clear();
+    emit changed();
+}
+
+std::shared_ptr<BaseLayer> LayerGroup::layerAt(int index) const
+{
+    if (index < 0 || index >= layers_.size()) {
+        return nullptr;
+    }
+    return layers_.at(index);
+}
+
+bool LayerGroup::findDescendant(const BaseLayer* layer, double parentOpacity, bool parentVisible,
+                                double& outOpacity, bool& outVisible) const
+{
+    if (!layer) {
+        return false;
+    }
+    QSet<const BaseLayer*> visited;
+    return findDescendantImpl(layer, parentOpacity, parentVisible, outOpacity, outVisible, visited);
+}
+
+bool LayerGroup::findDescendantImpl(const BaseLayer* layer, double parentOpacity, bool parentVisible,
+                                    double& outOpacity, bool& outVisible,
+                                    QSet<const BaseLayer*>& visited) const
+{
+    if (visited.contains(this)) {
+        return false;
+    }
+    visited.insert(this);
+    const double op = parentOpacity * opacity();
+    const bool vis = parentVisible && visible();
+    if (layer == this) {
+        outOpacity = op;
+        outVisible = vis;
+        return true;
+    }
+    for (const auto& child : layers_) {
+        if (!child) {
+            continue;
+        }
+        if (child.get() == layer) {
+            outOpacity = vis && child->visible() ? op * child->opacity() : 0.0;
+            outVisible = vis && child->visible();
+            return true;
+        }
+        if (auto* nested = dynamic_cast<LayerGroup*>(child.get())) {
+            if (nested->findDescendantImpl(layer, op, vis, outOpacity, outVisible, visited)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool LayerGroup::effectiveVisible(const BaseLayer* layer) const
+{
+    double opacity = 1.0;
+    bool visible = false;
+    if (!findDescendant(layer, 1.0, true, opacity, visible)) {
+        return false;
+    }
+    return visible;
+}
+
+double LayerGroup::effectiveOpacity(const BaseLayer* layer) const
+{
+    double opacity = 0.0;
+    bool visible = false;
+    if (!findDescendant(layer, 1.0, true, opacity, visible)) {
+        return 0.0;
+    }
+    return visible ? opacity : 0.0;
 }
 
 } // namespace layer

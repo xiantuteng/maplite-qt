@@ -20,7 +20,28 @@ void View::emitViewChanged()
 
 double View::clampZoom(double z) const
 {
-    return std::clamp(z, kMinZoom, kMaxZoom);
+    const double lo = std::min(minZoom_, maxZoom_);
+    const double hi = std::max(minZoom_, maxZoom_);
+    return std::clamp(z, lo, hi);
+}
+
+double View::applyResolutionConstraint(double zoom) const
+{
+    if (!constrainResolution_) {
+        return zoom;
+    }
+    return std::round(zoom);
+}
+
+Coordinate View::applyCenterConstraints(const Coordinate& center) const
+{
+    if (!constrainExtent_.isValid()) {
+        return center;
+    }
+    Coordinate c = center;
+    c.x = std::clamp(c.x, constrainExtent_.minX, constrainExtent_.maxX);
+    c.y = std::clamp(c.y, constrainExtent_.minY, constrainExtent_.maxY);
+    return c;
 }
 
 double View::clampPitch(double p) const
@@ -30,17 +51,18 @@ double View::clampPitch(double p) const
 
 void View::setCenter(const Coordinate& center)
 {
-    if (center_.approximatelyEqual(center, 1e-9)) {
+    const Coordinate constrained = applyCenterConstraints(center);
+    if (center_.approximatelyEqual(constrained, 1e-9)) {
         return;
     }
-    center_ = center;
+    center_ = constrained;
     emit centerChanged();
     emitViewChanged();
 }
 
 void View::setZoom(double zoom)
 {
-    const double z = clampZoom(zoom);
+    const double z = clampZoom(applyResolutionConstraint(zoom));
     if (std::abs(z - zoom_) < 1e-12) {
         return;
     }
@@ -170,6 +192,91 @@ void View::fitExtent(const Extent& extent, int widthPx, int heightPx, double pad
     const double res = std::max(extent.width() / w, extent.height() / h);
     setCenter(extent.center());
     setResolution(res);
+}
+
+Extent View::calculateExtent(int widthPx, int heightPx) const
+{
+    if (widthPx <= 0 || heightPx <= 0) {
+        return Extent::empty();
+    }
+    const double res = resolution();
+    const double halfW = 0.5 * static_cast<double>(widthPx) * res;
+    const double halfH = 0.5 * static_cast<double>(heightPx) * res;
+    if (std::abs(rotation_) < 1e-12) {
+        return Extent(center_.x - halfW, center_.y - halfH, center_.x + halfW, center_.y + halfH);
+    }
+    const double cosR = std::cos(rotation_);
+    const double sinR = std::sin(rotation_);
+    const double corners[4][2] = {
+        {-halfW, -halfH}, {halfW, -halfH}, {halfW, halfH}, {-halfW, halfH}
+    };
+    Extent e = Extent::empty();
+    for (const auto& corner : corners) {
+        const double x = center_.x + corner[0] * cosR - corner[1] * sinR;
+        const double y = center_.y + corner[0] * sinR + corner[1] * cosR;
+        e.expand(x, y);
+    }
+    return e;
+}
+
+void View::setMinZoom(double zoom)
+{
+    if (!std::isfinite(zoom)) {
+        return;
+    }
+    if (std::abs(zoom - minZoom_) < 1e-12) {
+        return;
+    }
+    minZoom_ = zoom;
+    if (maxZoom_ < minZoom_) {
+        maxZoom_ = minZoom_;
+    }
+    setZoom(zoom_);
+    emitViewChanged();
+}
+
+void View::setMaxZoom(double zoom)
+{
+    if (!std::isfinite(zoom)) {
+        return;
+    }
+    if (std::abs(zoom - maxZoom_) < 1e-12) {
+        return;
+    }
+    maxZoom_ = zoom;
+    if (minZoom_ > maxZoom_) {
+        minZoom_ = maxZoom_;
+    }
+    setZoom(zoom_);
+    emitViewChanged();
+}
+
+void View::setConstrainExtent(const Extent& extent)
+{
+    constrainExtent_ = extent;
+    setCenter(center_);
+    emitViewChanged();
+}
+
+void View::clearConstrainExtent()
+{
+    if (!constrainExtent_.isValid()) {
+        return;
+    }
+    constrainExtent_ = Extent::empty();
+    emitViewChanged();
+}
+
+void View::setConstrainResolution(bool constrain)
+{
+    if (constrainResolution_ == constrain) {
+        return;
+    }
+    constrainResolution_ = constrain;
+    if (constrainResolution_) {
+        setZoom(zoom_);
+    }
+    emitViewChanged();
 }
 
 } // namespace maplite

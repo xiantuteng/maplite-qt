@@ -1,17 +1,23 @@
 #pragma once
 
 #include "maplite/core/Types.h"
+#include "maplite/feature/Feature.h"
+#include "maplite/feature/Style.h"
 #include "maplite/source/ModelAsset.h"
 #include "maplite/source/TerrainSource.h"
 #include "maplite/source/VectorSource.h"
 #include "maplite/source/XYZTileSource.h"
 
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QVector>
 #include <memory>
 
 namespace maplite {
+namespace source {
+class VectorTileSource;
+}
 namespace layer {
 
 class BaseLayer : public QObject {
@@ -89,15 +95,19 @@ public:
     explicit VectorLayer(QObject* parent = nullptr) : BaseLayer(parent) {}
     LayerType layerType() const override { return LayerType::Vector; }
 
-    void setSource(source::VectorSource* source)
-    {
-        source_ = source;
-        emit changed();
-    }
+    void setSource(source::VectorSource* source);
     source::VectorSource* source() const { return source_; }
+
+    void setStyle(const style::Style& style);
+    const style::Style& style() const { return style_; }
+    void setStyleFunction(style::StyleFunction fn);
+    const style::StyleFunction& styleFunction() const { return styleFunction_; }
+    style::Style resolveStyle(const Feature& feature, double resolution) const;
 
 private:
     source::VectorSource* source_ = nullptr;
+    style::Style style_;
+    style::StyleFunction styleFunction_;
 };
 
 class VectorTileLayer : public BaseLayer {
@@ -105,6 +115,50 @@ class VectorTileLayer : public BaseLayer {
 public:
     explicit VectorTileLayer(QObject* parent = nullptr) : BaseLayer(parent) {}
     LayerType layerType() const override { return LayerType::VectorTile; }
+
+    void setSource(source::VectorTileSource* source);
+    source::VectorTileSource* source() const { return source_; }
+
+private:
+    source::VectorTileSource* source_ = nullptr;
+};
+
+class LayerGroup : public BaseLayer {
+    Q_OBJECT
+public:
+    explicit LayerGroup(QObject* parent = nullptr);
+
+    LayerType layerType() const override { return LayerType::LayerGroup; }
+
+    /** 添加子图层；拒绝空指针、自身以及会形成祖先环的 LayerGroup。 */
+    void addLayer(std::shared_ptr<BaseLayer> layer);
+    bool removeLayer(const QString& id);
+    void clearLayers();
+    int layerCount() const { return layers_.size(); }
+    std::shared_ptr<BaseLayer> layerAt(int index) const;
+    QVector<std::shared_ptr<BaseLayer>> layers() const { return layers_; }
+    /** 本组是否直接或间接包含 `layer`。 */
+    bool containsLayer(const BaseLayer* layer) const;
+
+    /** This group's visibility (does not walk parents). */
+    bool effectiveVisible() const { return visible(); }
+    /** This group's opacity. */
+    double effectiveOpacity() const { return opacity(); }
+
+    /** Recursively compute visibility of a descendant considering this group. */
+    bool effectiveVisible(const BaseLayer* layer) const;
+    /** Recursively compute opacity of a descendant considering this group. */
+    double effectiveOpacity(const BaseLayer* layer) const;
+
+private:
+    bool findDescendant(const BaseLayer* layer, double parentOpacity, bool parentVisible,
+                        double& outOpacity, bool& outVisible) const;
+    bool findDescendantImpl(const BaseLayer* layer, double parentOpacity, bool parentVisible,
+                            double& outOpacity, bool& outVisible,
+                            QSet<const BaseLayer*>& visited) const;
+    bool containsLayerImpl(const BaseLayer* layer, QSet<const BaseLayer*>& visited) const;
+
+    QVector<std::shared_ptr<BaseLayer>> layers_;
 };
 
 class TerrainLayer : public BaseLayer {

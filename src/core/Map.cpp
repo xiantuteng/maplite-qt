@@ -1,6 +1,9 @@
 #include "maplite/core/Map.h"
 
+#include <QSet>
 #include <algorithm>
+#include <cmath>
+#include <functional>
 
 namespace maplite {
 
@@ -81,11 +84,41 @@ std::shared_ptr<layer::BaseLayer> Map::layerAt(int index) const
     return layers_.at(index);
 }
 
+namespace {
+
+/** 在图层树中按 id 递归查找，并用 visited 防止组环导致死循环。 */
+std::shared_ptr<layer::BaseLayer> findLayerByIdRecursive(
+    const std::shared_ptr<layer::BaseLayer>& layer,
+    const QString& id,
+    QSet<const layer::BaseLayer*>& visited)
+{
+    if (!layer || visited.contains(layer.get())) {
+        return nullptr;
+    }
+    visited.insert(layer.get());
+    if (layer->id() == id) {
+        return layer;
+    }
+    if (auto* group = dynamic_cast<layer::LayerGroup*>(layer.get())) {
+        for (const auto& child : group->layers()) {
+            auto found = findLayerByIdRecursive(child, id, visited);
+            if (found) {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
 std::shared_ptr<layer::BaseLayer> Map::layerById(const QString& id) const
 {
+    QSet<const layer::BaseLayer*> visited;
     for (const auto& layer : layers_) {
-        if (layer && layer->id() == id) {
-            return layer;
+        auto found = findLayerByIdRecursive(layer, id, visited);
+        if (found) {
+            return found;
         }
     }
     return nullptr;
@@ -114,6 +147,256 @@ std::shared_ptr<layer::Model3DLayer> Map::model3DLayer() const
         }
     }
     return nullptr;
+}
+
+void Map::setViewportSize(int widthPx, int heightPx)
+{
+    viewportWidth_ = std::max(1, widthPx);
+    viewportHeight_ = std::max(1, heightPx);
+}
+
+void Map::addOverlay(std::shared_ptr<Overlay> overlay)
+{
+    if (!overlay) {
+        return;
+    }
+    if (overlay->id().isEmpty()) {
+        overlay->setId(QStringLiteral("overlay-%1").arg(overlays_.size()));
+    }
+    connect(overlay.get(), &Overlay::changed, this, &Map::renderRequest);
+    overlays_.push_back(overlay);
+    emit overlayAdded(overlay->id());
+    emit overlaysChanged();
+    emit renderRequest();
+}
+
+bool Map::removeOverlay(const QString& id)
+{
+    for (int i = 0; i < overlays_.size(); ++i) {
+        if (overlays_.at(i) && overlays_.at(i)->id() == id) {
+            disconnect(overlays_.at(i).get(), nullptr, this, nullptr);
+            overlays_.removeAt(i);
+            emit overlayRemoved(id);
+            emit overlaysChanged();
+            emit renderRequest();
+            return true;
+        }
+    }
+    return false;
+}
+
+void Map::clearOverlays()
+{
+    if (overlays_.isEmpty()) {
+        return;
+    }
+    for (const auto& overlay : overlays_) {
+        if (overlay) {
+            disconnect(overlay.get(), nullptr, this, nullptr);
+        }
+    }
+    overlays_.clear();
+    emit overlaysChanged();
+    emit renderRequest();
+}
+
+std::shared_ptr<Overlay> Map::overlayById(const QString& id) const
+{
+    for (const auto& o : overlays_) {
+        if (o && o->id() == id) {
+            return o;
+        }
+    }
+    return nullptr;
+}
+
+void Map::addInteraction(std::shared_ptr<Interaction> interaction)
+{
+    if (!interaction) {
+        return;
+    }
+    interaction->setMap(this);
+    interactions_.push_back(interaction);
+    emit interactionsChanged();
+}
+
+bool Map::removeInteraction(Interaction* interaction)
+{
+    if (!interaction) {
+        return false;
+    }
+    for (int i = 0; i < interactions_.size(); ++i) {
+        if (interactions_.at(i).get() == interaction) {
+            interactions_.at(i)->setMap(nullptr);
+            interactions_.removeAt(i);
+            emit interactionsChanged();
+            return true;
+        }
+    }
+    return false;
+}
+
+void Map::clearInteractions()
+{
+    if (interactions_.isEmpty()) {
+        return;
+    }
+    for (auto& i : interactions_) {
+        if (i) {
+            i->setMap(nullptr);
+        }
+    }
+    interactions_.clear();
+    emit interactionsChanged();
+}
+
+void Map::addControl(std::shared_ptr<Control> control)
+{
+    if (!control) {
+        return;
+    }
+    if (control->id().isEmpty()) {
+        control->setId(QStringLiteral("control-%1").arg(controls_.size()));
+    }
+    connect(control.get(), &Control::changed, this, &Map::renderRequest);
+    controls_.push_back(control);
+    emit controlsChanged();
+    emit renderRequest();
+}
+
+bool Map::removeControl(const QString& id)
+{
+    for (int i = 0; i < controls_.size(); ++i) {
+        if (controls_.at(i) && controls_.at(i)->id() == id) {
+            disconnect(controls_.at(i).get(), nullptr, this, nullptr);
+            controls_.removeAt(i);
+            emit controlsChanged();
+            emit renderRequest();
+            return true;
+        }
+    }
+    return false;
+}
+
+void Map::clearControls()
+{
+    if (controls_.isEmpty()) {
+        return;
+    }
+    for (const auto& control : controls_) {
+        if (control) {
+            disconnect(control.get(), nullptr, this, nullptr);
+        }
+    }
+    controls_.clear();
+    emit controlsChanged();
+    emit renderRequest();
+}
+
+std::shared_ptr<Control> Map::controlById(const QString& id) const
+{
+    for (const auto& c : controls_) {
+        if (c && c->id() == id) {
+            return c;
+        }
+    }
+    return nullptr;
+}
+
+Coordinate Map::getCoordinateFromPixel(const QPointF& pixel) const
+{
+    const double w = static_cast<double>(std::max(1, viewportWidth_));
+    const double h = static_cast<double>(std::max(1, viewportHeight_));
+    const double res = view_->resolution();
+    const double rot = view_->rotation();
+    const double dx = pixel.x() - w * 0.5;
+    const double dy = h * 0.5 - pixel.y();
+    const double cosR = std::cos(rot);
+    const double sinR = std::sin(rot);
+    const double mx = dx * cosR + dy * sinR;
+    const double my = -dx * sinR + dy * cosR;
+    const Coordinate c = view_->center();
+    return Coordinate(c.x + mx * res, c.y + my * res);
+}
+
+QPointF Map::getPixelFromCoordinate(const Coordinate& coordinate) const
+{
+    const double w = static_cast<double>(std::max(1, viewportWidth_));
+    const double h = static_cast<double>(std::max(1, viewportHeight_));
+    const double res = view_->resolution();
+    const double rot = view_->rotation();
+    const Coordinate c = view_->center();
+    const double mx = (coordinate.x - c.x) / res;
+    const double my = (coordinate.y - c.y) / res;
+    const double cosR = std::cos(rot);
+    const double sinR = std::sin(rot);
+    const double dx = mx * cosR - my * sinR;
+    const double dy = mx * sinR + my * cosR;
+    return QPointF(w * 0.5 + dx, h * 0.5 - dy);
+}
+
+void Map::collectVectorLayers(const std::shared_ptr<layer::BaseLayer>& layer,
+                              QVector<layer::VectorLayer*>& out) const
+{
+    QSet<const layer::BaseLayer*> visited;
+    std::function<void(const std::shared_ptr<layer::BaseLayer>&)> walk =
+        [&](const std::shared_ptr<layer::BaseLayer>& node) {
+            if (!node || visited.contains(node.get())) {
+                return;
+            }
+            visited.insert(node.get());
+            if (auto* vl = dynamic_cast<layer::VectorLayer*>(node.get())) {
+                out.push_back(vl);
+                return;
+            }
+            if (auto* group = dynamic_cast<layer::LayerGroup*>(node.get())) {
+                if (!group->visible()) {
+                    return;
+                }
+                for (const auto& child : group->layers()) {
+                    walk(child);
+                }
+            }
+        };
+    walk(layer);
+}
+
+QVector<std::shared_ptr<Feature>> Map::getFeaturesAtPixel(const QPointF& pixel, double tolerancePx) const
+{
+    QVector<std::shared_ptr<Feature>> hits;
+    const Coordinate coord = getCoordinateFromPixel(pixel);
+    const double tol = std::max(0.0, tolerancePx) * view_->resolution();
+
+    QVector<layer::VectorLayer*> vectorLayers;
+    const auto ordered = layersByZIndex();
+    for (int i = ordered.size() - 1; i >= 0; --i) {
+        collectVectorLayers(ordered.at(i), vectorLayers);
+    }
+
+    for (layer::VectorLayer* vl : vectorLayers) {
+        if (!vl || !vl->visible() || !vl->source()) {
+            continue;
+        }
+        for (const auto& f : vl->source()->features()) {
+            if (!f || !f->geometry()) {
+                continue;
+            }
+            const Coordinate closest = f->geometry()->closestPoint(coord);
+            // 空几何 closestPoint 为 NaN，跳过以免任意点击被误命中。
+            if (!closest.isValid()) {
+                continue;
+            }
+            if (coord.distance2D(closest) <= tol + 1e-9) {
+                hits.push_back(f);
+            }
+        }
+    }
+    return hits;
+}
+
+bool Map::hasFeatureAtPixel(const QPointF& pixel, double tolerancePx) const
+{
+    return !getFeaturesAtPixel(pixel, tolerancePx).isEmpty();
 }
 
 } // namespace maplite
