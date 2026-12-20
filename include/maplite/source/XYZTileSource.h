@@ -4,17 +4,21 @@
 #include "maplite/format/MvtFormat.h"
 #include "maplite/source/MBTilesTileSource.h"
 #include "maplite/source/ProceduralTileGenerator.h"
+#include "maplite/style/MapboxStyle.h"
 
 #include <QCache>
+#include <QColor>
 #include <QHash>
 #include <QImage>
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QVector>
 #include <cstdint>
+#include <memory>
 
 namespace maplite {
 namespace source {
@@ -25,6 +29,14 @@ struct TileLabel {
     double y = 0.0;
     double extent = 4096.0;
     QString text;
+    double fontSize = 13.0;
+    int fontWeight = 500;
+    QColor textColor = QColor(26, 36, 52);
+    QColor haloColor = QColor(255, 255, 255, 245);
+    double haloWidth = 1.5;
+    int layerOrder = 0;
+    double sortKey = 0.0;
+    bool hasCustomStyle = false;
 };
 
 enum class BaseMapPreset {
@@ -33,7 +45,10 @@ enum class BaseMapPreset {
     ArcGISWorldStreet,
     OfflineGrid,
     MapLibreVector,
-    CartoVoyager
+    CartoVoyager,
+    OsmVector,
+    MapTilerVector,
+    MapTilerV4Vector
 };
 
 class XYZTileSource : public QObject {
@@ -43,6 +58,17 @@ public:
 
     void setUrlTemplate(const QString& urlTemplate);
     QString urlTemplate() const { return urlTemplate_; }
+
+    /** Optional API key substituted into `{key}` placeholders in tile URLs (e.g., MapTiler). */
+    void setApiKey(const QString& apiKey);
+    QString apiKey() const { return apiKey_; }
+
+    /** Optional Mapbox/MapLibre GL v8 style used to render vector tiles. */
+    void setStyle(const std::shared_ptr<const style::MapboxStyle>& style);
+    std::shared_ptr<const style::MapboxStyle> style() const { return style_; }
+    bool setStyleJson(const QByteArray& json, QString* error = nullptr);
+    void setStyleUrl(const QString& styleUrlTemplate);
+    QString styleUrl() const { return styleUrlTemplate_; }
 
     void setPreset(BaseMapPreset preset);
     BaseMapPreset preset() const { return preset_; }
@@ -144,8 +170,19 @@ private:
     bool isVectorTileSource() const;
     QString urlForCoord(const TileCoord& coord) const;
     void storeLabels(const TileCoord& coord, const format::MvtTile& tile);
+    void dispatchVectorDecode(const TileCoord& coord, const QString& key,
+                              const QByteArray& rawData, bool saveRawToDisk);
+    QString styleCachePath(const QString& resolvedUrl) const;
+    void cancelStyleFetch();
+    void fetchStyleIfNeeded();
 
     QString urlTemplate_;
+    QString apiKey_;
+    QString styleUrlTemplate_;
+    QString loadedStyleUrl_;
+    std::shared_ptr<const style::MapboxStyle> style_;
+    uint64_t styleGeneration_ = 0;
+    QPointer<QNetworkReply> styleReply_;
     BaseMapPreset preset_ = BaseMapPreset::OpenStreetMap;
     bool offlineMode_ = false;
     bool diskCacheEnabled_ = true;
@@ -161,6 +198,7 @@ private:
     QHash<QString, QVector<TileLabel>> tileLabels_;
     QNetworkAccessManager* nam_ = nullptr;
     QHash<QString, TileCoord> inflight_;
+    QSet<QString> decoding_;
     QList<PendingRequest> pendingQueue_;
     QSet<QString> pendingKeys_;
     QList<PendingRequest> pendingDiskQueue_;

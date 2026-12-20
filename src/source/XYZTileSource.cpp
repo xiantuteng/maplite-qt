@@ -10,12 +10,16 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QMetaObject>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPointer>
 #include <QPolygonF>
+#include <QSaveFile>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QVariant>
@@ -42,17 +46,19 @@ QString featureLabel(const std::shared_ptr<Feature>& feat)
 /** 提取 MVT 点要素的文字锚点，供屏幕空间标签层使用。 */
 QVector<TileLabel> extractMvtLabels(const format::MvtTile& tile)
 {
+    constexpr int kMaxLabelsPerTile = 128;
     QVector<TileLabel> labels;
+    labels.reserve(64);
     for (const format::MvtLayer& layer : tile.layers) {
         const double extent = static_cast<double>(std::max<quint32>(1, layer.extent));
         for (const auto& feat : layer.features) {
             if (!feat || !feat->geometry()) {
                 continue;
             }
-            const auto* pt = dynamic_cast<const geom::Point*>(feat->geometry().get());
-            if (!pt) {
+            if (feat->geometry()->type() != GeometryType::Point) {
                 continue;
             }
+            const auto* pt = static_cast<const geom::Point*>(feat->geometry().get());
             const QString text = featureLabel(feat);
             if (text.isEmpty()) {
                 continue;
@@ -63,9 +69,35 @@ QVector<TileLabel> extractMvtLabels(const format::MvtTile& tile)
             label.extent = extent;
             label.text = text;
             labels.append(label);
+            if (labels.size() >= kMaxLabelsPerTile) {
+                return labels;
+            }
         }
     }
     return labels;
+}
+
+QVector<TileLabel> convertStyledLabels(const QVector<style::StyledLabel>& styled)
+{
+    QVector<TileLabel> out;
+    out.reserve(styled.size());
+    for (const style::StyledLabel& s : styled) {
+        TileLabel tl;
+        tl.x = s.x;
+        tl.y = s.y;
+        tl.extent = s.extent;
+        tl.text = s.text;
+        tl.fontSize = s.fontSize;
+        tl.fontWeight = s.fontWeight;
+        tl.textColor = s.textColor;
+        tl.haloColor = s.haloColor;
+        tl.haloWidth = s.haloWidth;
+        tl.layerOrder = s.layerOrder;
+        tl.sortKey = s.sortKey;
+        tl.hasCustomStyle = s.hasCustomStyle;
+        out.append(std::move(tl));
+    }
+    return out;
 }
 
 /**
@@ -74,15 +106,20 @@ QVector<TileLabel> extractMvtLabels(const format::MvtTile& tile)
  * drawLabels=false 时跳过文字，交由屏幕空间标签层绘制。
  */
 QImage renderMvtTileToImage(const format::MvtTile& tile, int tileSize, double labelScale,
-                            bool drawLabels)
+                            bool drawLabels, bool useBaseV4Style = false)
 {
     tileSize = std::max(64, tileSize);
     const double pixelScale = static_cast<double>(tileSize) / 256.0;
     const double textScale = std::max(1.0, labelScale);
 
     QImage img(tileSize, tileSize, QImage::Format_RGBA8888);
-    // Soft Amap-like ocean background.
-    img.fill(QColor(212, 234, 249));
+    if (useBaseV4Style) {
+        // MapTiler base-v4 background: hsl(60, 19%, 93%)
+        img.fill(QColor(240, 240, 233));
+    } else {
+        // Soft Amap-like ocean background.
+        img.fill(QColor(212, 234, 249));
+    }
 
     QPainter p(&img);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -94,19 +131,100 @@ QImage renderMvtTileToImage(const format::MvtTile& tile, int tileSize, double la
     for (const format::MvtLayer& layer : tile.layers) {
         const double scale = static_cast<double>(tileSize) / std::max<quint32>(1, layer.extent);
         const QString lname = layer.name.toLower();
-        const bool isWater = lname.contains(QStringLiteral("water"));
+        const bool isWater = lname.contains(QStringLiteral("water"))
+            || lname.contains(QStringLiteral("ocean"));
         const bool isBoundary = lname.contains(QStringLiteral("border"))
-            || lname.contains(QStringLiteral("boundary"));
+            || lname.contains(QStringLiteral("boundary"))
+            || lname.contains(QStringLiteral("boundaries"));
         const bool isRoad = lname.contains(QStringLiteral("road"))
-            || lname.contains(QStringLiteral("transport"));
+            || lname.contains(QStringLiteral("transport"))
+            || lname.contains(QStringLiteral("street"))
+            || lname.contains(QStringLiteral("bridge"))
+            || lname.contains(QStringLiteral("ferry"))
+            || lname.contains(QStringLiteral("ferries"));
+        const bool isBuilding = lname.contains(QStringLiteral("building"));
+        const bool isSand = lname.contains(QStringLiteral("sand"));
+        const bool isVegetation = lname.contains(QStringLiteral("vegetation"));
+        const bool isForest = lname.contains(QStringLiteral("forest"))
+            || lname.contains(QStringLiteral("scrub"));
+        const bool isGreen = lname.contains(QStringLiteral("park"))
+            || isForest
+            || isVegetation
+            || lname.contains(QStringLiteral("wood"))
+            || lname.contains(QStringLiteral("grass"))
+            || lname.contains(QStringLiteral("green"));
+        const bool isRailway = lname.contains(QStringLiteral("rail"));
+        const bool isPathway = lname.contains(QStringLiteral("pathway"));
+        const bool isBridgeOrPier = lname.contains(QStringLiteral("bridge"))
+            || lname.contains(QStringLiteral("pier"));
         const bool isGeolines = lname.contains(QStringLiteral("geoline"));
 
         QColor fillColor = QColor(244, 240, 230);
         QColor strokeColor = QColor(156, 168, 182);
         double penWidth = 0.8;
-        if (isWater) {
+        if (useBaseV4Style) {
+            if (isWater) {
+                fillColor = QColor(183, 217, 239);      // hsl(205, 64%, 83%)
+                strokeColor = QColor(155, 198, 226);
+                penWidth = 0.6;
+            } else if (isVegetation) {
+                fillColor = QColor(188, 229, 154);      // hsl(94, 58%, 75%)
+                strokeColor = Qt::transparent;
+                penWidth = 0.0;
+            } else if (isForest) {
+                fillColor = QColor(179, 206, 152);      // hsl(91, 35%, 70%)
+                strokeColor = Qt::transparent;
+                penWidth = 0.0;
+            } else if (isGreen) {
+                fillColor = QColor(192, 222, 192, 204); // hsla(109, 34%, 80%, 0.8)
+                strokeColor = Qt::transparent;
+                penWidth = 0.0;
+            } else if (isSand) {
+                fillColor = QColor(218, 202, 54, 51);   // hsla(54, 68%, 53%, 0.2)
+                strokeColor = Qt::transparent;
+                penWidth = 0.0;
+            } else if (isBuilding) {
+                fillColor = QColor(211, 203, 181);      // hsl(47, 27%, 77%)
+                strokeColor = QColor(192, 184, 164);
+                penWidth = 0.4;
+            } else if (isBridgeOrPier) {
+                fillColor = QColor(231, 227, 217);      // hsl(47, 22%, 88%)
+                strokeColor = QColor(200, 196, 188);
+                penWidth = 0.5;
+            } else if (isRailway) {
+                fillColor = Qt::transparent;
+                strokeColor = QColor(177, 171, 163);    // hsl(34, 10%, 66%)
+                penWidth = 0.8;
+            } else if (isPathway) {
+                fillColor = Qt::transparent;
+                strokeColor = QColor(255, 255, 255);    // hsl(0, 0%, 100%)
+                penWidth = 0.7;
+            } else if (isBoundary) {
+                fillColor = Qt::transparent;
+                strokeColor = lname.contains(QStringLiteral("country"))
+                    ? QColor(255, 255, 255)
+                    : QColor(255, 255, 255, 166);
+                penWidth = lname.contains(QStringLiteral("country")) ? 1.2 : 0.8;
+            } else if (isRoad) {
+                fillColor = Qt::transparent;
+                strokeColor = QColor(198, 199, 200);    // hsl(199, 2%, 78%)
+                penWidth = 1.1;
+            } else {
+                fillColor = Qt::transparent;
+                strokeColor = QColor(180, 184, 178, 120);
+                penWidth = 0.5;
+            }
+        } else if (isWater) {
             fillColor = QColor(186, 222, 246);
             strokeColor = QColor(150, 198, 232);
+        } else if (isGreen) {
+            fillColor = QColor(212, 232, 200);
+            strokeColor = QColor(178, 206, 164);
+            penWidth = 0.5;
+        } else if (isBuilding) {
+            fillColor = QColor(224, 218, 208);
+            strokeColor = QColor(198, 190, 178);
+            penWidth = 0.4;
         } else if (isBoundary) {
             fillColor = Qt::transparent;
             strokeColor = QColor(150, 140, 160, 190);
@@ -122,49 +240,75 @@ QImage renderMvtTileToImage(const format::MvtTile& tile, int tileSize, double la
         }
         // 线宽按物理像素比放大，保证高分屏下粗细一致。
         penWidth *= pixelScale;
+        const QPen layerPen = (penWidth > 0.0 && strokeColor.alpha() > 0)
+            ? QPen(strokeColor, penWidth)
+            : QPen(Qt::NoPen);
+        const QBrush layerBrush(fillColor);
+        const QBrush pointBrush(QColor(80, 96, 118));
+        const double pointRadius = 1.8 * pixelScale;
 
         for (const auto& feat : layer.features) {
             if (!feat || !feat->geometry()) {
                 continue;
             }
-            const auto* poly = dynamic_cast<const geom::Polygon*>(feat->geometry().get());
-            const auto* ls = dynamic_cast<const geom::LineString*>(feat->geometry().get());
-            const auto* pt = dynamic_cast<const geom::Point*>(feat->geometry().get());
-
-            if (poly && !poly->rings().isEmpty()) {
-                QPainterPath path;
-                path.setFillRule(Qt::OddEvenFill);
-                for (const auto& ring : poly->rings()) {
+            const GeometryType gtype = feat->geometry()->type();
+            if (gtype == GeometryType::Polygon) {
+                const auto* poly = static_cast<const geom::Polygon*>(feat->geometry().get());
+                const auto& rings = poly->rings();
+                if (rings.isEmpty()) {
+                    continue;
+                }
+                p.setBrush(layerBrush);
+                p.setPen(layerPen);
+                if (rings.size() == 1) {
+                    const auto& ring = rings.first();
+                    if (ring.isEmpty()) {
+                        continue;
+                    }
                     QPolygonF qpoly;
                     qpoly.reserve(ring.size());
                     for (const Coordinate& c : ring) {
                         qpoly.append(QPointF(c.x * scale, c.y * scale));
                     }
-                    if (!qpoly.isEmpty()) {
-                        path.addPolygon(qpoly);
+                    p.drawPolygon(qpoly, Qt::OddEvenFill);
+                } else {
+                    QPainterPath path;
+                    path.setFillRule(Qt::OddEvenFill);
+                    for (const auto& ring : rings) {
+                        QPolygonF qpoly;
+                        qpoly.reserve(ring.size());
+                        for (const Coordinate& c : ring) {
+                            qpoly.append(QPointF(c.x * scale, c.y * scale));
+                        }
+                        if (!qpoly.isEmpty()) {
+                            path.addPolygon(qpoly);
+                        }
                     }
+                    p.drawPath(path);
                 }
-                p.setBrush(fillColor);
-                p.setPen(QPen(strokeColor, penWidth));
-                p.drawPath(path);
-            } else if (ls && ls->coordinates().size() >= 2) {
+            } else if (gtype == GeometryType::LineString) {
+                const auto* ls = static_cast<const geom::LineString*>(feat->geometry().get());
+                const auto& coords = ls->coordinates();
+                if (coords.size() < 2) {
+                    continue;
+                }
                 QPolygonF qline;
-                qline.reserve(ls->coordinates().size());
-                for (const Coordinate& c : ls->coordinates()) {
+                qline.reserve(coords.size());
+                for (const Coordinate& c : coords) {
                     qline.append(QPointF(c.x * scale, c.y * scale));
                 }
                 p.setBrush(Qt::NoBrush);
-                p.setPen(QPen(strokeColor, penWidth));
+                p.setPen(layerPen);
                 p.drawPolyline(qline);
-            } else if (pt) {
+            } else if (gtype == GeometryType::Point) {
+                const auto* pt = static_cast<const geom::Point*>(feat->geometry().get());
                 const QPointF pos(pt->coordinate().x * scale, pt->coordinate().y * scale);
-                const double pointRadius = 1.8 * pixelScale;
-                p.setBrush(QColor(80, 96, 118));
+                p.setBrush(pointBrush);
                 p.setPen(Qt::NoPen);
                 p.drawEllipse(pos, pointRadius, pointRadius);
 
-                const QString label = featureLabel(feat);
-                if (drawLabels && !label.isEmpty()) {
+                const QString label = drawLabels ? featureLabel(feat) : QString();
+                if (!label.isEmpty()) {
                     QFont f = p.font();
                     // 使用 setPixelSize 避免不同系统 pt/dpi 换算出差异。
                     const int fontPixels = std::max(
@@ -188,13 +332,19 @@ QImage renderMvtTileToImage(const format::MvtTile& tile, int tileSize, double la
                     }
                     if (!overlaps) {
                         placedLabels.append(padded);
-                        // 先描白色光晕再填充深色文字，提高复杂底图上的可读性。
+                        // 先用路径画白色光晕，再用 drawText 保留字体 hinting 绘制清晰深色文字。
+                        const QPointF baseline(box.left(), box.top() + fm.ascent());
                         QPainterPath textPath;
-                        textPath.addText(QPointF(box.left(), box.top() + fm.ascent()), f, label);
-                        p.setPen(QPen(QColor(255, 255, 255, 215),
-                                      std::max(1.0, 1.6 * pixelScale * textScale)));
-                        p.setBrush(QColor(58, 72, 92));
+                        textPath.addText(baseline, f, label);
+                        QPen haloPen(QColor(255, 255, 255, 240),
+                                     std::max(1.5, 2.0 * pixelScale * textScale),
+                                     Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+                        p.setPen(haloPen);
+                        p.setBrush(Qt::NoBrush);
                         p.drawPath(textPath);
+                        p.setPen(QColor(26, 36, 52));
+                        p.setBrush(Qt::NoBrush);
+                        p.drawText(baseline, label);
                     }
                 }
             }
@@ -225,6 +375,12 @@ QString XYZTileSource::presetUrl(BaseMapPreset preset)
             "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}");
     case BaseMapPreset::MapLibreVector:
         return QStringLiteral("https://demotiles.maplibre.org/tiles/{z}/{x}/{y}.pbf");
+    case BaseMapPreset::OsmVector:
+        return QStringLiteral("https://vector.openstreetmap.org/shortbread_v1/{z}/{x}/{y}.mvt");
+    case BaseMapPreset::MapTilerVector:
+        return QStringLiteral("https://api.maptiler.com/tiles/v3/{z}/{x}/{y}.pbf?key={key}");
+    case BaseMapPreset::MapTilerV4Vector:
+        return QStringLiteral("https://api.maptiler.com/tiles/v4/{z}/{x}/{y}?key={key}");
     case BaseMapPreset::CartoVoyager:
         return QStringLiteral("https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png");
     case BaseMapPreset::OfflineGrid:
@@ -237,19 +393,191 @@ QString XYZTileSource::presetUrl(BaseMapPreset preset)
 
 void XYZTileSource::setUrlTemplate(const QString& urlTemplate)
 {
+    cancelStyleFetch();
     urlTemplate_ = urlTemplate;
     preset_ = BaseMapPreset::OpenStreetMap;
+    styleUrlTemplate_.clear();
+    loadedStyleUrl_.clear();
+    style_.reset();
     setOfflineMode(urlTemplate_.isEmpty());
     resetCacheForSourceChange();
     emit sourceChanged();
 }
 
+void XYZTileSource::setApiKey(const QString& apiKey)
+{
+    if (apiKey_ == apiKey) {
+        return;
+    }
+    cancelStyleFetch();
+    apiKey_ = apiKey;
+    loadedStyleUrl_.clear();
+    style_.reset();
+    resetCacheForSourceChange();
+    fetchStyleIfNeeded();
+    emit sourceChanged();
+}
+
+void XYZTileSource::setStyle(const std::shared_ptr<const style::MapboxStyle>& style)
+{
+    // 手动设置样式时取消在途远程样式请求并清除旧模板，防止离线恢复后覆盖手动样式。
+    cancelStyleFetch();
+    styleUrlTemplate_.clear();
+    style_ = style;
+    loadedStyleUrl_.clear();
+    if (isVectorTileSource()) {
+        resetCacheForSourceChange();
+    }
+    emit renderOptionsChanged();
+}
+
+bool XYZTileSource::setStyleJson(const QByteArray& json, QString* error)
+{
+    auto parsed = style::MapboxStyle::fromJson(json, error);
+    if (!parsed) {
+        return false;
+    }
+    setStyle(parsed);
+    return true;
+}
+
+void XYZTileSource::setStyleUrl(const QString& styleUrlTemplate)
+{
+    if (styleUrlTemplate_ == styleUrlTemplate && !styleUrlTemplate_.isEmpty()) {
+        return;
+    }
+    cancelStyleFetch();
+    styleUrlTemplate_ = styleUrlTemplate;
+    loadedStyleUrl_.clear();
+    style_.reset();
+    if (isVectorTileSource()) {
+        resetCacheForSourceChange();
+    }
+    if (styleUrlTemplate_.isEmpty()) {
+        emit renderOptionsChanged();
+        return;
+    }
+    fetchStyleIfNeeded();
+    emit renderOptionsChanged();
+}
+
+void XYZTileSource::cancelStyleFetch()
+{
+    ++styleGeneration_;
+    if (styleReply_) {
+        QNetworkReply* reply = styleReply_.data();
+        styleReply_.clear();
+        reply->abort();
+    }
+}
+
+QString XYZTileSource::styleCachePath(const QString& resolvedUrl) const
+{
+    if (!diskCacheEnabled_ || resolvedUrl.isEmpty()) {
+        return QString();
+    }
+    const QString dir = cacheDirectory();
+    if (dir.isEmpty()) {
+        return QString();
+    }
+    // 使用完整解析 URL 的哈希作为缓存键，避免不同样式/API Key 互相污染或明文落盘凭据。
+    const QByteArray hash =
+        QCryptographicHash::hash(resolvedUrl.toUtf8(), QCryptographicHash::Sha1).toHex().left(16);
+    return QDir(dir).filePath(
+        QStringLiteral("%1_%2.style.json").arg(sourceId(), QString::fromLatin1(hash)));
+}
+
+void XYZTileSource::fetchStyleIfNeeded()
+{
+    if (styleUrlTemplate_.isEmpty()) {
+        return;
+    }
+    if (styleUrlTemplate_.contains(QStringLiteral("{key}")) && apiKey_.isEmpty()) {
+        return;
+    }
+    QString resolved = styleUrlTemplate_;
+    if (!apiKey_.isEmpty()) {
+        resolved.replace(QStringLiteral("{key}"), apiKey_);
+    }
+    if (loadedStyleUrl_ == resolved && style_) {
+        return;
+    }
+    const QString cachePath = styleCachePath(resolved);
+    if (!cachePath.isEmpty() && !style_ && QFileInfo::exists(cachePath)) {
+        if (auto cached = style::MapboxStyle::fromFile(cachePath)) {
+            style_ = cached;
+            // 仅从磁盘预热时保持 loadedStyleUrl_ 为空，恢复联网后仍可拉取最新远程样式。
+            if (isVectorTileSource()) {
+                resetCacheForSourceChange();
+            }
+            emit renderOptionsChanged();
+        }
+    }
+    if (offlineMode_) {
+        return;
+    }
+    cancelStyleFetch();
+    const uint64_t reqGen = styleGeneration_;
+    QNetworkRequest req{QUrl(resolved)};
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("MapLiteQt/0.1"));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    req.setTransferTimeout(8000);
+#endif
+    QPointer<XYZTileSource> self(this);
+    QNetworkReply* reply = nam_->get(req);
+    styleReply_ = reply;
+    connect(reply, &QNetworkReply::finished, this,
+            [self, reply, resolved, cachePath, reqGen]() {
+                reply->deleteLater();
+                if (!self) {
+                    return;
+                }
+                if (self->styleGeneration_ != reqGen) {
+                    return;
+                }
+                self->styleReply_.clear();
+                if (reply->error() != QNetworkReply::NoError) {
+                    return;
+                }
+                const QByteArray data = reply->readAll();
+                auto parsed = style::MapboxStyle::fromJson(data);
+                if (!parsed) {
+                    return;
+                }
+                if (!cachePath.isEmpty()) {
+                    QDir().mkpath(QFileInfo(cachePath).absolutePath());
+                    QSaveFile f(cachePath);
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        f.write(data);
+                        f.commit();
+                    }
+                }
+                self->style_ = parsed;
+                self->loadedStyleUrl_ = resolved;
+                if (self->isVectorTileSource()) {
+                    self->resetCacheForSourceChange();
+                }
+                emit self->renderOptionsChanged();
+            });
+}
+
 void XYZTileSource::setPreset(BaseMapPreset preset)
 {
+    cancelStyleFetch();
     preset_ = preset;
     urlTemplate_ = presetUrl(preset);
+    style_.reset();
+    loadedStyleUrl_.clear();
+    if (preset == BaseMapPreset::MapTilerV4Vector) {
+        styleUrlTemplate_ = QStringLiteral("https://api.maptiler.com/maps/base-v4/style.json?key={key}");
+    } else {
+        styleUrlTemplate_.clear();
+    }
     setOfflineMode(preset == BaseMapPreset::OfflineGrid);
     resetCacheForSourceChange();
+    fetchStyleIfNeeded();
     emit sourceChanged();
 }
 
@@ -320,9 +648,25 @@ QVector<TileLabel> XYZTileSource::labelsForTile(const TileCoord& coord) const
 
 bool XYZTileSource::isVectorTileSource() const
 {
-    return preset_ == BaseMapPreset::MapLibreVector
-        || urlTemplate_.endsWith(QStringLiteral(".pbf"), Qt::CaseInsensitive)
-        || urlTemplate_.endsWith(QStringLiteral(".mvt"), Qt::CaseInsensitive);
+    if (preset_ == BaseMapPreset::MapLibreVector
+        || preset_ == BaseMapPreset::OsmVector
+        || preset_ == BaseMapPreset::MapTilerVector
+        || preset_ == BaseMapPreset::MapTilerV4Vector) {
+        return true;
+    }
+    const int queryPos = urlTemplate_.indexOf(QLatin1Char('?'));
+    const int fragPos = urlTemplate_.indexOf(QLatin1Char('#'));
+    int endPos = urlTemplate_.size();
+    if (queryPos >= 0 && queryPos < endPos) {
+        endPos = queryPos;
+    }
+    if (fragPos >= 0 && fragPos < endPos) {
+        endPos = fragPos;
+    }
+    const QString path = urlTemplate_.left(endPos);
+    return path.endsWith(QStringLiteral(".pbf"), Qt::CaseInsensitive)
+        || path.endsWith(QStringLiteral(".mvt"), Qt::CaseInsensitive)
+        || path.contains(QStringLiteral("/tiles/v4/"), Qt::CaseInsensitive);
 }
 
 QString XYZTileSource::urlForCoord(const TileCoord& coord) const
@@ -337,12 +681,17 @@ QString XYZTileSource::urlForCoord(const TileCoord& coord) const
     } else if (url.contains(QStringLiteral("{r}"))) {
         url.replace(QStringLiteral("{r}"), QStringLiteral("1x"));
     }
+    if (!apiKey_.isEmpty() && url.contains(QStringLiteral("{key}"))) {
+        url.replace(QStringLiteral("{key}"), apiKey_);
+    }
     return expandTileUrl(url, coord);
 }
 
 void XYZTileSource::storeLabels(const TileCoord& coord, const format::MvtTile& tile)
 {
-    const QVector<TileLabel> labels = extractMvtLabels(tile);
+    const QVector<TileLabel> labels = style_
+        ? convertStyledLabels(style_->extractLabels(tile, coord.z))
+        : extractMvtLabels(tile);
     const QString key = cacheKey(coord);
     if (labels.isEmpty()) {
         tileLabels_.remove(key);
@@ -362,6 +711,7 @@ void XYZTileSource::resetCacheForSourceChange()
     memoryCache_.clear();
     tileLabels_.clear();
     inflight_.clear();
+    decoding_.clear();
     pendingQueue_.clear();
     pendingKeys_.clear();
     pendingDiskQueue_.clear();
@@ -377,6 +727,9 @@ void XYZTileSource::setOfflineMode(bool offline)
         return;
     }
     offlineMode_ = offline;
+    if (!offlineMode_) {
+        fetchStyleIfNeeded();
+    }
     emit offlineModeChanged(offlineMode_);
 }
 
@@ -440,6 +793,12 @@ QString XYZTileSource::sourceId() const
         id = QStringLiteral("arcgis_street");
     } else if (urlTemplate_ == presetUrl(BaseMapPreset::MapLibreVector)) {
         id = QStringLiteral("maplibre_vector");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::OsmVector)) {
+        id = QStringLiteral("osm_shortbread_vector");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::MapTilerVector)) {
+        id = QStringLiteral("maptiler_vector");
+    } else if (urlTemplate_ == presetUrl(BaseMapPreset::MapTilerV4Vector)) {
+        id = QStringLiteral("maptiler_v4_vector");
     } else if (urlTemplate_ == presetUrl(BaseMapPreset::CartoVoyager)) {
         id = QStringLiteral("carto_voyager");
     } else {
@@ -522,8 +881,13 @@ QImage XYZTileSource::loadFromDisk(const TileCoord& coord)
             const format::MvtTile tile = codec.readTile(raw);
             if (!tile.layers.isEmpty()) {
                 storeLabels(coord, tile);
+                if (style_) {
+                    return style_->renderTile(tile, coord.z, tilePixelSize(), labelScale_,
+                                              !screenSpaceLabelsEnabled_);
+                }
                 return renderMvtTileToImage(tile, tilePixelSize(), labelScale_,
-                                            !screenSpaceLabelsEnabled_);
+                                            !screenSpaceLabelsEnabled_,
+                                            preset_ == BaseMapPreset::MapTilerV4Vector);
             }
         }
         // 兼容历史版本缓存的已渲染 PNG。
@@ -565,7 +929,8 @@ QImage XYZTileSource::getTile(const TileCoord& coord)
         return disk;
     }
 
-    if (offlineMode_ || preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()) {
+    if (offlineMode_ || preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()
+        || (apiKey_.isEmpty() && urlTemplate_.contains(QStringLiteral("{key}")))) {
         QImage fallback = makeFallback(coord);
         memoryCache_.insert(key, new QImage(fallback));
         return fallback;
@@ -635,14 +1000,87 @@ void XYZTileSource::scheduleDiskLoad()
     QTimer::singleShot(0, this, &XYZTileSource::processNextDiskTile);
 }
 
+void XYZTileSource::dispatchVectorDecode(const TileCoord& coord, const QString& key,
+                                         const QByteArray& rawData, bool saveRawToDisk)
+{
+    const uint64_t gen = generation_;
+    const int pixelSize = tilePixelSize();
+    const double lscale = labelScale_;
+    const bool useBaseV4 = (preset_ == BaseMapPreset::MapTilerV4Vector);
+    const std::shared_ptr<const style::MapboxStyle> style = style_;
+    decoding_.insert(key);
+    QPointer<XYZTileSource> self(this);
+
+    QThreadPool::globalInstance()->start([self, coord, key, rawData, saveRawToDisk,
+                                          gen, pixelSize, lscale, useBaseV4, style]() {
+        format::MvtFormat codec;
+        const format::MvtTile tile = codec.readTile(rawData);
+        const bool ok = !tile.layers.isEmpty();
+        QVector<TileLabel> labels;
+        QImage image;
+        if (ok) {
+            if (style) {
+                labels = convertStyledLabels(style->extractLabels(tile, coord.z));
+                image = style->renderTile(tile, coord.z, pixelSize, lscale, false);
+            } else {
+                labels = extractMvtLabels(tile);
+                // 后台线程仅绘制几何（drawLabels=false），避免跨线程调用 QFont/CoreText。
+                image = renderMvtTileToImage(tile, pixelSize, lscale, false, useBaseV4);
+            }
+        }
+        if (!self) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, coord, key, rawData, saveRawToDisk, gen, ok, labels, image]() {
+                if (!self || self->generation_ != gen) {
+                    return;
+                }
+                self->decoding_.remove(key);
+                if (!ok) {
+                    self->recentFailures_.insert(key);
+                    emit self->tileFailed(coord, QStringLiteral("mvt decode failed"));
+                    self->drainPendingQueue();
+                    return;
+                }
+                if (saveRawToDisk) {
+                    self->saveToDisk(coord, rawData);
+                }
+                if (labels.isEmpty()) {
+                    self->tileLabels_.remove(key);
+                } else {
+                    if (self->tileLabels_.size() > 1024 && !self->tileLabels_.contains(key)) {
+                        self->tileLabels_.clear();
+                    }
+                    self->tileLabels_.insert(key, labels);
+                }
+                self->memoryCache_.insert(key, new QImage(image));
+                emit self->tileReady(coord, image);
+                self->drainPendingQueue();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
 void XYZTileSource::processNextDiskTile()
 {
     diskTimerScheduled_ = false;
     while (!pendingDiskQueue_.isEmpty()) {
         const PendingRequest req = pendingDiskQueue_.takeFirst();
         pendingDiskKeys_.remove(req.key);
-        if (memoryCache_.contains(req.key)) {
+        if (memoryCache_.contains(req.key) || decoding_.contains(req.key)) {
             continue;
+        }
+        if (isVectorTileSource() && screenSpaceLabelsEnabled_ && ensureCacheOpen()) {
+            const QByteArray raw = mbtilesCache_.getRawTile(req.coord);
+            if (!raw.isEmpty()) {
+                dispatchVectorDecode(req.coord, req.key, raw, false);
+                if (!pendingDiskQueue_.isEmpty()) {
+                    scheduleDiskLoad();
+                }
+                return;
+            }
         }
         QImage disk = loadFromDisk(req.coord);
         if (!disk.isNull()) {
@@ -671,15 +1109,17 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
     if (memoryCache_.contains(key)) {
         return;
     }
-    if (offlineMode_ || preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()) {
-        if (preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()) {
+    if (offlineMode_ || preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()
+        || (apiKey_.isEmpty() && urlTemplate_.contains(QStringLiteral("{key}")))) {
+        if (preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()
+            || (apiKey_.isEmpty() && urlTemplate_.contains(QStringLiteral("{key}")))) {
             const QImage fallback = makeFallback(coord);
             memoryCache_.insert(key, new QImage(fallback));
             emit tileReady(coord, fallback);
         }
         return;
     }
-    if (inflight_.contains(key) || recentFailures_.contains(key)) {
+    if (inflight_.contains(key) || decoding_.contains(key) || recentFailures_.contains(key)) {
         return;
     }
     const double effectivePriority = (focusZ_ >= 0) ? computePriority(coord) : priority;
@@ -809,6 +1249,11 @@ void XYZTileSource::onNetworkFinished()
 
     QImage image;
     if (isVectorTile) {
+        if (screenSpaceLabelsEnabled_) {
+            dispatchVectorDecode(coord, key, rawData, true);
+            drainPendingQueue();
+            return;
+        }
         format::MvtFormat codec;
         const format::MvtTile tile = codec.readTile(rawData);
         if (tile.layers.isEmpty()) {
@@ -818,8 +1263,10 @@ void XYZTileSource::onNetworkFinished()
             return;
         }
         storeLabels(coord, tile);
-        image = renderMvtTileToImage(tile, tilePixelSize(), labelScale_,
-                                     !screenSpaceLabelsEnabled_);
+        image = style_
+            ? style_->renderTile(tile, coord.z, tilePixelSize(), labelScale_, true)
+            : renderMvtTileToImage(tile, tilePixelSize(), labelScale_, true,
+                                   preset_ == BaseMapPreset::MapTilerV4Vector);
         // 磁盘缓存保存原始 PBF，切换 DPR 时可重新光栅化。
         saveToDisk(coord, rawData);
     } else {

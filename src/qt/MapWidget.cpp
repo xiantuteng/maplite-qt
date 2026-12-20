@@ -307,7 +307,10 @@ double MapWidget::tileZoomBiasForSource() const
     const source::BaseMapPreset preset = baseMap_->preset();
     // 矢量源与离线占位网格不做缩放偏移；栅格底图按显示倍率取 log2 层级。
     if (preset == source::BaseMapPreset::OfflineGrid
-        || preset == source::BaseMapPreset::MapLibreVector) {
+        || preset == source::BaseMapPreset::MapLibreVector
+        || preset == source::BaseMapPreset::OsmVector
+        || preset == source::BaseMapPreset::MapTilerVector
+        || preset == source::BaseMapPreset::MapTilerV4Vector) {
         return 0.0;
     }
     const double user = userDisplayScale();
@@ -356,33 +359,71 @@ void MapWidget::drawScreenLabels()
                   if (a.zoom != b.zoom) {
                       return a.zoom > b.zoom;
                   }
-                  return a.priority < b.priority;
+                  if (a.hasCustomStyle != b.hasCustomStyle) {
+                      return a.hasCustomStyle;
+                  }
+                  if (a.layerOrder != b.layerOrder) {
+                      return a.layerOrder > b.layerOrder;
+                  }
+                  if (a.sortKey != b.sortKey) {
+                      return a.sortKey < b.sortKey;
+                  }
+                  if (a.priority != b.priority) {
+                      return a.priority < b.priority;
+                  }
+                  return a.text < b.text;
               });
 
+    const double labelScale = effectiveLabelScale();
+    const int baseFontPixels = std::max(
+        10, static_cast<int>(std::lround(13.0 * labelScale)));
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatio());
+    if (labelCacheFontPixels_ != baseFontPixels || !qFuzzyCompare(labelCacheDpr_, dpr)) {
+        labelImageCache_.setMaxCost(512);
+        labelImageCache_.clear();
+        labelCacheFontPixels_ = baseFontPixels;
+        labelCacheDpr_ = dpr;
+    }
+
     QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setRenderHint(QPainter::TextAntialiasing, true);
-    QFont f = p.font();
-    const int fontPixels = std::max(
-        8, static_cast<int>(std::lround(12.0 * effectiveLabelScale())));
-    f.setPixelSize(fontPixels);
-    p.setFont(f);
-    const QFontMetricsF fm(f);
-    const double halo = std::max(1.0, effectiveLabelScale() * 1.5);
+    QFont baseFont = p.font();
+
     QVector<QRectF> occupied;
-    occupied.reserve(128);
+    occupied.reserve(160);
     int drawn = 0;
-    for (const auto& label : labels) {
-        if (drawn >= 200) {
-            break;
-        }
+    const int maxChecked = std::min(static_cast<int>(labels.size()), 600);
+    for (int i = 0; i < maxChecked && drawn < 160; ++i) {
+        const auto& label = labels.at(i);
         if (label.text.isEmpty()) {
             continue;
         }
-        const QRectF tb = fm.boundingRect(label.text);
-        // 标签放在点的右上方。
-        const QPointF origin(label.pos.x() + 4.0, label.pos.y() - 4.0 - tb.height());
-        const QRectF box(origin.x() - 2.0, origin.y() - 2.0, tb.width() + 4.0, tb.height() + 4.0);
+        const int fontPixels = label.hasCustomStyle
+            ? std::max(9, static_cast<int>(std::lround(label.fontSize * labelScale)))
+            : baseFontPixels;
+        const int fontWeight = label.hasCustomStyle ? label.fontWeight : static_cast<int>(QFont::Medium);
+        const QColor textColor = label.hasCustomStyle ? label.textColor : QColor(26, 36, 52);
+        const QColor haloColor = label.hasCustomStyle ? label.haloColor : QColor(255, 255, 255, 245);
+        const double halo = label.hasCustomStyle
+            ? std::max(0.0, label.haloWidth * labelScale * 2.0)
+            : std::max(2.0, labelScale * 2.2);
+        const int pad = (halo > 0.1 && haloColor.alpha() > 0)
+            ? static_cast<int>(std::ceil(halo)) + 1
+            : 1;
+
+        QFont f = baseFont;
+        f.setPixelSize(fontPixels);
+        f.setWeight(static_cast<QFont::Weight>(fontWeight));
+        const QFontMetricsF fm(f);
+        const double lineH = fm.height();
+        const double ascent = fm.ascent();
+        const double textW = fm.horizontalAdvance(label.text);
+
+        // 带样式的 GL 标签以锚点居中；旧标签维持右上方偏移。
+        const QPointF origin = label.hasCustomStyle
+            ? QPointF(label.pos.x() - textW * 0.5, label.pos.y() - lineH * 0.5)
+            : QPointF(label.pos.x() + 4.0, label.pos.y() - 4.0 - lineH);
+        const QRectF box(origin.x() - pad, origin.y() - pad,
+                         textW + pad * 2.0, lineH + pad * 2.0);
         bool collides = false;
         for (const QRectF& r : occupied) {
             if (r.intersects(box)) {
@@ -394,11 +435,50 @@ void MapWidget::drawScreenLabels()
             continue;
         }
         occupied.append(box);
-        QPainterPath path;
-        path.addText(QPointF(origin.x(), origin.y() + fm.ascent()), f, label.text);
-        p.setPen(QPen(QColor(255, 255, 255, 230), halo));
-        p.setBrush(QColor(46, 60, 80));
-        p.drawPath(path);
+
+        // 缓存键包含文字、字号、字重、文字色、光晕色及光晕宽度，避免复用错误样式位图。
+        const QString cacheKey = label.hasCustomStyle
+            ? QStringLiteral("%1|%2|%3|%4|%5|%6")
+                  .arg(label.text)
+                  .arg(fontPixels)
+                  .arg(fontWeight)
+                  .arg(textColor.rgba(), 0, 16)
+                  .arg(haloColor.rgba(), 0, 16)
+                  .arg(static_cast<int>(std::lround(halo * 10.0)))
+            : label.text;
+        QImage* cached = labelImageCache_.object(cacheKey);
+        if (!cached) {
+            const int imgW = std::max(1, static_cast<int>(std::ceil(textW)) + pad * 2);
+            const int imgH = std::max(1, static_cast<int>(std::ceil(lineH)) + pad * 2);
+            auto* img = new QImage(static_cast<int>(std::ceil(imgW * dpr)),
+                                   static_cast<int>(std::ceil(imgH * dpr)),
+                                   QImage::Format_ARGB32_Premultiplied);
+            img->setDevicePixelRatio(dpr);
+            img->fill(Qt::transparent);
+
+            QPainter lp(img);
+            lp.setRenderHint(QPainter::Antialiasing, true);
+            lp.setRenderHint(QPainter::TextAntialiasing, true);
+            lp.setFont(f);
+            const QPointF baseline(pad, pad + ascent);
+            if (halo > 0.1 && haloColor.alpha() > 0) {
+                QPainterPath path;
+                path.addText(baseline, f, label.text);
+                QPen haloPen(haloColor, halo, Qt::SolidLine,
+                             Qt::RoundCap, Qt::RoundJoin);
+                lp.setPen(haloPen);
+                lp.setBrush(Qt::NoBrush);
+                lp.drawPath(path);
+            }
+            lp.setPen(textColor);
+            lp.setBrush(Qt::NoBrush);
+            lp.drawText(baseline, label.text);
+            lp.end();
+
+            labelImageCache_.insert(cacheKey, img);
+            cached = img;
+        }
+        p.drawImage(QPointF(origin.x() - pad, origin.y() - pad), *cached);
         ++drawn;
     }
     p.end();

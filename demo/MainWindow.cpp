@@ -9,8 +9,10 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <QLabel>
 #include <QListView>
+#include <QSignalBlocker>
 #include <QStatusBar>
 #include <QToolBar>
 #include <QToolTip>
@@ -63,8 +65,15 @@ MainWindow::MainWindow(QWidget* parent)
                            static_cast<int>(maplite::source::BaseMapPreset::ArcGISWorldStreet));
     baseMapCombo_->addItem(QStringLiteral("MapLibre MVT (矢量瓦片)"),
                            static_cast<int>(maplite::source::BaseMapPreset::MapLibreVector));
+    baseMapCombo_->addItem(QStringLiteral("OSM Shortbread (矢量瓦片)"),
+                           static_cast<int>(maplite::source::BaseMapPreset::OsmVector));
+    baseMapCombo_->addItem(QStringLiteral("MapTiler v3 (矢量瓦片)"),
+                           static_cast<int>(maplite::source::BaseMapPreset::MapTilerVector));
+    baseMapCombo_->addItem(QStringLiteral("MapTiler v4 (base-v4)"),
+                           static_cast<int>(maplite::source::BaseMapPreset::MapTilerV4Vector));
     baseMapCombo_->addItem(QStringLiteral("CARTO Voyager"),
                            static_cast<int>(maplite::source::BaseMapPreset::CartoVoyager));
+    baseMapCombo_->addItem(QStringLiteral("Thunderforest Cycle (@2x)"), -1);
     toolbar->addWidget(new QLabel(QStringLiteral(" 底图: "), this));
     toolbar->addWidget(baseMapCombo_);
     connect(baseMapCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
@@ -160,10 +169,38 @@ void MainWindow::onModeToggle()
 void MainWindow::onBaseMapChanged(int index)
 {
     const int preset = baseMapCombo_->itemData(index).toInt();
+    if (preset < 0) {
+        mapWidget_->baseMapSource()->setUrlTemplate(QStringLiteral(
+            "https://api.thunderforest.com/cycle/{z}/{x}/{y}@2x.png?apikey=6e5478c8a4f54c779f85573c0e399391"));
+        return;
+    }
+    const bool isMapTiler =
+        preset == static_cast<int>(maplite::source::BaseMapPreset::MapTilerVector)
+        || preset == static_cast<int>(maplite::source::BaseMapPreset::MapTilerV4Vector);
+    if (isMapTiler) {
+        QString key = mapWidget_->baseMapSource()->apiKey();
+        if (key.isEmpty()) {
+            key = qEnvironmentVariable("MAPLITE_MAPTILER_KEY").trimmed();
+        }
+        if (key.isEmpty()) {
+            bool ok = false;
+            key = QInputDialog::getText(
+                      this, QStringLiteral("MapTiler API Key"),
+                      QStringLiteral("请输入 MapTiler API Key:"),
+                      QLineEdit::Normal, QString(), &ok)
+                      .trimmed();
+            if (!ok || key.isEmpty()) {
+                statusLabel_->setText(QStringLiteral("未提供 MapTiler API Key，将显示占位网格"));
+            }
+        }
+        mapWidget_->baseMapSource()->setApiKey(key);
+    }
     mapWidget_->setBaseMapPreset(preset);
     if (preset == static_cast<int>(maplite::source::BaseMapPreset::MapLibreVector)
         && mapWidget_->zoom() > 5.0) {
         mapWidget_->setZoom(3.5);
+    } else if (preset == static_cast<int>(maplite::source::BaseMapPreset::OsmVector)) {
+        mapWidget_->flyTo(111.76366, 30.15311, 14.0, 0.0);
     }
 }
 

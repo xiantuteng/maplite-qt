@@ -108,6 +108,8 @@ set(MLQT_SOURCES
     src/source/MBTilesTileSource.cpp
     src/reproj/TileReprojector.cpp
     src/format/MvtFormat.cpp
+    src/format/GlyphFormat.cpp
+    src/style/MapboxStyle.cpp
     src/source/VectorTileSource.cpp
     src/source/TerrainSource.cpp
     src/source/ModelLoader.cpp

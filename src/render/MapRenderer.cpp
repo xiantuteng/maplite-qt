@@ -624,6 +624,14 @@ void MapRenderer::collectTileLabels3D(const TileCoord& tc, const Extent& te, con
         sl.text = l.text;
         sl.zoom = tc.z;
         sl.priority = priority;
+        sl.fontSize = l.fontSize;
+        sl.fontWeight = l.fontWeight;
+        sl.textColor = l.textColor;
+        sl.haloColor = l.haloColor;
+        sl.haloWidth = l.haloWidth;
+        sl.layerOrder = l.layerOrder;
+        sl.sortKey = l.sortKey;
+        sl.hasCustomStyle = l.hasCustomStyle;
         screenLabels_.append(sl);
     }
 }
@@ -689,6 +697,25 @@ void MapRenderer::trimGpuCaches()
     };
     trimMeshes(globeMeshCache_, globeMeshCacheCapacity_);
     trimMeshes(terrainMeshCache_, terrainMeshCacheCapacity_);
+    trimMeshes(terrain2DMeshCache_, terrain2DMeshCacheCapacity_);
+    while (terrainOverlayCache_.size() > tileTextureCacheCapacity_) {
+        auto victim = terrainOverlayCache_.end();
+        quint64 oldest = std::numeric_limits<quint64>::max();
+        for (auto it = terrainOverlayCache_.begin(); it != terrainOverlayCache_.end(); ++it) {
+            if (it->lastUsed > frameStartClock_) {
+                continue;
+            }
+            if (it->lastUsed < oldest) {
+                oldest = it->lastUsed;
+                victim = it;
+            }
+        }
+        if (victim == terrainOverlayCache_.end()) {
+            break;
+        }
+        destroyTexture(victim.value());
+        terrainOverlayCache_.erase(victim);
+    }
 }
 
 void MapRenderer::destroyMesh(GpuMesh& mesh)

@@ -73,6 +73,14 @@ public:
         QString text;
         int zoom = 0;
         double priority = 0.0;
+        double fontSize = 13.0;
+        int fontWeight = 500;
+        QColor textColor = QColor(26, 36, 52);
+        QColor haloColor = QColor(255, 255, 255, 245);
+        double haloWidth = 1.5;
+        int layerOrder = 0;
+        double sortKey = 0.0;
+        bool hasCustomStyle = false;
     };
     void setScreenLabelsEnabled(bool enabled) { screenLabelsEnabled_ = enabled; }
     bool screenLabelsEnabled() const { return screenLabelsEnabled_; }

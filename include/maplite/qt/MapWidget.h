@@ -179,6 +179,9 @@ private:
         QImage image;
     };
     QHash<QString, PendingTile> pendingTileTextures_;
+    QCache<QString, QImage> labelImageCache_;
+    int labelCacheFontPixels_ = 0;
+    qreal labelCacheDpr_ = 0.0;
     QPointF lastMouse_;
     bool dragging_ = false;
     bool rotating_ = false;
