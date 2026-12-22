@@ -313,8 +313,10 @@ Coordinate Map::getCoordinateFromPixel(const QPointF& pixel) const
     const double dy = h * 0.5 - pixel.y();
     const double cosR = std::cos(rot);
     const double sinR = std::sin(rot);
-    const double mx = dx * cosR + dy * sinR;
-    const double my = -dx * sinR + dy * cosR;
+    // 与 MapCamera 的 viewMatrix 保持一致：视口坐标经过 R(-rot) 得到世界坐标，
+    // 因此反算坐标时需应用 R(rot)。
+    const double mx = dx * cosR - dy * sinR;
+    const double my = dx * sinR + dy * cosR;
     const Coordinate c = view_->center();
     return Coordinate(c.x + mx * res, c.y + my * res);
 }
@@ -330,8 +332,8 @@ QPointF Map::getPixelFromCoordinate(const Coordinate& coordinate) const
     const double my = (coordinate.y - c.y) / res;
     const double cosR = std::cos(rot);
     const double sinR = std::sin(rot);
-    const double dx = mx * cosR - my * sinR;
-    const double dy = mx * sinR + my * cosR;
+    const double dx = mx * cosR + my * sinR;
+    const double dy = -mx * sinR + my * cosR;
     return QPointF(w * 0.5 + dx, h * 0.5 - dy);
 }
 

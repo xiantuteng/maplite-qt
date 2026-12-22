@@ -21,6 +21,7 @@ private slots:
     void cameraScreenGroundRoundTrip2D();
     void cameraRteHighZoom();
     void cameraScreenToGroundNonZeroZAndHorizon();
+    void mapPixelConversionMatchesCameraWhenRotated();
     void mapWidgetPropertiesAndSlots();
     void mapWidgetTilted2DDragKeepsCameraPlaneStable();
     void mapWidgetTilted2DDragAcrossHorizonDoesNotTeleport();
@@ -118,6 +119,36 @@ void TestCameraAndMapWidget::cameraScreenToGroundNonZeroZAndHorizon()
     QVERIFY(!ok);
     QVERIFY(std::isfinite(sky3d.x));
     QVERIFY(std::isfinite(sky3d.y));
+}
+
+void TestCameraAndMapWidget::mapPixelConversionMatchesCameraWhenRotated()
+{
+    Map map;
+    map.setViewportSize(400, 300);
+    map.view()->setMode(ViewMode::Mode2D);
+    map.view()->setCenter(Coordinate(1000.0, 2000.0));
+    map.view()->setResolution(2.0);
+
+    MapCamera cam;
+    cam.setViewportSize(QSize(400, 300));
+
+    const double rotations[] = {0.0, 0.5, -0.8, 1.2};
+    const QPointF pixels[] = {QPointF(50, 40), QPointF(200, 150), QPointF(360, 260)};
+    for (double rot : rotations) {
+        map.view()->setRotation(rot);
+        cam.updateFromView(*map.view(), 0.0);
+        for (const QPointF& px : pixels) {
+            bool ok = false;
+            const Coordinate fromCamera = cam.screenToGround(px.x(), px.y(), 0.0, &ok);
+            QVERIFY(ok);
+            const Coordinate fromMap = map.getCoordinateFromPixel(px);
+            QVERIFY2(std::hypot(fromMap.x - fromCamera.x, fromMap.y - fromCamera.y) < 1e-2,
+                     "getCoordinateFromPixel 与相机投影不一致");
+            const QPointF back = map.getPixelFromCoordinate(fromMap);
+            QVERIFY(std::abs(back.x() - px.x()) < 1e-6);
+            QVERIFY(std::abs(back.y() - px.y()) < 1e-6);
+        }
+    }
 }
 
 void TestCameraAndMapWidget::mapWidgetPropertiesAndSlots()
