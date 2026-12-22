@@ -1,4 +1,5 @@
 #include "maplite/core/Map.h"
+#include "maplite/core/Projection.h"
 #include "maplite/feature/Feature.h"
 #include "maplite/feature/Style.h"
 #include "maplite/geom/Geometry.h"
@@ -6,6 +7,7 @@
 #include "maplite/qt/QtCompat.h"
 #include "maplite/render/MapCamera.h"
 #include "maplite/render/VectorStyleRenderer.h"
+#include "maplite/source/TerrainSource.h"
 #include "maplite/source/VectorSource.h"
 
 #include <QBuffer>
@@ -138,6 +140,7 @@ private slots:
     void terrainDrapeProjectsWithElevation();
     void terrainDrapePointLinePolygon();
     void terrainDrapePolygonWithHole();
+    void terrainDrapeLargePolygonCoversInterior();
     void worldWrapRepeatsVectorFeatures();
 };
 
@@ -933,6 +936,82 @@ void TestVectorStyleSymbols::worldWrapRepeatsVectorFeatures()
     QVERIFY(map.hasFeatureAtPixel(QPointF(centerX - offset, centerY), 3.0));
     QVERIFY(map.hasFeatureAtPixel(QPointF(centerX + offset, centerY), 3.0));
     QVERIFY(!map.hasFeatureAtPixel(QPointF(centerX - offset / 2, centerY), 3.0));
+}
+
+void TestVectorStyleSymbols::terrainDrapeLargePolygonCoversInterior()
+{
+    source::AsciiGridTerrainSource terrain;
+    QVERIFY(terrain.load(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc")));
+    QVERIFY(terrain.isValid());
+
+    const QSize size(400, 300);
+    const double res = 45.0;
+    const Coordinate center = proj::fromLonLat(116.5, 39.5);
+    QVector<Coordinate> ring;
+    const int n = 120;
+    for (int i = 0; i < n; ++i) {
+        const double a = 2.0 * M_PI * i / n;
+        const double rr = 5000.0 * (1.0 + 0.22 * std::sin(5.0 * a) + 0.06 * std::sin(13.0 * a));
+        ring.append(Coordinate(center.x + rr * std::cos(a), center.y + rr * std::sin(a)));
+    }
+    ring.append(ring.first());
+
+    style::Style style;
+    style.fill = style::Fill{QColor(0, 200, 0, 255)};
+    style.stroke.reset();
+    auto feature = std::make_shared<Feature>(
+        QStringLiteral("large"), std::make_shared<geom::Polygon>(QVector<QVector<Coordinate>>{ring}));
+    feature->setStyle(style);
+
+    Map map;
+    source::VectorSource src;
+    src.addFeature(feature);
+    addVectorLayer(map, src);
+    map.setViewportSize(size.width(), size.height());
+    map.view()->setCenter(center);
+    map.view()->setResolution(res);
+    map.view()->setPitch(55.0);
+    map.view()->setRotation(0.0);
+    render::MapCamera camera;
+    camera.setViewportSize(size);
+    camera.updateFromView(*map.view(), 0.0);
+
+    const double ve = 5.0;
+    auto sampler = [&terrain, ve](const Coordinate& c, double* z) {
+        const Coordinate ll = proj::toLonLat(c);
+        float e = 0.f;
+        if (!terrain.sampleElevation(ll.x, ll.y, e) || !std::isfinite(e)) {
+            return false;
+        }
+        *z = static_cast<double>(e) * ve;
+        return true;
+    };
+    QImage img(size, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    render::VectorStyleRenderer::paint(p, map, camera, sampler);
+    p.end();
+
+    // 高密度网格下整个内部区域必须完整填充（不能因细分预算耗尽而局部空洞）
+    const int greenCount = countPixels(img, img.rect(), [](const QColor& c) {
+        return c.alpha() > 200 && c.green() > 150 && c.red() < 60 && c.blue() < 60;
+    });
+    QVERIFY2(greenCount > 1500, qPrintable(QStringLiteral("green=%1").arg(greenCount)));
+
+    for (int k = 0; k < 8; ++k) {
+        const double a = 2.0 * M_PI * k / 8.0;
+        const QPointF local(3000.0 * std::cos(a), 3000.0 * std::sin(a));
+        const Coordinate c(center.x + local.x(), center.y + local.y());
+        double z = 0.0;
+        sampler(c, &z);
+        QPointF px;
+        QVERIFY(render::VectorStyleRenderer::projectPoint(c, camera.origin(), camera.viewProjection(),
+                                                          size, &px, z));
+        const QColor color = img.pixelColor(qRound(px.x()), qRound(px.y()));
+        QVERIFY2(color.alpha() > 200 && color.green() > 150 && color.red() < 60,
+                 qPrintable(QStringLiteral("dir %1 at (%2,%3) color %4")
+                                .arg(k).arg(px.x()).arg(px.y()).arg(color.name(QColor::HexArgb))));
+    }
 }
 
 QTEST_MAIN(TestVectorStyleSymbols)
