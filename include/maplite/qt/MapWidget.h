@@ -4,6 +4,7 @@
 #include "maplite/core/Types.h"
 #include "maplite/render/MapCamera.h"
 #include "maplite/render/MapRenderer.h"
+#include "maplite/render/VectorStyleRenderer.h"
 #include "maplite/source/XYZTileSource.h"
 
 #include <QCache>
@@ -161,6 +162,8 @@ private:
     void updateTileTextureBudget();
     double tileZoomBiasForSource() const;
     void drawVectorFeatures();
+    render::ElevationSampler makeTerrainDrapeSampler() const;
+    bool pixelToTerrainCoordinate(const QPointF& pixel, Coordinate* out) const;
     bool hasActiveDrawPreview() const;
     void drawScreenLabels();
     void drawScaleLineHud();

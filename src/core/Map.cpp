@@ -305,6 +305,12 @@ std::shared_ptr<Control> Map::controlById(const QString& id) const
 
 Coordinate Map::getCoordinateFromPixel(const QPointF& pixel) const
 {
+    if (pixelCoordinateResolver_) {
+        Coordinate resolved;
+        if (pixelCoordinateResolver_(pixel, &resolved) && resolved.isValid()) {
+            return resolved;
+        }
+    }
     const double w = static_cast<double>(std::max(1, viewportWidth_));
     const double h = static_cast<double>(std::max(1, viewportHeight_));
     const double res = view_->resolution();
@@ -364,7 +370,18 @@ void Map::collectVectorLayers(const std::shared_ptr<layer::BaseLayer>& layer,
 QVector<std::shared_ptr<Feature>> Map::getFeaturesAtPixel(const QPointF& pixel, double tolerancePx) const
 {
     QVector<std::shared_ptr<Feature>> hits;
-    const Coordinate coord = getCoordinateFromPixel(pixel);
+    Coordinate coord = getCoordinateFromPixel(pixel);
+    const proj::Projection projInfo =
+        proj::ProjectionRegistry::instance().get(view_->projectionCode());
+    const Extent projExtent = projInfo.extent();
+    if (projInfo.canWrapX() && projExtent.isValid() && projExtent.width() > 0.0) {
+        const double span = projExtent.width();
+        double rel = std::fmod(coord.x - projExtent.minX, span);
+        if (rel < 0.0) {
+            rel += span;
+        }
+        coord.x = projExtent.minX + rel;
+    }
     const double tol = std::max(0.0, tolerancePx) * view_->resolution();
 
     QVector<layer::VectorLayer*> vectorLayers;

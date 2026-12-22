@@ -322,6 +322,16 @@ HorizonPalette horizonPalette(double pitchDeg)
     return p;
 }
 
+/** Wrap a tile X index into [0, count) so repeated world copies reuse canonical tiles. */
+int wrapTileIndex(int index, int count)
+{
+    if (count <= 0) {
+        return index;
+    }
+    const int m = index % count;
+    return m < 0 ? m + count : m;
+}
+
 } // namespace
 
 MapRenderer::~MapRenderer()
@@ -1962,36 +1972,61 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     const double centerTileX = (mercCenter.x - grid.origin().x) / tileSpan;
     const double centerTileY = (grid.origin().y - mercCenter.y) / tileSpan;
 
+    // Horizontal world wrapping is available for projections that support it when
+    // tiles are drawn directly in the view projection. Virtual tile X indices outside
+    // [0, 2^z) are mapped back to canonical tiles for fetching/caching while being
+    // drawn at their shifted world-copy extents.
+    const int tileCount = (z >= 0 && z < 30) ? (1 << z) : 0;
+    const bool wrapX = !isReprojected && tileCount > 0 && viewProjInfo.canWrapX();
+
     // Cap tile count symmetrically around the center tile (wider when rotated/tilted).
+    // When wrapping in X the range comes from the visible extent and must not be
+    // clamped to a single world width (otherwise repeated copies would be dropped).
     const int maxHalfSpan = tilted ? 8 : 6;
     const int centerXi = static_cast<int>(std::floor(centerTileX));
     const int centerYi = static_cast<int>(std::floor(centerTileY));
-    minX = std::max(minX, centerXi - maxHalfSpan);
-    maxX = std::min(maxX, centerXi + maxHalfSpan);
+    if (!wrapX) {
+        minX = std::max(minX, centerXi - maxHalfSpan);
+        maxX = std::min(maxX, centerXi + maxHalfSpan);
+    }
     minY = std::max(minY, centerYi - maxHalfSpan);
     maxY = std::min(maxY, centerYi + maxHalfSpan);
 
-    if (z >= 0 && z < 30) {
-        const int maxIdx = (1 << z) - 1;
-        minX = std::clamp(minX, 0, maxIdx);
-        maxX = std::clamp(maxX, 0, maxIdx);
+    if (tileCount > 0) {
+        const int maxIdx = tileCount - 1;
+        if (!wrapX) {
+            minX = std::clamp(minX, 0, maxIdx);
+            maxX = std::clamp(maxX, 0, maxIdx);
+        }
         minY = std::clamp(minY, 0, maxIdx);
         maxY = std::clamp(maxY, 0, maxIdx);
     }
 
-    baseMap_->setFocusTile(z, centerTileX, centerTileY);
+    double focusTileX = centerTileX;
+    if (wrapX) {
+        focusTileX = std::fmod(focusTileX, static_cast<double>(tileCount));
+        if (focusTileX < 0.0) {
+            focusTileX += static_cast<double>(tileCount);
+        }
+    }
+    baseMap_->setFocusTile(z, focusTileX, centerTileY);
 
     struct PrioritizedTile {
-        TileCoord coord;
+        TileCoord coord; // canonical tile coord for fetching / cache keys
+        Extent extent;   // possibly shifted world-copy extent used for drawing
         double dist2 = 0.0;
     };
     QVector<PrioritizedTile> tiles;
     tiles.reserve((maxX - minX + 1) * (maxY - minY + 1));
     for (int x = minX; x <= maxX; ++x) {
         for (int y = minY; y <= maxY; ++y) {
+            const int canonicalX = wrapX ? wrapTileIndex(x, tileCount) : x;
+            const TileCoord canonical{z, canonicalX, y};
+            // grid.tileExtent() does not clamp X, so virtual X maps to the shifted copy.
+            const Extent tileExt = grid.tileExtent(TileCoord{z, x, y});
             const double dx = (x + 0.5) - centerTileX;
             const double dy = (y + 0.5) - centerTileY;
-            tiles.append(PrioritizedTile{TileCoord{z, x, y}, dx * dx + dy * dy});
+            tiles.append(PrioritizedTile{canonical, tileExt, dx * dx + dy * dy});
         }
     }
     std::sort(tiles.begin(), tiles.end(),
@@ -2355,9 +2390,9 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         return mesh;
     };
 
-    const auto terrain2DSegs = [&](const TileCoord& tc) -> int {
-        const double tileX = std::ldexp(static_cast<double>(tc.x) + 0.5, z - tc.z);
-        const double tileY = std::ldexp(static_cast<double>(tc.y) + 0.5, z - tc.z);
+    const auto terrain2DSegs = [&](const Extent& te) -> int {
+        const double tileX = (0.5 * (te.minX + te.maxX) - grid.origin().x) / tileSpan;
+        const double tileY = (grid.origin().y - 0.5 * (te.minY + te.maxY)) / tileSpan;
         const double dx = tileX - centerTileX;
         const double dy = tileY - centerTileY;
         const double dist2 = dx * dx + dy * dy;
@@ -2389,7 +2424,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             outCx = dst.x;
             outCy = dst.y;
         }
-        const int segs = terrain2DSegs(tc);
+        const int segs = terrain2DSegs(te);
         const uint64_t localRev = terrain_->localRevision(tc);
         const QString mKey = QStringLiteral("t2d/%1/%2/%3/%4/%5/%6/%7/%8/%9")
                                  .arg(tc.z)
@@ -2533,7 +2568,8 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         gl_->glDrawArrays(GL_TRIANGLES, 0, verts.size() / 8);
     };
 
-    auto drawCachedPreview = [&](const TileCoord& tc, const Extent& te) -> bool {
+    auto drawCachedPreview = [&](const TileCoord& tc, const Extent& te,
+                                 double wrapOffsetX) -> bool {
         if (!tilePreviewEnabled_) {
             return false;
         }
@@ -2581,7 +2617,12 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                         }
                         const TileCoord savedCoord = currentTileCoord;
                         currentTileCoord = cc;
-                        drawQuad(grid.tileExtent(cc), cit->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        Extent childExt = grid.tileExtent(cc);
+                        if (wrapOffsetX != 0.0) {
+                            childExt.minX += wrapOffsetX;
+                            childExt.maxX += wrapOffsetX;
+                        }
+                        drawQuad(childExt, cit->id, 0.f, 0.f, 1.f, 1.f, 1.f);
                         currentTileCoord = savedCoord;
                         ++hitCount;
                     }
@@ -2597,6 +2638,8 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
 
     for (const PrioritizedTile& item : tiles) {
         const TileCoord tc = item.coord;
+        const Extent te = item.extent;
+        const double wrapOffsetX = te.minX - grid.tileExtent(tc).minX;
         currentTileCoord = tc;
         if (useTerrainRelief) {
             terrain_->prefetchTile(tc);
@@ -2649,7 +2692,6 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         } else {
             texIt->lastUsed = ++useClock_;
         }
-        const Extent te = grid.tileExtent(tc);
         if (screenLabelsEnabled_ && baseMap_) {
             collectTileLabels2D(tc, te, mvp, vp, c, item.dist2, viewProj);
         }
@@ -2665,7 +2707,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                 const float alpha = 1.f - inv * inv * inv;
                 if (t < 1.f) {
                     activeTileFades_ = true;
-                    if (!drawCachedPreview(tc, te) && curTex.prevId != 0) {
+                    if (!drawCachedPreview(tc, te, wrapOffsetX) && curTex.prevId != 0) {
                         drawQuad(te, curTex.prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
                     }
                     drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, alpha);
@@ -2687,7 +2729,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         }
 
         // Draw placeholder underneath only if no ancestor preview fully covers the tile.
-        if (!drawCachedPreview(tc, te)) {
+        if (!drawCachedPreview(tc, te, wrapOffsetX)) {
             drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
         }
     }

@@ -51,6 +51,38 @@ QImage renderMap(Map& map, const QSize& size = kSize)
     return img;
 }
 
+QImage renderMapWithSampler(Map& map, const QSize& size, double pitchDeg, double resolution,
+                            const render::ElevationSampler& sampler)
+{
+    map.setViewportSize(size.width(), size.height());
+    map.view()->setCenter(Coordinate(0.0, 0.0));
+    map.view()->setResolution(resolution);
+    map.view()->setPitch(pitchDeg);
+    map.view()->setRotation(0.0);
+    render::MapCamera camera;
+    camera.setViewportSize(size);
+    camera.updateFromView(*map.view(), 0.0);
+    QImage img(size, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    render::VectorStyleRenderer::paint(p, map, camera, sampler);
+    p.end();
+    return img;
+}
+
+QImage renderStyleWithSampler(const style::Style& style, const geom::Geometry& geometry,
+                              const render::ElevationSampler& sampler, const QSize& size = kSize,
+                              double pitchDeg = 45.0, double resolution = 10.0)
+{
+    Map map;
+    source::VectorSource src;
+    auto feature = std::make_shared<Feature>(QStringLiteral("f"), geometry.clone());
+    feature->setStyle(style);
+    src.addFeature(feature);
+    addVectorLayer(map, src);
+    return renderMapWithSampler(map, size, pitchDeg, resolution, sampler);
+}
+
 QImage renderStyle(const style::Style& style, const geom::Geometry& geometry)
 {
     Map map;
@@ -103,6 +135,10 @@ private slots:
     void multiAndCircleGeometryRender();
     void geometryCollectionRender();
     void hitTestExpandsForExplicitSymbol();
+    void terrainDrapeProjectsWithElevation();
+    void terrainDrapePointLinePolygon();
+    void terrainDrapePolygonWithHole();
+    void worldWrapRepeatsVectorFeatures();
 };
 
 void TestVectorStyleSymbols::initTestCase()
@@ -683,6 +719,220 @@ void TestVectorStyleSymbols::hitTestExpandsForExplicitSymbol()
     QVERIFY(map.hasFeatureAtPixel(near, 2.0));
     const QPointF far = map.getPixelFromCoordinate(Coordinate(20.0, 0.0));
     QVERIFY(!map.hasFeatureAtPixel(far, 2.0));
+}
+
+void TestVectorStyleSymbols::terrainDrapeProjectsWithElevation()
+{
+    Map map;
+    map.setViewportSize(200, 200);
+    map.view()->setCenter(Coordinate(0.0, 0.0));
+    map.view()->setResolution(10.0);
+    map.view()->setPitch(45.0);
+    render::MapCamera camera;
+    camera.setViewportSize(QSize(200, 200));
+    camera.updateFromView(*map.view(), 0.0);
+
+    QPointF flat;
+    QPointF raised;
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      camera.viewProjection(), QSize(200, 200),
+                                                      &flat));
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      camera.viewProjection(), QSize(200, 200),
+                                                      &raised, 100.0));
+    QVERIFY(std::abs(flat.x() - 100.0) < 1e-3);
+    QVERIFY(std::abs(flat.y() - 100.0) < 1e-3);
+    QVERIFY(std::hypot(raised.x() - flat.x(), raised.y() - flat.y()) > 5.0);
+
+    // 俯视（无倾角）时 z 不影响屏幕坐标
+    map.view()->setPitch(0.0);
+    camera.updateFromView(*map.view(), 0.0);
+    QPointF orthoFlat;
+    QPointF orthoRaised;
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      camera.viewProjection(), QSize(200, 200),
+                                                      &orthoFlat, 0.0));
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      camera.viewProjection(), QSize(200, 200),
+                                                      &orthoRaised, 500.0));
+    QVERIFY(std::hypot(orthoRaised.x() - orthoFlat.x(), orthoRaised.y() - orthoFlat.y()) < 1e-3);
+}
+
+void TestVectorStyleSymbols::terrainDrapePointLinePolygon()
+{
+    const QSize size(200, 200);
+    const double res = 10.0;
+    const double pitch = 45.0;
+
+    // 点符号：按高程抬升
+    Map pointMap;
+    source::VectorSource pointSrc;
+    auto pointFeature = std::make_shared<Feature>(QStringLiteral("p"),
+                                                  std::make_shared<geom::Point>(0.0, 0.0));
+    style::Style pointStyle = symbolOnly();
+    style::CircleStyle pc;
+    pc.radius = 5.f;
+    pc.fill = style::Fill{QColor(255, 0, 0, 255)};
+    pointStyle.circle = pc;
+    pointFeature->setStyle(pointStyle);
+    pointSrc.addFeature(pointFeature);
+    addVectorLayer(pointMap, pointSrc);
+    int pointCalls = 0;
+    auto pointSampler = [&](const Coordinate& c, double* z) {
+        Q_UNUSED(c);
+        ++pointCalls;
+        *z = 100.0;
+        return true;
+    };
+    QImage img = renderMapWithSampler(pointMap, size, pitch, res, pointSampler);
+    render::MapCamera cam;
+    cam.setViewportSize(size);
+    cam.updateFromView(*pointMap.view(), 0.0);
+    QPointF flat;
+    QPointF raised;
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      cam.viewProjection(), size, &flat, 0.0));
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      cam.viewProjection(), size, &raised, 100.0));
+    QVERIFY(pointCalls > 0);
+    QVERIFY(std::hypot(raised.x() - flat.x(), raised.y() - flat.y()) > 5.0);
+    QVERIFY(img.pixelColor(qRound(raised.x()), qRound(raised.y())).red() > 200);
+    QCOMPARE(qAlpha(img.pixel(qRound(flat.x()), qRound(flat.y()))), 0);
+
+    // 采样失败时回退平面 z=0
+    auto failSampler = [](const Coordinate&, double*) { return false; };
+    img = renderMapWithSampler(pointMap, size, pitch, res, failSampler);
+    QVERIFY(img.pixelColor(qRound(flat.x()), qRound(flat.y())).red() > 200);
+    QCOMPARE(qAlpha(img.pixel(qRound(raised.x()), qRound(raised.y()))), 0);
+
+    // 线：长线段细分采样并贴地
+    int lineCalls = 0;
+    auto lineSampler = [&](const Coordinate&, double* z) {
+        ++lineCalls;
+        *z = 100.0;
+        return true;
+    };
+    style::Style lineStyle;
+    lineStyle.fill.reset();
+    style::Stroke ls;
+    ls.color = QColor(0, 0, 255, 255);
+    ls.width = 3.0f;
+    ls.lineCap = Qt::FlatCap;
+    lineStyle.stroke = ls;
+    QVector<Coordinate> lineCoords;
+    lineCoords << Coordinate(-400.0, 0.0) << Coordinate(400.0, 0.0);
+    img = renderStyleWithSampler(lineStyle, geom::LineString(lineCoords), lineSampler, size,
+                                 pitch, res);
+    // 单段线长 800，步长 res*8=80 => 应采样 11 个点
+    QVERIFY(lineCalls >= 10);
+    QVERIFY(img.pixelColor(qRound(raised.x()), qRound(raised.y())).blue() > 200);
+    QCOMPARE(qAlpha(img.pixel(qRound(flat.x()), qRound(flat.y()))), 0);
+
+    // 面：内部地形起伏由贴地三角网跟随（边界保持 z=0）
+    auto bumpSampler = [](const Coordinate& c, double* z) {
+        *z = (std::abs(c.y) < 30.0 && std::abs(c.x) < 200.0) ? 200.0 : 0.0;
+        return true;
+    };
+    style::Style polyStyle;
+    polyStyle.fill = style::Fill{QColor(0, 180, 0, 255)};
+    polyStyle.stroke.reset();
+    QVector<Coordinate> ring;
+    ring << Coordinate(-600.0, -50.0) << Coordinate(600.0, -50.0) << Coordinate(600.0, 50.0)
+         << Coordinate(-600.0, 50.0) << Coordinate(-600.0, -50.0);
+    img = renderStyleWithSampler(polyStyle, geom::Polygon(QVector<QVector<Coordinate>>{ring}),
+                                 bumpSampler, size, pitch, res);
+    QPointF bumpPoint;
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      cam.viewProjection(), size, &bumpPoint, 200.0));
+    QVERIFY(std::hypot(bumpPoint.x() - flat.x(), bumpPoint.y() - flat.y()) > 10.0);
+    const QColor bumpColor = img.pixelColor(qRound(bumpPoint.x()), qRound(bumpPoint.y()));
+    QVERIFY2(bumpColor.green() > 150 && bumpColor.alpha() > 200,
+             qPrintable(QStringLiteral("bump pixel %1").arg(bumpColor.name())));
+}
+
+void TestVectorStyleSymbols::terrainDrapePolygonWithHole()
+{
+    const QSize size(200, 200);
+    QVector<Coordinate> outer;
+    outer << Coordinate(-300.0, -300.0) << Coordinate(300.0, -300.0) << Coordinate(300.0, 300.0)
+          << Coordinate(-300.0, 300.0) << Coordinate(-300.0, -300.0);
+    QVector<Coordinate> hole;
+    hole << Coordinate(-100.0, -100.0) << Coordinate(100.0, -100.0) << Coordinate(100.0, 100.0)
+         << Coordinate(-100.0, 100.0) << Coordinate(-100.0, -100.0);
+    style::Style style;
+    style.fill = style::Fill{QColor(0, 200, 0, 255)};
+    style.stroke.reset();
+    auto sampler = [](const Coordinate&, double* z) {
+        *z = 100.0;
+        return true;
+    };
+    const QImage img = renderStyleWithSampler(style, geom::Polygon(QVector<QVector<Coordinate>>{outer, hole}),
+                                             sampler, size, 45.0, 10.0);
+    Map map;
+    map.setViewportSize(size.width(), size.height());
+    map.view()->setCenter(Coordinate(0.0, 0.0));
+    map.view()->setResolution(10.0);
+    map.view()->setPitch(45.0);
+    render::MapCamera cam;
+    cam.setViewportSize(size);
+    cam.updateFromView(*map.view(), 0.0);
+    QPointF ringPoint;
+    QPointF holePoint;
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(200.0, 0.0), Coordinate(0.0, 0.0),
+                                                      cam.viewProjection(), size, &ringPoint, 100.0));
+    QVERIFY(render::VectorStyleRenderer::projectPoint(Coordinate(0.0, 0.0), Coordinate(0.0, 0.0),
+                                                      cam.viewProjection(), size, &holePoint, 100.0));
+    QVERIFY(img.pixelColor(qRound(ringPoint.x()), qRound(ringPoint.y())).green() > 150);
+    QCOMPARE(qAlpha(img.pixel(qRound(holePoint.x()), qRound(holePoint.y()))), 0);
+}
+
+void TestVectorStyleSymbols::worldWrapRepeatsVectorFeatures()
+{
+    const QSize size(900, 100);
+    const double worldWidth = 2.0 * proj::kHalfWorld3857;
+
+    Map map;
+    source::VectorSource src;
+    auto feature = std::make_shared<Feature>(
+        QStringLiteral("f"), std::make_shared<geom::Point>(0.0, 0.0));
+    style::Style s = symbolOnly();
+    style::CircleStyle c;
+    c.radius = 5.0f;
+    c.fill = style::Fill{QColor(255, 0, 0, 255)};
+    s.circle = c;
+    feature->setStyle(s);
+    src.addFeature(feature);
+    addVectorLayer(map, src);
+
+    map.setViewportSize(size.width(), size.height());
+    map.view()->setCenter(Coordinate(0.0, 0.0));
+    map.view()->setResolution(worldWidth / 100.0);
+    map.view()->setPitch(0.0);
+    map.view()->setRotation(0.0);
+    render::MapCamera camera;
+    camera.setViewportSize(size);
+    camera.updateFromView(*map.view());
+    QImage img(size, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    render::VectorStyleRenderer::paint(p, map, camera);
+    p.end();
+
+    // minZoom=0 时 zoom 0 对应世界宽度 256 像素；相邻副本水平偏移 256 像素。
+    const double worldPixelWidth = worldWidth / map.view()->resolution();
+    const int centerX = 450;
+    const int centerY = 50;
+    const int offset = static_cast<int>(std::lround(worldPixelWidth));
+    for (int x : {centerX - offset, centerX, centerX + offset}) {
+        const QColor px = img.pixelColor(x, centerY);
+        QVERIFY2(px.red() > 200 && px.green() < 60 && px.blue() < 60,
+                 qPrintable(QStringLiteral("x=%1 color %2").arg(x).arg(px.name())));
+    }
+
+    // 循环命中也应命中重复世界副本上的要素。
+    QVERIFY(map.hasFeatureAtPixel(QPointF(centerX - offset, centerY), 3.0));
+    QVERIFY(map.hasFeatureAtPixel(QPointF(centerX + offset, centerY), 3.0));
+    QVERIFY(!map.hasFeatureAtPixel(QPointF(centerX - offset / 2, centerY), 3.0));
 }
 
 QTEST_MAIN(TestVectorStyleSymbols)

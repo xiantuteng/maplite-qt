@@ -15,6 +15,8 @@
 #include <QFileInfo>
 #include <QSignalSpy>
 #include <QtTest>
+#include <algorithm>
+#include <cmath>
 
 using namespace maplite;
 using namespace maplite::qt;
@@ -28,6 +30,7 @@ private slots:
     void verifyMapWidgetDemoWorkflow();
     void verifyBrowsingCachesStayBounded();
     void verifyReprojectionSwitch();
+    void verifyGlobalWorldWrapsHorizontally();
 };
 
 void TestFunctionalVerification::initTestCase()
@@ -152,6 +155,50 @@ void TestFunctionalVerification::verifyReprojectionSwitch()
     const QImage src(256, 256, QImage::Format_ARGB32);
     const QImage out = engine.reproject(req, [&](const TileCoord&) { return src; });
     QCOMPARE(out.width(), 256);
+}
+
+void TestFunctionalVerification::verifyGlobalWorldWrapsHorizontally()
+{
+    MapWidget w;
+    w.resize(800, 300);
+    w.setBaseMapPreset(static_cast<int>(source::BaseMapPreset::OfflineGrid));
+    w.setViewMode(ViewMode::Mode2D);
+    w.setPitchDeg(0.0);
+    w.setCenterLon(0.0);
+    w.setCenterLat(0.0);
+    w.setZoom(0.0); // 世界宽度为 256 逻辑像素，横向可容纳多个世界副本
+    w.renderer()->setTileFadeDurationMs(0);
+    w.show();
+    QTest::qWait(80);
+    if (!w.renderer()->isReady()) {
+        QSKIP("OpenGL context unavailable in this environment");
+    }
+    w.repaint();
+    QTest::qWait(20);
+    const QImage fb = w.grabFramebuffer();
+    QVERIFY(!fb.isNull());
+    const double dpr = static_cast<double>(fb.width()) / 800.0;
+    const auto sample = [&](int logicalX, int logicalY) {
+        const int x = std::clamp(static_cast<int>(std::lround(logicalX * dpr)), 0, fb.width() - 1);
+        const int y = std::clamp(static_cast<int>(std::lround(logicalY * dpr)), 0, fb.height() - 1);
+        return fb.pixelColor(x, y);
+    };
+    // 世界中心位于屏幕 (400,150)，世界宽度 256px => 相邻副本中心偏移 256px。
+    const int y = 190;
+    const QColor centerPx = sample(400 + 40, y);
+    const QColor leftPx = sample(400 + 40 - 256, y);
+    const QColor rightPx = sample(400 + 40 + 256, y);
+    QVERIFY2(leftPx.red() < 200 && leftPx.blue() < 230,
+             qPrintable(QStringLiteral("left copy missing, color %1").arg(leftPx.name())));
+    QVERIFY2(rightPx.red() < 200 && rightPx.blue() < 230,
+             qPrintable(QStringLiteral("right copy missing, color %1").arg(rightPx.name())));
+    QVERIFY(std::abs(centerPx.red() - leftPx.red()) <= 8);
+    QVERIFY(std::abs(centerPx.green() - leftPx.green()) <= 8);
+    QVERIFY(std::abs(centerPx.blue() - leftPx.blue()) <= 8);
+    QVERIFY(std::abs(centerPx.red() - rightPx.red()) <= 8);
+    QVERIFY(std::abs(centerPx.green() - rightPx.green()) <= 8);
+    QVERIFY(std::abs(centerPx.blue() - rightPx.blue()) <= 8);
+    w.hide();
 }
 
 QTEST_MAIN(TestFunctionalVerification)

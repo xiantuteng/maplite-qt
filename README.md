@@ -1,6 +1,6 @@
 # MapLiteQt
 
-轻量级纯原生 Qt（Qt 5/6 + OpenGL）二三维一体地图组件，基于 `QOpenGLWidget`，支持 OpenLayers 风格 API、XYZ/离线/矢量瓦片、底图重投影、多种要素符号样式渲染与编辑、绘制橡皮筋预览、地形与 3D 模型。
+轻量级纯原生 Qt（Qt 5/6 + OpenGL）二三维一体地图组件，基于 `QOpenGLWidget`，支持 OpenLayers 风格 API、XYZ/离线/矢量瓦片、底图重投影、多种要素符号样式渲染与编辑、绘制橡皮筋预览、地形贴地矢量与 3D 模型。
 
 仓库地址：[`xiantuteng/maplite-qt`](https://github.com/xiantuteng/maplite-qt)
 
