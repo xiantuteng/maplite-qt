@@ -80,6 +80,7 @@ uniform float uOpacity;
 uniform int uFogEnabled;
 uniform float uFogStartY;
 uniform float uHorizonY;
+uniform float uHorizonStrength;
 uniform vec3 uSkyTop;
 uniform vec3 uSkyBottom;
 void main(){
@@ -93,12 +94,15 @@ void main(){
   else color = tex.rgb * ndl;
   float alpha = uOpacity * (uMode == 0 ? tex.a : 1.0);
   if (uFogEnabled == 1) {
-    // Purely horizontal Amap-style horizon haze line driven by tilt angle.
-    float fogT = smoothstep(uFogStartY, uHorizonY, vScreenY);
+    // Soft Amap-style horizon haze. Low tilt keeps a pale, translucent wash over
+    // the map; steeper tilt widens the band and blends into the sky backdrop.
+    float rawT = smoothstep(uFogStartY, uHorizonY, vScreenY);
+    float fogT = rawT * uHorizonStrength;
     float skyH = smoothstep(0.42, 1.0, clamp(vScreenY, 0.0, 1.0));
     vec3 skyCol = mix(uSkyBottom, uSkyTop, skyH);
     color = mix(color, skyCol, fogT);
-    alpha *= (1.0 - smoothstep(0.90, 1.0, fogT));
+    float skyFade = smoothstep(0.55, 1.0, uHorizonStrength);
+    alpha *= (1.0 - smoothstep(0.55, 1.0, rawT) * skyFade);
   }
   FragColor = vec4(color, alpha);
 }
@@ -300,6 +304,34 @@ GLuint compileShader(QOpenGLFunctions_3_3_Core* gl, GLenum type, const char* src
     gl->glShaderSource(s, 1, &src, nullptr);
     gl->glCompileShader(s);
     return s;
+}
+
+struct HorizonPalette {
+    float reveal = 0.0f;
+    float strength = 0.0f;
+    float topR = 0.0f, topG = 0.0f, topB = 0.0f;
+    float botR = 0.0f, botG = 0.0f, botB = 0.0f;
+};
+
+HorizonPalette horizonPalette(double pitchDeg)
+{
+    HorizonPalette p;
+    const float pitchNorm =
+        static_cast<float>(std::clamp(pitchDeg / 75.0, 0.0, 1.0));
+    // Hold back the blue sky until the view is genuinely tilted; Amap-style
+    // shallow/mid tilt is mostly a very pale mist wash over the map.
+    const float t = std::clamp((pitchNorm - 0.33f) / 0.67f, 0.0f, 1.0f);
+    p.reveal = t * t * (3.0f - 2.0f * t);
+    // Translucent wash at shallow tilt, strengthening smoothly at steep tilt.
+    p.strength = 0.15f + 0.85f * p.reveal;
+    const float r = p.reveal;
+    p.topR = 0.93f + (0.62f - 0.93f) * r;
+    p.topG = 0.96f + (0.76f - 0.96f) * r;
+    p.topB = 0.985f + (0.91f - 0.985f) * r;
+    p.botR = 0.97f + (0.93f - 0.97f) * r;
+    p.botG = 0.985f + (0.96f - 0.985f) * r;
+    p.botB = 0.995f + (0.985f - 0.995f) * r;
+    return p;
 }
 
 } // namespace
@@ -876,7 +908,7 @@ int MapRenderer::visibleZoom(const Map& map) const
     return std::clamp(static_cast<int>(std::lround(map.view()->zoom())), 0, 22);
 }
 
-void MapRenderer::drawSky(const MapCamera& camera, bool spaceBackdrop)
+void MapRenderer::drawSky(const MapCamera& camera, bool spaceBackdrop, double pitchDeg)
 {
     Q_UNUSED(camera);
     gl_->glDisable(GL_DEPTH_TEST);
@@ -885,9 +917,13 @@ void MapRenderer::drawSky(const MapCamera& camera, bool spaceBackdrop)
         gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uTop"), 0.01f, 0.02f, 0.05f);
         gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uBottom"), 0.03f, 0.06f, 0.13f);
     } else {
-        // Amap-style soft atmospheric sky gradient blending into pale misty horizon.
-        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uTop"), 0.56f, 0.71f, 0.89f);
-        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uBottom"), 0.91f, 0.95f, 0.99f);
+        // Amap-style soft atmospheric sky gradient: pale mist at shallow tilt,
+        // gradually turning pale blue as the view tilts toward the horizon.
+        const HorizonPalette pal = horizonPalette(pitchDeg);
+        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uTop"),
+                         pal.topR, pal.topG, pal.topB);
+        gl_->glUniform3f(gl_->glGetUniformLocation(progSky_, "uBottom"),
+                         pal.botR, pal.botG, pal.botB);
     }
     gl_->glBindVertexArray(skyVao_);
     gl_->glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -2015,16 +2051,26 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     const GLint locOpacity = gl_->glGetUniformLocation(progTerrain_, "uOpacity");
     gl_->glUniform1f(locOpacity, 1.f);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uTex"), 0);
-    // Straight horizontal horizon line height driven directly by the tilt angle.
+    // Straight horizontal horizon haze driven by tilt angle. Keep it hidden at
+    // shallow tilts and reveal both strength and band height smoothly as pitch
+    // grows, so a small tilt stays map-only and the blue horizon expands gradually.
     const float pitchNorm = static_cast<float>(std::clamp(pitchDeg / 75.0, 0.0, 1.0));
+    const HorizonPalette pal = horizonPalette(pitchDeg);
     const float horizonY = 1.0f - 0.16f * pitchNorm;
-    const float fogStartY = horizonY - (0.12f + 0.20f * pitchNorm);
+    const float fogBand = (0.12f + 0.20f * pitchNorm) * pal.reveal;
+    const float fogStartY = horizonY - fogBand;
+    const bool fogEnabled = tilted && fogBand > 1e-3f;
 
-    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uFogEnabled"), tilted ? 1 : 0);
+    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uFogEnabled"),
+                     fogEnabled ? 1 : 0);
     gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uFogStartY"), fogStartY);
     gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uHorizonY"), horizonY);
-    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyTop"), 0.56f, 0.71f, 0.89f);
-    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyBottom"), 0.91f, 0.95f, 0.99f);
+    gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uHorizonStrength"),
+                     pal.strength);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyTop"),
+                     pal.topR, pal.topG, pal.topB);
+    gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uSkyBottom"),
+                     pal.botR, pal.botG, pal.botB);
 
     const auto buildTerrain2DMesh = [&](const TileCoord& tc, const Extent& te,
                                         double cx, double cy, int segs) -> GpuMesh {
@@ -2938,7 +2984,7 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
     gl_->glEnable(GL_BLEND);
     gl_->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    drawSky(camera, mode3d);
+    drawSky(camera, mode3d, map.view()->pitch());
 
     if (mode3d) {
         drawGlobe3D(map, camera);

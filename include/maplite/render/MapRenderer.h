@@ -180,7 +180,7 @@ private:
         float pointSize = 10.f;
     };
 
-    void drawSky(const MapCamera& camera, bool spaceBackdrop = false);
+    void drawSky(const MapCamera& camera, bool spaceBackdrop = false, double pitchDeg = 0.0);
     void drawStarField(const QMatrix4x4& vp);
     void drawTiles2D(const Map& map, const MapCamera& camera);
     void drawGlobe3D(const Map& map, const MapCamera& camera);
