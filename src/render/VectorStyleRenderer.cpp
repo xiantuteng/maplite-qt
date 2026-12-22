@@ -15,7 +15,6 @@
 #include <QHash>
 #include <QPainterPath>
 #include <QPen>
-#include <queue>
 #include <QUrl>
 #include <QtMath>
 #include <algorithm>
@@ -232,26 +231,13 @@ QImage iconImageForStyle(const style::IconStyle& icon)
 // Geometry projection helpers
 // ---------------------------------------------------------------------------
 
-double elevationZAt(const Coordinate& c, const VectorStyleRenderContext& ctx)
-{
-    if (!ctx.elevationSampler) {
-        return 0.0;
-    }
-    double z = 0.0;
-    if (ctx.elevationSampler(c, &z) && std::isfinite(z)) {
-        return z;
-    }
-    return 0.0;
-}
-
 bool projectCoord(const Coordinate& c, const VectorStyleRenderContext& ctx, QPointF* out)
 {
     Coordinate shifted = c;
     if (ctx.worldOffsetX != 0.0) {
         shifted.x += ctx.worldOffsetX;
     }
-    return VectorStyleRenderer::projectPoint(shifted, ctx.origin, ctx.mvp, ctx.viewport, out,
-                                             elevationZAt(c, ctx));
+    return VectorStyleRenderer::projectPoint(shifted, ctx.origin, ctx.mvp, ctx.viewport, out);
 }
 
 QPointF projectOrInvalid(const Coordinate& c, const VectorStyleRenderContext& ctx, bool* ok)
@@ -264,47 +250,9 @@ QPointF projectOrInvalid(const Coordinate& c, const VectorStyleRenderContext& ct
     return out;
 }
 
-double effDrapeStep(const VectorStyleRenderContext& ctx)
-{
-    if (ctx.drapeStep > 0.0) {
-        return ctx.drapeStep;
-    }
-    return std::max(1e-9, ctx.resolution * 8.0);
-}
-
-QVector<Coordinate> densifyCoordinates(const QVector<Coordinate>& coords,
-                                       const VectorStyleRenderContext& ctx)
-{
-    if (!ctx.elevationSampler || coords.size() < 2) {
-        return coords;
-    }
-    const double step = effDrapeStep(ctx);
-    QVector<Coordinate> out;
-    out.reserve(coords.size() * 2);
-    for (int i = 0; i + 1 < coords.size(); ++i) {
-        const Coordinate& a = coords.at(i);
-        const Coordinate& b = coords.at(i + 1);
-        out.append(a);
-        const double dx = b.x - a.x;
-        const double dy = b.y - a.y;
-        const double len = std::hypot(dx, dy);
-        if (len > step && std::isfinite(len)) {
-            int n = static_cast<int>(std::ceil(len / step));
-            n = std::clamp(n, 1, 2048);
-            for (int k = 1; k < n; ++k) {
-                const double t = static_cast<double>(k) / static_cast<double>(n);
-                out.append(Coordinate(a.x + dx * t, a.y + dy * t));
-            }
-        }
-    }
-    out.append(coords.last());
-    return out;
-}
-
-QPainterPath buildLinePath(const QVector<Coordinate>& rawCoords, const VectorStyleRenderContext& ctx,
+QPainterPath buildLinePath(const QVector<Coordinate>& coords, const VectorStyleRenderContext& ctx,
                            QVector<QPointF>* contiguousPoints = nullptr)
 {
-    const QVector<Coordinate> coords = densifyCoordinates(rawCoords, ctx);
     QPainterPath path;
     bool penDown = false;
     for (const Coordinate& c : coords) {
@@ -333,10 +281,9 @@ QPainterPath buildLinePath(const QVector<Coordinate>& rawCoords, const VectorSty
     return path;
 }
 
-bool buildRingPolygon(const QVector<Coordinate>& rawRing, const VectorStyleRenderContext& ctx,
+bool buildRingPolygon(const QVector<Coordinate>& ring, const VectorStyleRenderContext& ctx,
                       QPolygonF* out)
 {
-    const QVector<Coordinate> ring = densifyCoordinates(rawRing, ctx);
     out->clear();
     out->reserve(ring.size());
     for (const Coordinate& c : ring) {
@@ -368,21 +315,21 @@ QPainterPath buildPolygonPath(const QVector<QVector<Coordinate>>& rings,
     return path;
 }
 
-QVector<Coordinate> circleRing(const geom::Circle& circle)
+QPainterPath buildCirclePath(const geom::Circle& circle, const VectorStyleRenderContext& ctx)
 {
     const double r = std::abs(circle.radius());
-    QVector<Coordinate> ring;
     if (!(r > 0.0) || !circle.center().isValid()) {
-        return ring;
+        return QPainterPath();
     }
     constexpr int kSegments = 96;
+    QVector<Coordinate> ring;
     ring.reserve(kSegments + 1);
     for (int i = 0; i <= kSegments; ++i) {
         const double a = 2.0 * kPi * static_cast<double>(i) / static_cast<double>(kSegments);
         ring.append(Coordinate(circle.center().x + r * std::cos(a),
                                circle.center().y + r * std::sin(a)));
     }
-    return ring;
+    return buildPolygonPath(QVector<QVector<Coordinate>>{ring}, ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -760,206 +707,13 @@ void paintLineGeometry(QPainter& p, const style::Style& style, const QVector<Coo
     }
 }
 
-void paintDrapedPolygonFill(QPainter& p, const style::Fill& fill,
-                            const QVector<QVector<Coordinate>>& rings,
-                            const VectorStyleRenderContext& ctx)
-{
-    if (rings.isEmpty() || rings.first().size() < 3 || !fillVisible(fill)) {
-        return;
-    }
-    QVector<Coordinate> ring = rings.first();
-    if (ring.size() >= 2 && ring.first().approximatelyEqual(ring.last(), 1e-12)) {
-        ring.removeLast();
-    }
-    if (ring.size() < 3) {
-        return;
-    }
-    if (geom::signedArea(ring) < 0.0) {
-        std::reverse(ring.begin(), ring.end());
-    }
-    geom::Polygon poly(QVector<QVector<Coordinate>>{ring});
-    const QVector<int> tris = poly.triangulate();
-    if (tris.isEmpty()) {
-        return;
-    }
-
-    struct DrapeVert {
-        Coordinate c;
-        double z = 0.0;
-    };
-    struct DrapeTri {
-        DrapeVert v0;
-        DrapeVert v1;
-        DrapeVert v2;
-        double maxEdge = 0.0;
-        bool operator<(const DrapeTri& other) const { return maxEdge < other.maxEdge; }
-    };
-    auto edgeLen = [](const DrapeVert& a, const DrapeVert& b) { return a.c.distance2D(b.c); };
-    auto finishTri = [&](DrapeTri& t) {
-        t.maxEdge = std::max(edgeLen(t.v0, t.v1),
-                             std::max(edgeLen(t.v1, t.v2), edgeLen(t.v2, t.v0)));
-    };
-    auto makeVert = [&](const Coordinate& c) {
-        DrapeVert v;
-        v.c = c;
-        v.z = elevationZAt(c, ctx);
-        return v;
-    };
-
-    QVector<DrapeVert> ringVerts;
-    ringVerts.reserve(ring.size());
-    for (const Coordinate& c : ring) {
-        ringVerts.append(makeVert(c));
-    }
-
-    const Extent ext = poly.extent();
-    const double area = std::max(1e-12, ext.width() * ext.height());
-    constexpr int kMaxTriangles = 6000;
-    const double baseStep = effDrapeStep(ctx);
-    const double step = std::max(baseStep, std::sqrt(2.0 * area / kMaxTriangles));
-
-    std::priority_queue<DrapeTri> queue;
-    for (int i = 0; i + 2 < tris.size(); i += 3) {
-        DrapeTri t;
-        t.v0 = ringVerts.at(tris.at(i));
-        t.v1 = ringVerts.at(tris.at(i + 1));
-        t.v2 = ringVerts.at(tris.at(i + 2));
-        finishTri(t);
-        queue.push(t);
-    }
-
-    auto splitLongestEdge = [&](const DrapeTri& t) -> std::pair<DrapeTri, DrapeTri> {
-        const double ab = edgeLen(t.v0, t.v1);
-        const double bc = edgeLen(t.v1, t.v2);
-        const double ca = edgeLen(t.v2, t.v0);
-        auto midVert = [&](const DrapeVert& a, const DrapeVert& b) {
-            return makeVert(Coordinate((a.c.x + b.c.x) * 0.5, (a.c.y + b.c.y) * 0.5));
-        };
-        DrapeTri t1;
-        DrapeTri t2;
-        if (ab >= bc && ab >= ca) {
-            const DrapeVert m = midVert(t.v0, t.v1);
-            t1 = DrapeTri{t.v0, m, t.v2, 0.0};
-            t2 = DrapeTri{m, t.v1, t.v2, 0.0};
-        } else if (bc >= ca) {
-            const DrapeVert m = midVert(t.v1, t.v2);
-            t1 = DrapeTri{t.v0, t.v1, m, 0.0};
-            t2 = DrapeTri{t.v0, m, t.v2, 0.0};
-        } else {
-            const DrapeVert m = midVert(t.v2, t.v0);
-            t1 = DrapeTri{t.v0, t.v1, m, 0.0};
-            t2 = DrapeTri{t.v1, t.v2, m, 0.0};
-        }
-        finishTri(t1);
-        finishTri(t2);
-        return {t1, t2};
-    };
-
-    // 自适应最长边细分：全局优先细分最长边，保证所有区域均匀细化且不会因预算耗尽出现空洞。
-    while (!queue.empty() && static_cast<int>(queue.size()) < kMaxTriangles) {
-        const DrapeTri top = queue.top();
-        if (top.maxEdge <= step) {
-            break;
-        }
-        queue.pop();
-        const auto children = splitLongestEdge(top);
-        queue.push(children.first);
-        queue.push(children.second);
-    }
-
-    QPainterPath meshPath;
-    meshPath.setFillRule(Qt::WindingFill);
-    auto appendProjected = [&](const DrapeVert& a, const DrapeVert& b, const DrapeVert& c) {
-        QPointF pa;
-        QPointF pb;
-        QPointF pc;
-        auto projectVert = [&](const DrapeVert& v, QPointF* out) {
-            Coordinate shifted = v.c;
-            if (ctx.worldOffsetX != 0.0) {
-                shifted.x += ctx.worldOffsetX;
-            }
-            return VectorStyleRenderer::projectPoint(shifted, ctx.origin, ctx.mvp, ctx.viewport,
-                                                     out, v.z);
-        };
-        if (!projectVert(a, &pa) || !projectVert(b, &pb) || !projectVert(c, &pc)) {
-            return;
-        }
-        // 世界空间 CCW 的朝上三角面投影到屏幕（y 向下）后应为顺时针（负面积）。
-        // 剔除背向相机的陡坡三角面，避免正反绕向在 WindingFill 下相互抵消。
-        const double cross =
-            (pb.x() - pa.x()) * (pc.y() - pa.y()) - (pb.y() - pa.y()) * (pc.x() - pa.x());
-        if (cross >= -1e-9) {
-            return;
-        }
-        meshPath.moveTo(pa);
-        meshPath.lineTo(pb);
-        meshPath.lineTo(pc);
-        meshPath.closeSubpath();
-    };
-    while (!queue.empty()) {
-        const DrapeTri t = queue.top();
-        queue.pop();
-        appendProjected(t.v0, t.v1, t.v2);
-    }
-    if (meshPath.isEmpty()) {
-        return;
-    }
-
-    QPainterPath holeClip;
-    if (rings.size() > 1) {
-        // 仅对洞做屏幕空间裁切；外轮廓由贴地三角网自身投影形成，随地形起伏。
-        holeClip.addRect(QRectF(0.0, 0.0, static_cast<double>(ctx.viewport.width()),
-                                static_cast<double>(ctx.viewport.height())));
-        QPainterPath holesPath;
-        holesPath.setFillRule(Qt::OddEvenFill);
-        for (int i = 1; i < rings.size(); ++i) {
-            QPolygonF poly;
-            if (buildRingPolygon(rings.at(i), ctx, &poly)) {
-                holesPath.addPolygon(poly);
-                holesPath.closeSubpath();
-            }
-        }
-        if (!holesPath.isEmpty()) {
-            holeClip = holeClip.subtracted(holesPath);
-        }
-    }
-    const QBrush brush = fillBrush(fill);
-    p.save();
-    if (!holeClip.isEmpty()) {
-        p.setClipPath(holeClip, Qt::IntersectClip);
-    }
-    p.setPen(Qt::NoPen);
-    p.setBrush(brush);
-    if (meshPath.elementCount() > 512) {
-        // 高密度贴地网格在开启抗锯齿时 Qt 路径光栅化开销极高；关闭填充抗锯齿，
-        // 外轮廓仍由带抗锯齿的描边覆盖。
-        p.setRenderHint(QPainter::Antialiasing, false);
-    }
-    p.fillPath(meshPath, brush);
-    p.restore();
-}
-
 void paintPolygonGeometry(QPainter& p, const style::Style& style,
                           const QVector<QVector<Coordinate>>& rings,
                           const Coordinate& labelAnchor, const VectorStyleRenderContext& ctx)
 {
     const QPainterPath path = buildPolygonPath(rings, ctx);
     if (!path.isEmpty()) {
-        if (style.fill && fillVisible(*style.fill)) {
-            if (ctx.elevationSampler) {
-                paintDrapedPolygonFill(p, *style.fill, rings, ctx);
-            } else {
-                p.setPen(Qt::NoPen);
-                p.setBrush(fillBrush(*style.fill));
-                p.drawPath(path);
-            }
-        }
-        QPen pen;
-        if (style.stroke && makePen(*style.stroke, &pen)) {
-            p.setBrush(Qt::NoBrush);
-            p.setPen(pen);
-            p.drawPath(path);
-        }
+        drawPathWithStyle(p, path, style.fill, style.stroke);
     }
     if (style.text) {
         QPointF pt;
@@ -972,16 +726,14 @@ void paintPolygonGeometry(QPainter& p, const style::Style& style,
 } // namespace
 
 bool VectorStyleRenderer::projectPoint(const Coordinate& coord, const Coordinate& origin,
-                                       const QMatrix4x4& mvp, const QSize& viewport, QPointF* out,
-                                       double z)
+                                       const QMatrix4x4& mvp, const QSize& viewport, QPointF* out)
 {
     if (!coord.isFinite() || viewport.width() <= 0 || viewport.height() <= 0) {
         return false;
     }
     const float lx = static_cast<float>(coord.x - origin.x);
     const float ly = static_cast<float>(coord.y - origin.y);
-    const float lz = static_cast<float>(std::isfinite(z) ? z : 0.0);
-    const QVector4D clip = mvp * QVector4D(lx, ly, lz, 1.0f);
+    const QVector4D clip = mvp * QVector4D(lx, ly, 0.0f, 1.0f);
     if (!(clip.w() > 1e-6f) || !std::isfinite(clip.w())) {
         return false;
     }
@@ -1183,11 +935,11 @@ void VectorStyleRenderer::paintGeometry(QPainter& painter, const style::Style& s
     }
     case GeometryType::Circle: {
         const auto& circle = static_cast<const geom::Circle&>(geometry);
-        const QVector<Coordinate> ring = circleRing(circle);
-        if (!ring.isEmpty()) {
-            paintPolygonGeometry(painter, style, QVector<QVector<Coordinate>>{ring},
-                                 circle.center(), ctx);
-        } else if (style.text) {
+        const QPainterPath path = buildCirclePath(circle, ctx);
+        if (!path.isEmpty()) {
+            drawPathWithStyle(painter, path, style.fill, style.stroke);
+        }
+        if (style.text) {
             QPointF pt;
             if (projectCoord(circle.center(), ctx, &pt)) {
                 drawTextAtPoint(painter, *style.text, pt, ctx);
@@ -1210,12 +962,6 @@ void VectorStyleRenderer::paintGeometry(QPainter& painter, const style::Style& s
 }
 
 void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCamera& camera)
-{
-    paint(painter, map, camera, ElevationSampler());
-}
-
-void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCamera& camera,
-                                ElevationSampler elevationSampler)
 {
     const View* view = map.view();
     if (!view || view->mode() == ViewMode::Mode3D) {
@@ -1264,10 +1010,6 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
     ctx.viewport = viewport;
     ctx.resolution = view->resolution();
     ctx.viewRotation = view->rotation();
-    ctx.elevationSampler = std::move(elevationSampler);
-    if (ctx.elevationSampler) {
-        ctx.drapeStep = std::max(1e-9, ctx.resolution * 8.0);
-    }
 
     // 世界循环：当视图横向范围超出投影世界范围（例如缩小到全球视图）时，
     // 在相邻世界副本的偏移处重复绘制矢量要素。

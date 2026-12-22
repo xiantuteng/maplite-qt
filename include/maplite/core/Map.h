@@ -10,7 +10,6 @@
 #include <QObject>
 #include <QPointF>
 #include <QVector>
-#include <functional>
 #include <memory>
 
 namespace maplite {
@@ -62,17 +61,6 @@ public:
     Coordinate getCoordinateFromPixel(const QPointF& pixel) const;
     QPointF getPixelFromCoordinate(const Coordinate& coordinate) const;
 
-    /**
-     * 可选的像素→坐标解析器（例如倾斜地形视图下按地形表面求交）。
-     * 返回 true 且坐标为有效值时优先于默认平面映射。
-     */
-    using PixelCoordinateResolver = std::function<bool(const QPointF&, Coordinate*)>;
-    void setPixelCoordinateResolver(PixelCoordinateResolver resolver)
-    {
-        pixelCoordinateResolver_ = std::move(resolver);
-    }
-    void clearPixelCoordinateResolver() { pixelCoordinateResolver_ = nullptr; }
-
     QVector<std::shared_ptr<Feature>> getFeaturesAtPixel(const QPointF& pixel,
                                                          double tolerancePx = 6.0) const;
     bool hasFeatureAtPixel(const QPointF& pixel, double tolerancePx = 6.0) const;
@@ -101,7 +89,6 @@ private:
     QVector<std::shared_ptr<Control>> controls_;
     int viewportWidth_ = 1;
     int viewportHeight_ = 1;
-    PixelCoordinateResolver pixelCoordinateResolver_;
 };
 
 } // namespace maplite

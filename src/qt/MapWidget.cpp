@@ -22,7 +22,6 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QSurfaceFormat>
-#include <QVector3D>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -92,9 +91,6 @@ MapWidget::MapWidget(QWidget* parent)
     setFocusPolicy(Qt::StrongFocus);
 
     map_ = new Map(this);
-    map_->setPixelCoordinateResolver([this](const QPointF& pixel, Coordinate* out) {
-        return pixelToTerrainCoordinate(pixel, out);
-    });
     auto scaleLine = std::make_shared<ScaleLineControl>();
     scaleLine->setId(QStringLiteral("scale-line"));
     map_->addControl(scaleLine);
@@ -422,174 +418,13 @@ void MapWidget::applyDisplayOptions(bool force)
     }
 }
 
-render::ElevationSampler MapWidget::makeTerrainDrapeSampler() const
-{
-    if (!map_ || map_->view()->mode() != ViewMode::Mode2D) {
-        return render::ElevationSampler();
-    }
-    const View* view = map_->view();
-    // 与 MapRenderer::drawTiles2D 的地形起伏开关保持一致（俯角 > 10° 才启用位移地形）。
-    if (view->pitch() <= 10.0 || !terrain_ || !terrain_->isValid()) {
-        return render::ElevationSampler();
-    }
-    const QString projCode = view->projectionCode();
-    const bool isWebMercator = projCode.compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) == 0;
-    // 与地形网格顶点保持一致的高程夸张下限。
-    const double ve = std::max(0.5, verticalExaggeration_);
-    std::shared_ptr<source::TerrainSource> terrain = terrain_;
-    return [terrain, projCode, isWebMercator, ve](const Coordinate& viewCoord, double* outZ) {
-        if (!terrain || !terrain->isValid()) {
-            return false;
-        }
-        const Coordinate ll = isWebMercator
-            ? proj::toLonLat(viewCoord)
-            : proj::transform(viewCoord, projCode, QStringLiteral("EPSG:4326"));
-        if (!ll.isFinite()) {
-            return false;
-        }
-        float elev = 0.f;
-        if (!terrain->sampleElevation(ll.x, ll.y, elev) || !std::isfinite(elev)) {
-            return false;
-        }
-        if (outZ) {
-            *outZ = static_cast<double>(elev) * ve;
-        }
-        return true;
-    };
-}
-
-bool MapWidget::pixelToTerrainCoordinate(const QPointF& pixel, Coordinate* out) const
-{
-    if (!map_ || !map_->view() || !out || !glReady_) {
-        return false;
-    }
-    const render::ElevationSampler sampler = makeTerrainDrapeSampler();
-    if (!sampler || camera_.viewportSize() != size()) {
-        return false;
-    }
-    const render::Ray ray = camera_.screenToRay(pixel.x(), pixel.y());
-    const double ox = static_cast<double>(ray.origin.x());
-    const double oy = static_cast<double>(ray.origin.y());
-    const double oz = static_cast<double>(ray.origin.z());
-    const double dx = static_cast<double>(ray.direction.x());
-    const double dy = static_cast<double>(ray.direction.y());
-    const double dz = static_cast<double>(ray.direction.z());
-    if (!(dz < -1e-6)) {
-        return false;
-    }
-    const Coordinate viewCenter = map_->view()->center();
-    auto terrainZAtLocal = [&](double lx, double ly, double* z) {
-        double sampled = 0.0;
-        if (sampler(Coordinate(viewCenter.x + lx, viewCenter.y + ly), &sampled)
-            && std::isfinite(sampled)) {
-            *z = sampled;
-            return true;
-        }
-        *z = 0.0;
-        return false;
-    };
-    const double maxT = std::max(100.0, camera_.cameraDistance() * 25.0);
-    auto rayZ = [&](double t, double* lx, double* ly) {
-        *lx = ox + dx * t;
-        *ly = oy + dy * t;
-        return oz + dz * t;
-    };
-
-    bool converged = false;
-    double t = (0.0 - oz) / dz;
-    if (!(t > 0.0 && t < maxT)) {
-        t = (cameraElevation_ - oz) / dz;
-    }
-    if (t > 0.0 && t < maxT) {
-        // 从 z=0 平面交点开始迭代求与地形曲面的交点，通常 2~4 次即收敛。
-        for (int i = 0; i < 16; ++i) {
-            double lx = 0.0;
-            double ly = 0.0;
-            const double rz = rayZ(t, &lx, &ly);
-            double terrZ = 0.0;
-            terrainZAtLocal(lx, ly, &terrZ);
-            if (std::abs(rz - terrZ) <= 0.5) {
-                converged = true;
-                break;
-            }
-            const double tNew = (terrZ - oz) / dz;
-            if (!std::isfinite(tNew)) {
-                break;
-            }
-            const double blended = 0.5 * (t + tNew);
-            if (!(blended > 0.0 && blended < maxT)) {
-                break;
-            }
-            if (std::abs(blended - t) < 1e-7 * std::max(1.0, std::abs(t))) {
-                t = blended;
-                converged = true;
-                break;
-            }
-            t = blended;
-        }
-    }
-    if (!converged) {
-        // 陡坡/多峰时退回沿视线步进 + 二分求首个交点。
-        constexpr int kSteps = 128;
-        double prevT = 0.0;
-        double lx = 0.0;
-        double ly = 0.0;
-        double prevZ = rayZ(prevT, &lx, &ly);
-        double prevTerr = 0.0;
-        terrainZAtLocal(lx, ly, &prevTerr);
-        double prevDiff = prevZ - prevTerr;
-        bool found = false;
-        for (int i = 1; i <= kSteps; ++i) {
-            const double curT = maxT * static_cast<double>(i) / static_cast<double>(kSteps);
-            const double curZ = rayZ(curT, &lx, &ly);
-            double curTerr = 0.0;
-            terrainZAtLocal(lx, ly, &curTerr);
-            const double curDiff = curZ - curTerr;
-            if (prevDiff > 0.0 && curDiff <= 0.0) {
-                double lo = prevT;
-                double hi = curT;
-                for (int b = 0; b < 24; ++b) {
-                    const double mid = 0.5 * (lo + hi);
-                    double mlx = 0.0;
-                    double mly = 0.0;
-                    const double mz = rayZ(mid, &mlx, &mly);
-                    double mterr = 0.0;
-                    terrainZAtLocal(mlx, mly, &mterr);
-                    if (mz - mterr > 0.0) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                t = 0.5 * (lo + hi);
-                found = true;
-                break;
-            }
-            prevT = curT;
-            prevDiff = curDiff;
-        }
-        if (!found) {
-            return false;
-        }
-    }
-    double lx = 0.0;
-    double ly = 0.0;
-    rayZ(t, &lx, &ly);
-    if (!std::isfinite(lx) || !std::isfinite(ly)) {
-        return false;
-    }
-    *out = Coordinate(viewCenter.x + lx, viewCenter.y + ly);
-    return true;
-}
-
 void MapWidget::drawVectorFeatures()
 {
     if (!map_ || !glReady_ || map_->view()->mode() == ViewMode::Mode3D) {
         return;
     }
-    const render::ElevationSampler drapeSampler = makeTerrainDrapeSampler();
     QPainter p(this);
-    render::VectorStyleRenderer::paint(p, *map_, camera_, drapeSampler);
+    render::VectorStyleRenderer::paint(p, *map_, camera_);
 
     // 绘制中橡皮筋：草图几何 + 已落顶点句柄 + 跟随光标的弹性预览段。
     render::VectorStyleRenderContext ctx;
@@ -598,21 +433,9 @@ void MapWidget::drawVectorFeatures()
     ctx.viewport = camera_.viewportSize();
     ctx.resolution = map_->view()->resolution();
     ctx.viewRotation = map_->view()->rotation();
-    ctx.elevationSampler = drapeSampler;
-    if (drapeSampler) {
-        ctx.drapeStep = std::max(1e-9, ctx.resolution * 8.0);
-    }
 
     auto project = [&ctx](const Coordinate& c, QPointF* out) {
-        double z = 0.0;
-        if (ctx.elevationSampler) {
-            double sampled = 0.0;
-            if (ctx.elevationSampler(c, &sampled) && std::isfinite(sampled)) {
-                z = sampled;
-            }
-        }
-        return render::VectorStyleRenderer::projectPoint(c, ctx.origin, ctx.mvp, ctx.viewport, out,
-                                                         z);
+        return render::VectorStyleRenderer::projectPoint(c, ctx.origin, ctx.mvp, ctx.viewport, out);
     };
 
     for (const auto& interaction : map_->interactions()) {
@@ -1475,11 +1298,7 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
     dragTimer_.restart();
     // 锁定当前相机平面，拖动过程中 screenToGround 使用同一高度。
     dragGroundZ_ = cameraElevation_;
-    Coordinate g = camera_.screenToGround(lastMouse_.x(), lastMouse_.y(), cameraElevation_);
-    Coordinate terrainCoord;
-    if (pixelToTerrainCoordinate(lastMouse_, &terrainCoord)) {
-        g = terrainCoord;
-    }
+    const Coordinate g = camera_.screenToGround(lastMouse_.x(), lastMouse_.y(), cameraElevation_);
     const Coordinate ll =
         proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
     const float elev = sampleElevation(ll.x, ll.y);

@@ -169,8 +169,6 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
   - 样式叠加：`Feature::setStyle(s)` / `setStyles()`、`VectorLayer::setStyle()` / `setStyles()` / `setStyleFunction()` / `setMultiStyleFunction()`，支持 `zIndex`、图层组透明度/显隐递归与图层缩放范围；
   - 运行时修改要素符号样式：`VectorSource::setFeatureStyle(id, style)` / `setFeatureStyles(id, styles)` / `clearFeatureStyle(id)`，自动发出 `featureChanged`/`changed` 并触发重绘；
   - 绘制交互橡皮筋：`DrawInteraction` 提供 `sketchStyle()`、`vertices()`、`cursor()`、`sketchChanged()` 与 `featureStyle(s)`，`MapWidget` 实时绘制草图虚线、顶点句柄与跟随光标的弹性预览段（点/线/面/圆）；
-  - 地形贴地（2D 倾斜 + 高程图层）：`MapWidget` 以地形源 `sampleElevation × 高程夸张` 构造 `ElevationSampler`；点符号/注记按表面高程投影，线/面边界按 `resolution×8` 步长细分采样贴地，面填充使用耳切三角化 + 优先级队列自适应最长边细分贴地三角网，全局均匀分配三角形预算并逐顶点采样高程（背面剔除避免折叠抵消，洞口屏幕空间裁切，高密度网格关闭填充抗锯齿以保持交互帧率）；
-  - 地形拾取：`Map::setPixelCoordinateResolver()` 允许倾斜地形视图下用视线与地形曲面求交（迭代收敛 + 步进二分兜底）将像素映射为地表坐标，绘制与要素拾取在贴地后仍与光标对齐；
   - 屏幕空间 `QPainter` 绘制，命中测试会按显式点符号半径扩展像素容差。
 - **`GeoJsonFormat`**：FeatureCollection 解析/导出，坐标按 `dataProjection` → `featureProjection` 变换。
 - **`MvtFormat`（MVT v2.1）**：

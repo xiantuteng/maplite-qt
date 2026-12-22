@@ -12,7 +12,6 @@
 #include <QPolygonF>
 #include <QSize>
 #include <QVector>
-#include <functional>
 
 namespace maplite {
 
@@ -28,12 +27,6 @@ class Geometry;
 
 namespace render {
 
-/**
- * 地形高程采样回调：输入视图投影坐标，返回该点用于投影的 z（已乘高程夸张，
- * 与地形网格顶点 z 同一坐标系）。返回 false 时回退 z=0。
- */
-using ElevationSampler = std::function<bool(const Coordinate&, double* outZ)>;
-
 /** 屏幕空间矢量样式渲染上下文（2D / 倾斜 2D 视图）。 */
 struct VectorStyleRenderContext {
     QMatrix4x4 mvp;
@@ -41,10 +34,6 @@ struct VectorStyleRenderContext {
     QSize viewport;
     double resolution = 1.0;
     double viewRotation = 0.0; // 弧度；用于 rotateWithView
-    /** 非空时按地形高程贴地绘制（点落在表面、线/面边界细分贴地、面片网格贴地）。 */
-    ElevationSampler elevationSampler;
-    /** 贴地细分步长（视图投影单位）；<=0 时按 resolution*8 自动计算。 */
-    double drapeStep = 0.0;
     /** 世界循环副本的横向偏移（视图投影单位）；绘制重复世界时由渲染器设置。 */
     double worldOffsetX = 0.0;
 };
@@ -65,10 +54,6 @@ public:
     /** 绘制地图中所有可见矢量图层（按 zIndex 与图层组递归顺序）。 */
     static void paint(QPainter& painter, const Map& map, const MapCamera& camera);
 
-    /** 带地形高程采样器的绘制；elevationSampler 为空时等价于平面渲染。 */
-    static void paint(QPainter& painter, const Map& map, const MapCamera& camera,
-                      ElevationSampler elevationSampler);
-
     /** 使用给定上下文绘制单个几何的单个样式。 */
     static void paintGeometry(QPainter& painter, const style::Style& style,
                               const geom::Geometry& geometry,
@@ -87,10 +72,9 @@ public:
     static void clearImageCache();
     static int cachedImageCount();
 
-    /** 将投影坐标（可选 z 高程）投影到屏幕逻辑像素；位于相机后方时返回 false。 */
+    /** 将投影坐标投影到屏幕逻辑像素；位于相机后方时返回 false。 */
     static bool projectPoint(const Coordinate& coord, const Coordinate& origin,
-                             const QMatrix4x4& mvp, const QSize& viewport, QPointF* out,
-                             double z = 0.0);
+                             const QMatrix4x4& mvp, const QSize& viewport, QPointF* out);
 };
 
 } // namespace render

@@ -305,12 +305,6 @@ std::shared_ptr<Control> Map::controlById(const QString& id) const
 
 Coordinate Map::getCoordinateFromPixel(const QPointF& pixel) const
 {
-    if (pixelCoordinateResolver_) {
-        Coordinate resolved;
-        if (pixelCoordinateResolver_(pixel, &resolved) && resolved.isValid()) {
-            return resolved;
-        }
-    }
     const double w = static_cast<double>(std::max(1, viewportWidth_));
     const double h = static_cast<double>(std::max(1, viewportHeight_));
     const double res = view_->resolution();

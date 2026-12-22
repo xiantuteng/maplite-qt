@@ -26,7 +26,6 @@ private slots:
     void drawDoubleClickReleaseDoesNotRestart();
     void drawSketchRubberBandAndStyles();
     void vectorSourceModifiesFeatureStyle();
-    void pixelCoordinateResolverOverride();
     void selectIgnoresDragRelease();
     void emptyGeometryNotHitByPixel();
     void overlayAllNinePositioningModes();
@@ -451,37 +450,6 @@ void TestOlOverlayInteractionControl::vectorSourceModifiesFeatureStyle()
     QVERIFY(!src.setFeatureStyle(QStringLiteral("missing"), style));
     QVERIFY(!src.setFeatureStyles(QStringLiteral("missing"), list));
     QVERIFY(!src.clearFeatureStyle(QStringLiteral("missing")));
-}
-
-void TestOlOverlayInteractionControl::pixelCoordinateResolverOverride()
-{
-    Map map;
-    map.setViewportSize(200, 200);
-    map.view()->setCenter(Coordinate(0, 0));
-    map.view()->setResolution(1.0);
-
-    const QPointF center = map.getPixelFromCoordinate(Coordinate(0, 0));
-    const Coordinate flat = map.getCoordinateFromPixel(center);
-    QVERIFY(flat.approximatelyEqual(Coordinate(0, 0), 1e-6));
-
-    // 自定义解析器（倾斜地形视图射线求交）优先于默认平面映射
-    map.setPixelCoordinateResolver([](const QPointF&, Coordinate* out) {
-        *out = Coordinate(7.0, -3.0);
-        return true;
-    });
-    QVERIFY(map.getCoordinateFromPixel(QPointF(20.0, 30.0))
-                .approximatelyEqual(Coordinate(7.0, -3.0), 1e-6));
-
-    // 解析失败或坐标无效时回退默认平面映射
-    map.setPixelCoordinateResolver([](const QPointF&, Coordinate* out) {
-        *out = Coordinate::invalid();
-        return true;
-    });
-    QVERIFY(map.getCoordinateFromPixel(center).approximatelyEqual(Coordinate(0, 0), 1e-6));
-    map.setPixelCoordinateResolver([](const QPointF&, Coordinate*) { return false; });
-    QVERIFY(map.getCoordinateFromPixel(center).approximatelyEqual(Coordinate(0, 0), 1e-6));
-    map.clearPixelCoordinateResolver();
-    QVERIFY(map.getCoordinateFromPixel(center).approximatelyEqual(Coordinate(0, 0), 1e-6));
 }
 
 void TestOlOverlayInteractionControl::selectIgnoresDragRelease()
