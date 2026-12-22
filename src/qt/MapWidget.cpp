@@ -143,6 +143,9 @@ MapWidget::MapWidget(QWidget* parent)
         pendingTileTextures_.insert(key, PendingTile{coord, img});
         update();
     });
+    // 失败瓦片退避冷却结束后重绘，让渲染器对仍在视野内的占位瓦片重新发起请求。
+    connect(baseMap_, &source::XYZTileSource::tileRetryRequested, this,
+            QOverload<>::of(&MapWidget::update));
 
     animTimer_.setInterval(16);
     connect(&animTimer_, &QTimer::timeout, this, &MapWidget::onAnimationTick);

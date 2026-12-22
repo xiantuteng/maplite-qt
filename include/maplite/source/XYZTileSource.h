@@ -8,6 +8,7 @@
 
 #include <QCache>
 #include <QColor>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QImage>
 #include <QList>
@@ -16,6 +17,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QString>
+#include <QTimer>
 #include <QVector>
 #include <cstdint>
 #include <memory>
@@ -75,6 +77,14 @@ public:
 
     void setOfflineMode(bool offline);
     bool offlineMode() const { return offlineMode_; }
+
+    /**
+     * 配置网络瓦片失败后的指数退避重试（毫秒）。
+     * 默认 500ms 起始、30s 封顶；重试不设上限，避免临时性超时/限流导致瓦片永久缺失。
+     */
+    void setRetryBackoff(int initialDelayMs, int maxDelayMs);
+    int retryInitialDelayMs() const { return retryInitialDelayMs_; }
+    int retryMaxDelayMs() const { return retryMaxDelayMs_; }
 
     void setMemoryCacheCapacity(int tiles);
     void setDiskCacheEnabled(bool enabled);
@@ -139,6 +149,11 @@ signals:
     void sourceChanged();
     /** 像素比 / 文字倍率 / 标签模式变化，调用方应丢弃 GPU 纹理与位图缓存。 */
     void renderOptionsChanged();
+    /**
+     * 失败瓦片的退避冷却结束，调用方应重绘/重新调用 requestTile，
+     * 让仍处于视野中的占位瓦片重新发起网络请求。
+     */
+    void tileRetryRequested();
 
 private slots:
     void onNetworkFinished();
@@ -175,6 +190,8 @@ private:
     QString styleCachePath(const QString& resolvedUrl) const;
     void cancelStyleFetch();
     void fetchStyleIfNeeded();
+    void noteTileFailure(const QString& key);
+    void scheduleRetryWake(qint64 delayMs);
 
     QString urlTemplate_;
     QString apiKey_;
@@ -207,9 +224,16 @@ private:
     int focusZ_ = -1;
     double focusTileX_ = 0.0;
     double focusTileY_ = 0.0;
-    QSet<QString> recentFailures_;
+    struct FailedRequest {
+        int attempts = 0;
+        qint64 nextRetryMs = 0;
+    };
+    QHash<QString, FailedRequest> failedRequests_;
+    QElapsedTimer retryClock_;
+    QTimer* retryTimer_ = nullptr;
+    int retryInitialDelayMs_ = 500;
+    int retryMaxDelayMs_ = 30000;
     uint64_t generation_ = 0;
-    int consecutiveFailures_ = 0;
     int maxConcurrent_ = 8;
 };
 

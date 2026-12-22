@@ -361,6 +361,12 @@ XYZTileSource::XYZTileSource(QObject* parent)
     , memoryCache_(256)
     , nam_(new QNetworkAccessManager(this))
 {
+    retryClock_.start();
+    retryTimer_ = new QTimer(this);
+    retryTimer_->setSingleShot(true);
+    connect(retryTimer_, &QTimer::timeout, this, [this]() {
+        emit tileRetryRequested();
+    });
     setPreset(BaseMapPreset::OpenStreetMap);
 }
 
@@ -707,7 +713,6 @@ void XYZTileSource::storeLabels(const TileCoord& coord, const format::MvtTile& t
 void XYZTileSource::resetCacheForSourceChange()
 {
     ++generation_;
-    consecutiveFailures_ = 0;
     memoryCache_.clear();
     tileLabels_.clear();
     inflight_.clear();
@@ -717,8 +722,49 @@ void XYZTileSource::resetCacheForSourceChange()
     pendingDiskQueue_.clear();
     pendingDiskKeys_.clear();
     diskTimerScheduled_ = false;
-    recentFailures_.clear();
+    failedRequests_.clear();
+    if (retryTimer_) {
+        retryTimer_->stop();
+    }
     closeCache();
+}
+
+void XYZTileSource::noteTileFailure(const QString& key)
+{
+    if (failedRequests_.size() >= 2048 && !failedRequests_.contains(key)) {
+        // 清理已经过冷却期的旧记录，防止长时间浏览累积。
+        const qint64 now = retryClock_.elapsed();
+        for (auto it = failedRequests_.begin(); it != failedRequests_.end();) {
+            if (it->nextRetryMs <= now) {
+                it = failedRequests_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (failedRequests_.size() >= 4096) {
+            failedRequests_.clear();
+        }
+    }
+    FailedRequest& state = failedRequests_[key];
+    ++state.attempts;
+    const int shift = std::min(state.attempts - 1, 20);
+    const qint64 base = static_cast<qint64>(retryInitialDelayMs_) << shift;
+    const qint64 delay = std::min<qint64>(retryMaxDelayMs_, std::max<qint64>(1, base));
+    state.nextRetryMs = retryClock_.elapsed() + delay;
+    scheduleRetryWake(delay);
+}
+
+void XYZTileSource::scheduleRetryWake(qint64 delayMs)
+{
+    if (!retryTimer_) {
+        return;
+    }
+    delayMs = std::max<qint64>(1, delayMs);
+    // 已有更早或相同的唤醒计划时不重置计时器。
+    if (retryTimer_->isActive() && retryTimer_->remainingTime() <= delayMs) {
+        return;
+    }
+    retryTimer_->start(static_cast<int>(std::min<qint64>(delayMs, 60000)));
 }
 
 void XYZTileSource::setOfflineMode(bool offline)
@@ -729,8 +775,16 @@ void XYZTileSource::setOfflineMode(bool offline)
     offlineMode_ = offline;
     if (!offlineMode_) {
         fetchStyleIfNeeded();
+        // 恢复在线后让可见占位瓦片重新请求，避免停留在此前的失败状态。
+        emit tileRetryRequested();
     }
     emit offlineModeChanged(offlineMode_);
+}
+
+void XYZTileSource::setRetryBackoff(int initialDelayMs, int maxDelayMs)
+{
+    retryInitialDelayMs_ = std::clamp(initialDelayMs, 1, 600000);
+    retryMaxDelayMs_ = std::clamp(maxDelayMs, retryInitialDelayMs_, 600000);
 }
 
 void XYZTileSource::setMemoryCacheCapacity(int tiles)
@@ -1039,11 +1093,12 @@ void XYZTileSource::dispatchVectorDecode(const TileCoord& coord, const QString& 
                 }
                 self->decoding_.remove(key);
                 if (!ok) {
-                    self->recentFailures_.insert(key);
+                    self->noteTileFailure(key);
                     emit self->tileFailed(coord, QStringLiteral("mvt decode failed"));
                     self->drainPendingQueue();
                     return;
                 }
+                self->failedRequests_.remove(key);
                 if (saveRawToDisk) {
                     self->saveToDisk(coord, rawData);
                 }
@@ -1084,6 +1139,7 @@ void XYZTileSource::processNextDiskTile()
         }
         QImage disk = loadFromDisk(req.coord);
         if (!disk.isNull()) {
+            failedRequests_.remove(req.key);
             memoryCache_.insert(req.key, new QImage(disk));
             emit tileReady(req.coord, disk);
             // Yield back to the event loop so each loaded tile paints individually.
@@ -1119,8 +1175,18 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
         }
         return;
     }
-    if (inflight_.contains(key) || decoding_.contains(key) || recentFailures_.contains(key)) {
+    if (inflight_.contains(key) || decoding_.contains(key)) {
         return;
+    }
+    auto failureIt = failedRequests_.constFind(key);
+    if (failureIt != failedRequests_.constEnd()) {
+        const qint64 now = retryClock_.elapsed();
+        if (now < failureIt->nextRetryMs) {
+            // 冷却中：安排一次唤醒，等退避结束后由调用方重新请求。
+            scheduleRetryWake(failureIt->nextRetryMs - now);
+            return;
+        }
+        // 冷却结束，保留 attempts 以便连续失败时继续指数退避。
     }
     const double effectivePriority = (focusZ_ >= 0) ? computePriority(coord) : priority;
 
@@ -1203,7 +1269,7 @@ void XYZTileSource::fetchNetwork(const TileCoord& coord)
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    req.setTransferTimeout(5000);
+    req.setTransferTimeout(15000);
 #endif
     QNetworkReply* reply = nam_->get(req);
     reply->setProperty("tileKey", key);
@@ -1229,21 +1295,13 @@ void XYZTileSource::onNetworkFinished()
     const TileCoord coord = inflight_.take(key);
 
     if (reply->error() != QNetworkReply::NoError) {
-        if (recentFailures_.size() >= 1024) {
-            recentFailures_.clear();
-        }
-        recentFailures_.insert(key);
-        ++consecutiveFailures_;
-        if (consecutiveFailures_ >= 8) {
-            setOfflineMode(true);
-        }
+        // 临时性失败（超时 / 限流 / 网络抖动）按退避重试，而不是永久拉黑该瓦片。
+        noteTileFailure(key);
         emit tileFailed(coord, reply->errorString());
         drainPendingQueue();
         return;
     }
 
-    consecutiveFailures_ = 0;
-    recentFailures_.remove(key);
     const QByteArray rawData = reply->readAll();
     const bool isVectorTile = isVectorTileSource();
 
@@ -1257,7 +1315,7 @@ void XYZTileSource::onNetworkFinished()
         format::MvtFormat codec;
         const format::MvtTile tile = codec.readTile(rawData);
         if (tile.layers.isEmpty()) {
-            recentFailures_.insert(key);
+            noteTileFailure(key);
             emit tileFailed(coord, QStringLiteral("mvt decode failed"));
             drainPendingQueue();
             return;
@@ -1271,7 +1329,7 @@ void XYZTileSource::onNetworkFinished()
         saveToDisk(coord, rawData);
     } else {
         if (!image.loadFromData(rawData)) {
-            recentFailures_.insert(key);
+            noteTileFailure(key);
             emit tileFailed(coord, QStringLiteral("decode failed"));
             drainPendingQueue();
             return;
@@ -1279,6 +1337,7 @@ void XYZTileSource::onNetworkFinished()
         saveToDisk(coord, rawData);
     }
 
+    failedRequests_.remove(key);
     memoryCache_.insert(key, new QImage(image));
     emit tileReady(coord, image);
     drainPendingQueue();

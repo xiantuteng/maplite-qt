@@ -6,7 +6,11 @@
 #include "maplite/qt/QtCompat.h"
 
 #include <QtTest>
+#include <QBuffer>
 #include <QDir>
+#include <QHostAddress>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 
 using namespace maplite;
@@ -22,6 +26,7 @@ private slots:
     void xyzOfflineFallbackAndDiskCache();
     void xyzPresetSwitchResetsOfflineAndSeparatesDiskCache();
     void xyzProgressiveCenterFirstDiskLoading();
+    void xyzRetriesTransientFailures();
     void offlineDirectoryScan();
     void mbtilesCreateAndRead();
 };
@@ -164,6 +169,105 @@ void TestTileAndOfflineSources::xyzProgressiveCenterFirstDiskLoading()
     QVERIFY(!src.diskCacheEnabled());
     src.setPreset(BaseMapPreset::EsriWorldImagery);
     QVERIFY(!QFile::exists(src.cacheFilePath()));
+}
+
+namespace {
+
+/** 最小本地 HTTP 瓦片服务：前 failCount 次返回 503，之后返回给定 PNG。 */
+class FlakyTileServer : public QObject {
+    Q_OBJECT
+public:
+    explicit FlakyTileServer(QObject* parent = nullptr)
+        : QObject(parent)
+    {
+        connect(&server_, &QTcpServer::newConnection, this, &FlakyTileServer::onConnection);
+    }
+
+    bool listen() { return server_.listen(QHostAddress::LocalHost, 0); }
+    quint16 port() const { return server_.serverPort(); }
+
+    int failCount = 0;
+    int requestCount = 0;
+    QByteArray body;
+
+private slots:
+    void onConnection()
+    {
+        while (QTcpSocket* sock = server_.nextPendingConnection()) {
+            connect(sock, &QTcpSocket::readyRead, this, [this, sock]() {
+                if (sock->property("replied").toBool()) {
+                    return;
+                }
+                const QByteArray buf = sock->property("buf").toByteArray() + sock->readAll();
+                sock->setProperty("buf", buf);
+                if (!buf.contains("\r\n\r\n")) {
+                    return;
+                }
+                sock->setProperty("replied", true);
+                QByteArray response;
+                if (requestCount++ < failCount) {
+                    response = QByteArrayLiteral(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+                        "Connection: close\r\n\r\n");
+                } else {
+                    response = QByteArrayLiteral(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ") +
+                        QByteArray::number(body.size()) + QByteArrayLiteral(
+                        "\r\nConnection: close\r\n\r\n") + body;
+                }
+                sock->write(response);
+                sock->disconnectFromHost();
+            });
+            connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+    }
+
+private:
+    QTcpServer server_;
+};
+
+} // namespace
+
+void TestTileAndOfflineSources::xyzRetriesTransientFailures()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const TileCoord tc{3, 1, 1};
+    QByteArray png;
+    {
+        QBuffer buffer(&png);
+        QVERIFY(buffer.open(QIODevice::WriteOnly));
+        QVERIFY(ProceduralTileGenerator::generate(tc).save(&buffer, "PNG"));
+    }
+
+    FlakyTileServer server;
+    server.failCount = 10; // 超过此前 8 次即永久离线的阈值
+    server.body = png;
+    QVERIFY(server.listen());
+
+    XYZTileSource src;
+    src.setCacheDirectory(tmp.path() + QStringLiteral("/cache"));
+    src.setDiskCacheEnabled(false);
+    src.setRetryBackoff(10, 20);
+    src.setUrlTemplate(QStringLiteral("http://127.0.0.1:%1/{z}/{x}/{y}.png")
+                           .arg(server.port()));
+
+    QList<QImage> ready;
+    connect(&src, &XYZTileSource::tileReady, this, [&ready](TileCoord, QImage img) {
+        if (!img.isNull()) {
+            ready.append(img);
+        }
+    });
+    // 模拟 MapWidget 收到重试唤醒后重绘，渲染器对占位瓦片再次调用 requestTile。
+    connect(&src, &XYZTileSource::tileRetryRequested, &src,
+            [&src, tc]() { src.requestTile(tc); });
+
+    src.requestTile(tc);
+    QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 5000);
+    QVERIFY(server.requestCount >= 11);
+    QVERIFY(!src.offlineMode());
+    QVERIFY(!src.getMemoryCachedTile(tc).isNull());
 }
 
 void TestTileAndOfflineSources::offlineDirectoryScan()
