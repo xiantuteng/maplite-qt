@@ -1,4 +1,5 @@
 #include "maplite/style/MapboxStyle.h"
+#include "maplite/qt/QtCompat.h"
 
 #include "maplite/geom/Geometry.h"
 
@@ -49,10 +50,10 @@ bool toBool(const QVariant& v)
     if (isNullVariant(v)) {
         return false;
     }
-    if (v.metaType().id() == QMetaType::Bool) {
+    if (maplite::qt::variantTypeId(v) == QMetaType::Bool) {
         return v.toBool();
     }
-    if (v.metaType().id() == QMetaType::QString) {
+    if (maplite::qt::variantTypeId(v) == QMetaType::QString) {
         return !v.toString().isEmpty();
     }
     if (v.canConvert<double>()) {
@@ -67,7 +68,7 @@ bool toNumber(const QVariant& v, double* out)
     if (isNullVariant(v)) {
         return false;
     }
-    if (v.metaType().id() == QMetaType::Bool) {
+    if (maplite::qt::variantTypeId(v) == QMetaType::Bool) {
         *out = v.toBool() ? 1.0 : 0.0;
         return true;
     }
@@ -88,13 +89,13 @@ bool variantsEqual(const QVariant& a, const QVariant& b, bool exactNumeric = fal
     if (isNullVariant(a) || isNullVariant(b)) {
         return false;
     }
-    const bool aBool = (a.metaType().id() == QMetaType::Bool);
-    const bool bBool = (b.metaType().id() == QMetaType::Bool);
+    const bool aBool = (maplite::qt::variantTypeId(a) == QMetaType::Bool);
+    const bool bBool = (maplite::qt::variantTypeId(b) == QMetaType::Bool);
     if (aBool || bBool) {
         return aBool && bBool && a.toBool() == b.toBool();
     }
-    const bool aStr = (a.metaType().id() == QMetaType::QString);
-    const bool bStr = (b.metaType().id() == QMetaType::QString);
+    const bool aStr = (maplite::qt::variantTypeId(a) == QMetaType::QString);
+    const bool bStr = (maplite::qt::variantTypeId(b) == QMetaType::QString);
     if (aStr || bStr) {
         return aStr && bStr && a.toString() == b.toString();
     }
@@ -142,7 +143,7 @@ int compareVariants(const QVariant& a, const QVariant& b, bool* ok)
     *ok = true;
     double na = 0.0;
     double nb = 0.0;
-    if (a.metaType().id() != QMetaType::QString && b.metaType().id() != QMetaType::QString
+    if (maplite::qt::variantTypeId(a) != QMetaType::QString && maplite::qt::variantTypeId(b) != QMetaType::QString
         && toNumber(a, &na) && toNumber(b, &nb)) {
         if (na < nb) {
             return -1;
@@ -152,7 +153,7 @@ int compareVariants(const QVariant& a, const QVariant& b, bool* ok)
         }
         return 0;
     }
-    if (a.metaType().id() == QMetaType::QString && b.metaType().id() == QMetaType::QString) {
+    if (maplite::qt::variantTypeId(a) == QMetaType::QString && maplite::qt::variantTypeId(b) == QMetaType::QString) {
         const int cmp = QString::compare(a.toString(), b.toString());
         return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
     }
@@ -181,11 +182,11 @@ QVariant interpolateValues(const QVariant& a, const QVariant& b, double t)
 {
     double na = 0.0;
     double nb = 0.0;
-    if (a.metaType().id() == QMetaType::QColor || b.metaType().id() == QMetaType::QColor) {
-        const QColor ca = a.metaType().id() == QMetaType::QColor
+    if (maplite::qt::variantTypeId(a) == QMetaType::QColor || maplite::qt::variantTypeId(b) == QMetaType::QColor) {
+        const QColor ca = maplite::qt::variantTypeId(a) == QMetaType::QColor
             ? a.value<QColor>()
             : MapboxStyle::parseColor(a.toString());
-        const QColor cb = b.metaType().id() == QMetaType::QColor
+        const QColor cb = maplite::qt::variantTypeId(b) == QMetaType::QColor
             ? b.value<QColor>()
             : MapboxStyle::parseColor(b.toString());
         if (ca.isValid() && cb.isValid()) {
@@ -196,7 +197,7 @@ QVariant interpolateValues(const QVariant& a, const QVariant& b, double t)
                                     lerp(ca.alphaF(), cb.alphaF()));
         }
     }
-    if (a.metaType().id() == QMetaType::QString || b.metaType().id() == QMetaType::QString) {
+    if (maplite::qt::variantTypeId(a) == QMetaType::QString || maplite::qt::variantTypeId(b) == QMetaType::QString) {
         const QColor ca = MapboxStyle::parseColor(a.toString());
         const QColor cb = MapboxStyle::parseColor(b.toString());
         if (ca.isValid() && cb.isValid()) {
@@ -693,7 +694,7 @@ int fontWeightFromLayout(const QJsonObject& layout, double zoom, const Feature& 
     const QVariant v = MapboxStyle::evaluateExpression(layout.value(QStringLiteral("text-font")),
                                                        zoom, &feature);
     QString joined;
-    if (v.metaType().id() == QMetaType::QVariantList) {
+    if (maplite::qt::variantTypeId(v) == QMetaType::QVariantList) {
         for (const QVariant& item : v.toList()) {
             joined += item.toString().toLower() + QLatin1Char(' ');
         }
@@ -811,7 +812,7 @@ QColor evalColor(const QJsonObject& obj, const char* key, double zoom, const Fea
         return fallback;
     }
     const QVariant v = MapboxStyle::evaluateExpression(obj.value(k), zoom, feat);
-    if (v.metaType().id() == QMetaType::QColor) {
+    if (maplite::qt::variantTypeId(v) == QMetaType::QColor) {
         const QColor c = v.value<QColor>();
         return c.isValid() ? c : fallback;
     }
@@ -1168,9 +1169,9 @@ QImage MapboxStyle::renderTile(const format::MvtTile& tile, int zoom, int tileSi
                 }
                 QPen pen(lineColor, width * pixelScale, Qt::SolidLine, cap, join);
                 if (hasDashArray) {
-                    QList<qreal> dashPattern;
+                    QVector<qreal> dashPattern;
                     const QVariant dv = evaluateExpression(dashExpr, z, feat.get());
-                    if (dv.metaType().id() == QMetaType::QVariantList) {
+                    if (maplite::qt::variantTypeId(dv) == QMetaType::QVariantList) {
                         for (const QVariant& item : dv.toList()) {
                             double len = 0.0;
                             if (toNumber(item, &len) && len > 0.0) {

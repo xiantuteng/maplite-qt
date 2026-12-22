@@ -161,7 +161,13 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 
 ### 3.6 矢量数据与矢量瓦片（`maplite::format` / `maplite::geom`）
 
-- **几何**：`Point` / `LineString` / `Polygon`（耳切三角化）；`Feature` + `Style`（Fill/Stroke/Circle/Text）。
+- **几何**：`Point` / `LineString` / `Polygon`（耳切三角化）及 `Multi*` / `Circle` / `GeometryCollection`；`Feature` + `Style`。
+- **要素样式与符号（`style::Style` / `VectorStyleRenderer`）**：
+  - 点符号：`CircleStyle`、`RegularShapeStyle`（圆/方/三角/菱形/五边形/六边形/星形/十字/X/Plus/通用 points+radius2）、`IconStyle`（本地文件、qrc、data URI、QImage；缩放/旋转/锚点/位移/透明度/着色）；
+  - 线面：`Fill`（纯色/纹理图案）、`Stroke`（线宽、`lineDash`/`lineDashOffset`、端点与连接样式）、洞、MultiPolygon、Circle 几何；
+  - 注记：`TextStyle`（字体、填充、描边光晕、背景框与内边距、偏移/旋转、对齐、沿折线排布）；
+  - 样式叠加：`Feature::setStyle(s)` / `setStyles()`、`VectorLayer::setStyle()` / `setStyles()` / `setStyleFunction()` / `setMultiStyleFunction()`，支持 `zIndex`、图层组透明度/显隐递归与图层缩放范围；
+  - 屏幕空间 `QPainter` 绘制，命中测试会按显式点符号半径扩展像素容差。
 - **`GeoJsonFormat`**：FeatureCollection 解析/导出，坐标按 `dataProjection` → `featureProjection` 变换。
 - **`MvtFormat`（MVT v2.1）**：
   - 零外部 Protobuf 代码生成依赖，内置 Wire 解析（Varint / ZigZag / Length-Delimited）；
@@ -244,7 +250,7 @@ demo-maplite-qt/
 │   ├── reproj/     # TileReprojector
 │   ├── source/     # XYZ / OfflineDirectory / MBTiles / Vector / VectorTile / Terrain / Model*
 │   ├── layer/      # BaseLayer 及各类图层
-│   ├── render/     # MapCamera, TerrainMeshBuilder, RayPicker, MapRenderer
+│   ├── render/     # MapCamera, TerrainMeshBuilder, RayPicker, MapRenderer, VectorStyleRenderer
 │   └── qt/         # QtCompat, LayerListModel, MapWidget
 ├── src/            # 与 include 对应实现
 ├── demo/           # 桌面演示 / 交互验证程序
@@ -252,7 +258,7 @@ demo-maplite-qt/
 │   └── verify_all.sh            # Qt5+Qt6 一键全量验证
 ├── assets/
 │   ├── tiles/      # 离线 XYZ / demo_raster.mbtiles / demo_vector.mbtiles
-│   ├── vector/     # demo_features.geojson
+│   ├── vector/     # demo_features.geojson, marker_pin.png
 │   ├── terrain/    # demo_mountain.asc
 │   └── models/     # landmark_tower / modern_building / survey_drone (.obj+.mtl)
 └── tests/          # 按步骤配套的 QtTest + test_functional_verification（接入 CTest）

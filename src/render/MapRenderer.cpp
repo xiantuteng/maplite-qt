@@ -108,18 +108,6 @@ void main(){
 }
 )";
 
-const char* kVectorVS = R"(#version 330 core
-layout(location=0) in vec3 aPos;
-uniform mat4 uMVP;
-void main(){ gl_Position = uMVP * vec4(aPos, 1.0); }
-)";
-
-const char* kVectorFS = R"(#version 330 core
-uniform vec4 uColor;
-out vec4 FragColor;
-void main(){ FragColor = uColor; }
-)";
-
 const char* kModelVS = R"(#version 330 core
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
@@ -368,7 +356,6 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
         || !compileProgram(kGlobeVS, kGlobeFS, progGlobe_)
         || !compileProgram(kAtmoVS, kAtmoFS, progAtmo_)
         || !compileProgram(kStarVS, kStarFS, progStars_)
-        || !compileProgram(kVectorVS, kVectorFS, progVector_)
         || !compileProgram(kModelVS, kModelFS, progModel_)) {
         release();
         return false;
@@ -398,15 +385,6 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
     gl_->glEnableVertexAttribArray(2);
     gl_->glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
                                reinterpret_cast<void*>(6 * sizeof(float)));
-
-    gl_->glGenVertexArrays(1, &lineVao_);
-    gl_->glGenBuffers(1, &lineVbo_);
-    gl_->glBindVertexArray(lineVao_);
-    gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
-    gl_->glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_DYNAMIC_DRAW);
-    gl_->glEnableVertexAttribArray(0);
-    gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
-    gl_->glBindVertexArray(0);
 
     atmosphereMesh_ = buildAtmosphereMesh(160, 80, 1.038f);
     northCapMesh_ = buildPolarCapMesh(true, 160);
@@ -492,7 +470,6 @@ void MapRenderer::release()
     delProg(progGlobe_);
     delProg(progAtmo_);
     delProg(progStars_);
-    delProg(progVector_);
     delProg(progModel_);
 
     auto delBuf = [&](GLuint& vao, GLuint& vbo) {
@@ -507,7 +484,6 @@ void MapRenderer::release()
     };
     delBuf(skyVao_, skyVbo_);
     delBuf(quadVao_, quadVbo_);
-    delBuf(lineVao_, lineVbo_);
 
     ready_ = false;
     gl_ = nullptr;
@@ -2823,75 +2799,6 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
     }
 }
 
-void MapRenderer::drawVectors(const Map& map, const MapCamera& camera)
-{
-    const Coordinate origin = camera.origin();
-    const QMatrix4x4 mvp = camera.viewProjection();
-    gl_->glUseProgram(progVector_);
-    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progVector_, "uMVP"), 1, GL_FALSE,
-                            mvp.constData());
-    gl_->glDisable(GL_DEPTH_TEST);
-    // 线宽随物理像素比放大（GL 线宽上限有限，夹在 1..4）。
-    gl_->glLineWidth(static_cast<float>(std::clamp(pixelRatio_, 1.0, 4.0)));
-
-    for (const auto& layer : map.layers()) {
-        if (!layer || !layer->visible() || layer->layerType() != LayerType::Vector) {
-            continue;
-        }
-        auto* vl = dynamic_cast<layer::VectorLayer*>(layer.get());
-        if (!vl || !vl->source()) {
-            continue;
-        }
-        for (const auto& feat : vl->source()->features()) {
-            if (!feat || !feat->geometry()) {
-                continue;
-            }
-            QVector<float> pts;
-            const auto* ls = dynamic_cast<const geom::LineString*>(feat->geometry().get());
-            const auto* pt = dynamic_cast<const geom::Point*>(feat->geometry().get());
-            const auto* poly = dynamic_cast<const geom::Polygon*>(feat->geometry().get());
-            if (ls) {
-                for (const Coordinate& c : ls->coordinates()) {
-                    pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
-                        << 1.f;
-                }
-                gl_->glUniform4f(gl_->glGetUniformLocation(progVector_, "uColor"), 0.1f, 0.7f, 1.f,
-                                 static_cast<float>(layer->opacity()));
-                gl_->glBindVertexArray(lineVao_);
-                gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
-                gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
-                                  GL_DYNAMIC_DRAW);
-                gl_->glDrawArrays(GL_LINE_STRIP, 0, pts.size() / 3);
-            } else if (pt && !pt->isEmpty()) {
-                const Coordinate& c = pt->coordinate();
-                pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
-                    << 2.f;
-                gl_->glUniform4f(gl_->glGetUniformLocation(progVector_, "uColor"), 1.f, 0.4f, 0.2f,
-                                 static_cast<float>(layer->opacity()));
-                gl_->glBindVertexArray(lineVao_);
-                gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
-                gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
-                                  GL_DYNAMIC_DRAW);
-                gl_->glPointSize(6.f * static_cast<float>(pixelRatio_));
-                gl_->glDrawArrays(GL_POINTS, 0, 1);
-            } else if (poly && !poly->rings().isEmpty()) {
-                for (const Coordinate& c : poly->rings().first()) {
-                    pts << static_cast<float>(c.x - origin.x) << static_cast<float>(c.y - origin.y)
-                        << 1.f;
-                }
-                gl_->glUniform4f(gl_->glGetUniformLocation(progVector_, "uColor"), 0.2f, 0.85f, 0.45f,
-                                 0.45f * static_cast<float>(layer->opacity()));
-                gl_->glBindVertexArray(lineVao_);
-                gl_->glBindBuffer(GL_ARRAY_BUFFER, lineVbo_);
-                gl_->glBufferData(GL_ARRAY_BUFFER, pts.size() * int(sizeof(float)), pts.constData(),
-                                  GL_DYNAMIC_DRAW);
-                gl_->glDrawArrays(GL_LINE_LOOP, 0, pts.size() / 3);
-            }
-        }
-    }
-    gl_->glEnable(GL_DEPTH_TEST);
-}
-
 void MapRenderer::drawModels(const Map& map, const MapCamera& camera)
 {
     Q_UNUSED(map);
@@ -2990,7 +2897,6 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
         drawGlobe3D(map, camera);
     } else {
         drawTiles2D(map, camera);
-        drawVectors(map, camera);
         drawModels(map, camera);
     }
     trimGpuCaches();

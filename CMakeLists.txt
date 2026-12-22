@@ -117,6 +117,7 @@ set(MLQT_SOURCES
     src/render/RayPicker.cpp
     src/render/MapCamera.cpp
     src/render/MapRenderer.cpp
+    src/render/VectorStyleRenderer.cpp
     src/layer/BaseLayer.cpp
     src/interaction/Interaction.cpp
     src/control/Control.cpp
@@ -186,6 +187,7 @@ if(MLQT_BUILD_TESTS)
     mlqt_add_test(test_camera_and_map_widget tests/test_camera_and_map_widget.cpp)
     mlqt_add_test(test_hidpi_display tests/test_hidpi_display.cpp)
     mlqt_add_test(test_functional_verification tests/test_functional_verification.cpp)
+    mlqt_add_test(test_vector_style_symbols tests/test_vector_style_symbols.cpp)
     mlqt_add_test(test_ol_core_and_sphere tests/test_ol_core_and_sphere.cpp)
     mlqt_add_test(test_ol_geom_and_wkt tests/test_ol_geom_and_wkt.cpp)
     mlqt_add_test(test_ol_style_layer_and_sources tests/test_ol_style_layer_and_sources.cpp)

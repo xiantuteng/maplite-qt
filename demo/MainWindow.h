@@ -26,6 +26,8 @@ private slots:
     void onLoadModel();
     void onCursorMoved(double lon, double lat, double elev);
     void onProjectionChanged(int index);
+    void onSymbolModeChanged(int index);
+    void onDrawModeChanged(int index);
 
 private:
     maplite::qt::MapWidget* mapWidget_ = nullptr;
@@ -34,4 +36,7 @@ private:
     QLabel* statusLabel_ = nullptr;
     QComboBox* baseMapCombo_ = nullptr;
     QComboBox* projectionCombo_ = nullptr;
+    QComboBox* symbolCombo_ = nullptr;
+    QComboBox* drawCombo_ = nullptr;
+    int drawCounter_ = 0;
 };

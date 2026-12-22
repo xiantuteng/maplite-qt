@@ -37,11 +37,17 @@ public:
     void setStyle(style::Style style) { style_ = std::move(style); }
     void clearStyle() { style_.reset(); }
 
+    /** 单要素多符号样式列表（优先于单一样式 style()）。 */
+    const std::optional<style::StyleList>& styles() const { return styles_; }
+    void setStyles(style::StyleList styles) { styles_ = std::move(styles); }
+    void clearStyles() { styles_.reset(); }
+
 private:
     QString id_;
     std::shared_ptr<geom::Geometry> geometry_;
     QVariantMap properties_;
     std::optional<style::Style> style_;
+    std::optional<style::StyleList> styles_;
 };
 
 } // namespace maplite

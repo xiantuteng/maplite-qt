@@ -378,7 +378,7 @@ QVector<std::shared_ptr<Feature>> Map::getFeaturesAtPixel(const QPointF& pixel, 
             continue;
         }
         for (const auto& f : vl->source()->features()) {
-            if (!f || !f->geometry()) {
+            if (!f || !f->geometry() || f->geometry()->isEmpty()) {
                 continue;
             }
             const Coordinate closest = f->geometry()->closestPoint(coord);
@@ -386,7 +386,42 @@ QVector<std::shared_ptr<Feature>> Map::getFeaturesAtPixel(const QPointF& pixel, 
             if (!closest.isValid()) {
                 continue;
             }
-            if (coord.distance2D(closest) <= tol + 1e-9) {
+            double featureTol = tol;
+            const GeometryType gt = f->geometry()->type();
+            if (gt == GeometryType::Point || gt == GeometryType::MultiPoint) {
+                // 显式点符号按符号半径扩大命中范围（圆/规则符号/图标尺寸）。
+                double symbolPx = 0.0;
+                const style::StyleList styles = vl->resolveStyles(*f, view_->resolution());
+                for (const style::Style& st : styles) {
+                    if (st.icon) {
+                        const style::IconStyle& ic = *st.icon;
+                        const double disp = std::hypot(ic.displacement.x(), ic.displacement.y());
+                        if (ic.imgSize.width() > 0.0 && ic.imgSize.height() > 0.0) {
+                            symbolPx = std::max(symbolPx,
+                                0.5 * std::hypot(ic.imgSize.width(), ic.imgSize.height())
+                                    * std::max(0.0, static_cast<double>(ic.scale)) + disp);
+                        } else {
+                            symbolPx = std::max(symbolPx, 12.0 + disp);
+                        }
+                    } else if (st.regularShape) {
+                        const style::RegularShapeStyle& rs = *st.regularShape;
+                        const double r = std::max(std::abs(static_cast<double>(rs.radius)),
+                                                  std::abs(static_cast<double>(rs.radius2)))
+                            * std::max(0.0, static_cast<double>(rs.scale));
+                        const double disp = std::hypot(rs.displacement.x(), rs.displacement.y());
+                        symbolPx = std::max(symbolPx, r + disp);
+                    } else if (st.circle) {
+                        const double disp = std::hypot(st.circle->displacement.x(),
+                                                       st.circle->displacement.y());
+                        symbolPx = std::max(symbolPx,
+                            std::abs(static_cast<double>(st.circle->radius)) + disp);
+                    }
+                }
+                if (symbolPx > 0.0) {
+                    featureTol = std::max(featureTol, symbolPx * view_->resolution());
+                }
+            }
+            if (coord.distance2D(closest) <= featureTol + 1e-9) {
                 hits.push_back(f);
             }
         }

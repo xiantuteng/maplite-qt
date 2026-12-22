@@ -1,4 +1,5 @@
 #include "maplite/format/MvtFormat.h"
+#include "maplite/qt/QtCompat.h"
 #include "maplite/geom/Geometry.h"
 
 #include <QUuid>
@@ -471,7 +472,7 @@ QByteArray encodeValueMessage(const QVariant& v)
 {
     ProtoWriter w;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    const int typeId = v.metaType().id();
+    const int typeId = maplite::qt::variantTypeId(v);
 #else
     const int typeId = static_cast<int>(v.type());
 #endif

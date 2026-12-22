@@ -185,7 +185,6 @@ private:
     void drawTiles2D(const Map& map, const MapCamera& camera);
     void drawGlobe3D(const Map& map, const MapCamera& camera);
     void drawTerrain3D(const Map& map, const MapCamera& camera);
-    void drawVectors(const Map& map, const MapCamera& camera);
     void drawModels(const Map& map, const MapCamera& camera);
     void initCelestialCatalog();
     GpuMesh buildGlobeTileMesh(const TileCoord& coord, int segments, bool applyTerrain = true) const;
@@ -210,15 +209,12 @@ private:
     GLuint progGlobe_ = 0;
     GLuint progAtmo_ = 0;
     GLuint progStars_ = 0;
-    GLuint progVector_ = 0;
     GLuint progModel_ = 0;
 
     GLuint quadVao_ = 0;
     GLuint quadVbo_ = 0;
     GLuint skyVao_ = 0;
     GLuint skyVbo_ = 0;
-    GLuint lineVao_ = 0;
-    GLuint lineVbo_ = 0;
     GLuint starVao_ = 0;
     GLuint starVbo_ = 0;
     int starVertexCount_ = 0;

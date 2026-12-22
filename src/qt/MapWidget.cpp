@@ -3,7 +3,9 @@
 #include "maplite/control/Control.h"
 #include "maplite/core/Projection.h"
 #include "maplite/feature/GeoJsonFormat.h"
+#include "maplite/interaction/Interaction.h"
 #include "maplite/layer/BaseLayer.h"
+#include "maplite/render/VectorStyleRenderer.h"
 #include "maplite/qt/QtCompat.h"
 #include "maplite/source/ModelLoader.h"
 #include "maplite/source/TerrainSource.h"
@@ -56,6 +58,19 @@ MapWidget::MapWidget(QWidget* parent)
     vectorLayer->setName(QStringLiteral("Vectors"));
     vectorLayer->setSource(vectorSource_);
     vectorLayer->setZIndex(10);
+    {
+        style::Style baseStyle;
+        baseStyle.fill->color = QColor(46, 160, 110, 96);
+        baseStyle.stroke->color = QColor(24, 120, 84, 230);
+        baseStyle.stroke->width = 2.0f;
+        style::CircleStyle circle;
+        circle.radius = 6.0f;
+        circle.fill.color = QColor(255, 122, 48, 240);
+        circle.stroke.color = QColor(255, 255, 255, 240);
+        circle.stroke.width = 1.5f;
+        baseStyle.circle = circle;
+        vectorLayer->setStyle(baseStyle);
+    }
     map_->addLayer(vectorLayer);
 
     connect(map_->view(), &View::viewChanged, this, QOverload<>::of(&MapWidget::update));
@@ -351,6 +366,40 @@ void MapWidget::applyDisplayOptions(bool force)
         lastEffectivePixelRatio_ = pr;
         updateTileTextureBudget();
     }
+}
+
+void MapWidget::drawVectorFeatures()
+{
+    if (!map_ || !glReady_ || map_->view()->mode() == ViewMode::Mode3D) {
+        return;
+    }
+    QPainter p(this);
+    render::VectorStyleRenderer::paint(p, *map_, camera_);
+    // 绘制中草图（DrawInteraction::sketch）样式预览
+    render::VectorStyleRenderContext ctx;
+    ctx.mvp = camera_.viewProjection();
+    ctx.origin = camera_.origin();
+    ctx.viewport = camera_.viewportSize();
+    ctx.resolution = map_->view()->resolution();
+    ctx.viewRotation = map_->view()->rotation();
+    style::Style sketchStyle;
+    sketchStyle.fill = style::Fill{QColor(45, 140, 255, 70)};
+    style::Stroke sketchStroke{QColor(20, 110, 230, 235), 2.0f};
+    sketchStroke.lineDash = {6.0f, 4.0f};
+    sketchStyle.stroke = sketchStroke;
+    style::CircleStyle handle;
+    handle.radius = 5.0f;
+    handle.fill = style::Fill{QColor(255, 255, 255, 240)};
+    handle.stroke = style::Stroke{QColor(20, 110, 230, 255), 2.0f};
+    sketchStyle.circle = handle;
+    for (const auto& interaction : map_->interactions()) {
+        auto* draw = dynamic_cast<DrawInteraction*>(interaction.get());
+        if (!draw || !draw->drawing() || !draw->sketch()) {
+            continue;
+        }
+        render::VectorStyleRenderer::paintGeometry(p, sketchStyle, *draw->sketch(), ctx);
+    }
+    p.end();
 }
 
 void MapWidget::drawScreenLabels()
@@ -979,6 +1028,7 @@ void MapWidget::paintGL()
     }
     syncRendererSources();
     renderer_.render(*map_, camera_);
+    drawVectorFeatures();
     drawScreenLabels();
     drawScaleLineHud();
     if (renderer_.hasActiveTileFades() && !fadeRepaintScheduled_) {
@@ -1129,40 +1179,10 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
         emit modelClicked(modelId);
     }
 
-    // Nearest vector feature hit in screen space (point/line/polygon centroid proxy).
-    if (vectorSource_) {
-        QString bestId;
-        double bestDist2 = 12.0 * 12.0; // px^2 threshold
-        for (const auto& feat : vectorSource_->features()) {
-            if (!feat || !feat->geometry()) {
-                continue;
-            }
-            Extent ext = feat->geometry()->extent();
-            if (!ext.isValid()) {
-                continue;
-            }
-            const Coordinate centerMerc = ext.center();
-            const Coordinate local(centerMerc.x - camera_.origin().x,
-                                   centerMerc.y - camera_.origin().y, 0.0);
-            const QMatrix4x4 mvp = camera_.viewProjection();
-            const QVector3D clip = mvp.map(QVector3D(static_cast<float>(local.x),
-                                                    static_cast<float>(local.y), 0.f));
-            if (clip.z() < -1.f || clip.z() > 1.f) {
-                continue;
-            }
-            const double sx = (clip.x() * 0.5 + 0.5) * width();
-            const double sy = (1.0 - (clip.y() * 0.5 + 0.5)) * height();
-            const double dx = sx - lastMouse_.x();
-            const double dy = sy - lastMouse_.y();
-            const double d2 = dx * dx + dy * dy;
-            if (d2 < bestDist2) {
-                bestDist2 = d2;
-                bestId = feat->id();
-            }
-        }
-        if (!bestId.isEmpty()) {
-            emit featureClicked(bestId);
-        }
+    // 命中要素：按样式符号半径与几何最近点统一拾取（点/线/面）。
+    const QVector<std::shared_ptr<Feature>> hits = map_->getFeaturesAtPixel(lastMouse_, 6.0);
+    if (!hits.isEmpty() && hits.first()) {
+        emit featureClicked(hits.first()->id());
     }
 }
 

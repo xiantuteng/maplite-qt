@@ -1,6 +1,10 @@
 #include "MainWindow.h"
 
 #include "maplite/core/View.h"
+#include "maplite/feature/Style.h"
+#include "maplite/geom/Geometry.h"
+#include "maplite/interaction/Interaction.h"
+#include "maplite/layer/BaseLayer.h"
 #include "maplite/qt/LayerListModel.h"
 #include "maplite/qt/MapWidget.h"
 #include "maplite/source/XYZTileSource.h"
@@ -10,7 +14,9 @@
 #include <QDockWidget>
 #include <QFileDialog>
 #include <QInputDialog>
+#include <QImage>
 #include <QLabel>
+#include <QPainter>
 #include <QListView>
 #include <QSignalBlocker>
 #include <QStatusBar>
@@ -18,6 +24,204 @@
 #include <QToolTip>
 #include <QWidget>
 #include <cmath>
+
+
+namespace {
+
+maplite::style::Style textLabelStyle(const QString& text, double offsetY, bool linePlacement)
+{
+    maplite::style::Style s;
+    s.fill.reset();
+    s.stroke.reset();
+    maplite::style::TextStyle t;
+    t.text = text;
+    t.fontSize = 12.0f;
+    t.bold = true;
+    t.fill = maplite::style::Fill{QColor(22, 42, 72)};
+    maplite::style::Stroke halo;
+    halo.color = QColor(255, 255, 255, 235);
+    halo.width = 3.0f;
+    t.stroke = halo;
+    t.textAlign = maplite::style::TextAlign::Center;
+    t.textBaseline = maplite::style::TextBaseline::Middle;
+    t.offsetY = offsetY;
+    t.placement = linePlacement ? maplite::style::TextPlacement::LineString
+                                : maplite::style::TextPlacement::Point;
+    s.text = t;
+    return s;
+}
+
+QImage hatchPatternImage()
+{
+    QImage img(14, 14, QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor(42, 150, 96, 150), 3.0, Qt::SolidLine, Qt::FlatCap));
+    p.drawLine(QPointF(-3, 16), QPointF(16, -3));
+    p.drawLine(QPointF(4, 20), QPointF(20, 4));
+    p.end();
+    return img;
+}
+
+maplite::style::MultiStyleFunction combinedSymbolStyles()
+{
+    return [pattern = hatchPatternImage()](const maplite::Feature& feature, double) {
+        using namespace maplite;
+        style::StyleList styles;
+        const auto geom = feature.geometry();
+        if (!geom) {
+            return styles;
+        }
+        const QString name = feature.property(QStringLiteral("name")).toString();
+        switch (geom->type()) {
+        case GeometryType::Point:
+        case GeometryType::MultiPoint: {
+            style::Style iconStyle;
+            iconStyle.fill.reset();
+            iconStyle.stroke.reset();
+            style::IconStyle icon;
+            icon.src = QStringLiteral(MLQT_ASSETS_DIR "/vector/marker_pin.png");
+            icon.scale = 0.55f;
+            icon.anchor = QPointF(0.5, 1.0);
+            iconStyle.icon = icon;
+            styles.append(iconStyle);
+            if (!name.isEmpty()) {
+                styles.append(textLabelStyle(name, -44.0, false));
+            }
+            break;
+        }
+        case GeometryType::LineString:
+        case GeometryType::MultiLineString: {
+            style::Style casing;
+            casing.fill.reset();
+            casing.stroke = style::Stroke{QColor(18, 84, 160, 72), 7.0f, {}, Qt::RoundCap,
+                                          Qt::RoundJoin};
+            styles.append(casing);
+            style::Style core;
+            core.fill.reset();
+            style::Stroke stroke;
+            stroke.color = QColor(28, 132, 235);
+            stroke.width = 2.6f;
+            stroke.lineDash = {10.0f, 6.0f};
+            stroke.lineCap = Qt::RoundCap;
+            core.stroke = stroke;
+            styles.append(core);
+            if (!name.isEmpty()) {
+                styles.append(textLabelStyle(name, 0.0, true));
+            }
+            break;
+        }
+        case GeometryType::Polygon:
+        case GeometryType::MultiPolygon:
+        case GeometryType::Circle: {
+            style::Style area;
+            style::Fill fill;
+            fill.color = QColor(58, 168, 104, 80);
+            fill.pattern = pattern;
+            area.fill = fill;
+            style::Stroke outline;
+            outline.color = QColor(22, 110, 66, 230);
+            outline.width = 2.2f;
+            outline.lineDash = {7.0f, 4.0f};
+            area.stroke = outline;
+            styles.append(area);
+            if (!name.isEmpty()) {
+                style::Style label = textLabelStyle(name, 0.0, false);
+                if (label.text) {
+                    style::Fill bg;
+                    bg.color = QColor(255, 255, 255, 205);
+                    label.text->backgroundFill = bg;
+                    label.text->padding = QSizeF(5.0, 2.0);
+                }
+                styles.append(label);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        return styles;
+    };
+}
+
+maplite::style::MultiStyleFunction geometricSymbolStyles()
+{
+    return [](const maplite::Feature& feature, double) {
+        using namespace maplite;
+        style::StyleList styles;
+        const auto geom = feature.geometry();
+        if (!geom) {
+            return styles;
+        }
+        const QString name = feature.property(QStringLiteral("name")).toString();
+        switch (geom->type()) {
+        case GeometryType::Point:
+        case GeometryType::MultiPoint: {
+            style::Style starStyle;
+            starStyle.fill.reset();
+            starStyle.stroke.reset();
+            style::RegularShapeStyle star;
+            star.shape = style::RegularShapeType::Star;
+            star.radius = 13.0f;
+            star.radius2 = 5.5f;
+            star.fill = style::Fill{QColor(255, 178, 28, 255)};
+            style::Stroke starStroke;
+            starStroke.color = QColor(138, 72, 0, 255);
+            starStroke.width = 1.8f;
+            star.stroke = starStroke;
+            starStyle.regularShape = star;
+            styles.append(starStyle);
+
+            style::Style inner;
+            inner.fill.reset();
+            inner.stroke.reset();
+            style::CircleStyle dot;
+            dot.radius = 3.2f;
+            dot.fill = style::Fill{QColor(255, 255, 255, 255)};
+            dot.stroke = style::Stroke{QColor(138, 72, 0, 220), 1.2f};
+            inner.circle = dot;
+            styles.append(inner);
+            if (!name.isEmpty()) {
+                styles.append(textLabelStyle(name, -22.0, false));
+            }
+            break;
+        }
+        case GeometryType::LineString:
+        case GeometryType::MultiLineString: {
+            style::Style line;
+            line.fill.reset();
+            style::Stroke st;
+            st.color = QColor(214, 92, 36);
+            st.width = 3.0f;
+            st.lineJoin = Qt::RoundJoin;
+            line.stroke = st;
+            styles.append(line);
+            if (!name.isEmpty()) {
+                styles.append(textLabelStyle(name, 0.0, true));
+            }
+            break;
+        }
+        case GeometryType::Polygon:
+        case GeometryType::MultiPolygon:
+        case GeometryType::Circle: {
+            style::Style area;
+            area.fill = style::Fill{QColor(66, 132, 208, 92)};
+            area.stroke = style::Stroke{QColor(28, 82, 156, 235), 2.0f};
+            styles.append(area);
+            if (!name.isEmpty()) {
+                styles.append(textLabelStyle(name, 0.0, false));
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        return styles;
+    };
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -102,6 +306,26 @@ MainWindow::MainWindow(QWidget* parent)
     toolbar->addWidget(projectionCombo_);
     connect(projectionCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MainWindow::onProjectionChanged);
+
+    symbolCombo_ = new QComboBox(this);
+    symbolCombo_->addItem(QStringLiteral("综合符号"), 0);
+    symbolCombo_->addItem(QStringLiteral("几何符号"), 1);
+    symbolCombo_->addItem(QStringLiteral("基础样式"), 2);
+    toolbar->addWidget(new QLabel(QStringLiteral(" 要素符号: "), this));
+    toolbar->addWidget(symbolCombo_);
+    connect(symbolCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            &MainWindow::onSymbolModeChanged);
+
+    drawCombo_ = new QComboBox(this);
+    drawCombo_->addItem(QStringLiteral("浏览"), -1);
+    drawCombo_->addItem(QStringLiteral("绘制点"), static_cast<int>(maplite::DrawType::Point));
+    drawCombo_->addItem(QStringLiteral("绘制线"), static_cast<int>(maplite::DrawType::LineString));
+    drawCombo_->addItem(QStringLiteral("绘制面"), static_cast<int>(maplite::DrawType::Polygon));
+    drawCombo_->addItem(QStringLiteral("绘制圆"), static_cast<int>(maplite::DrawType::Circle));
+    toolbar->addWidget(new QLabel(QStringLiteral(" 绘制: "), this));
+    toolbar->addWidget(drawCombo_);
+    connect(drawCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            &MainWindow::onDrawModeChanged);
 
     auto* previewCheck = new QCheckBox(QStringLiteral("预览缓存"), this);
     previewCheck->setChecked(mapWidget_->tilePreviewEnabled());
@@ -191,6 +415,7 @@ MainWindow::MainWindow(QWidget* parent)
                 QToolTip::showText(QCursor::pos(), text, mapWidget_);
             });
     layerModel_->refresh();
+    onSymbolModeChanged(0);
 }
 
 void MainWindow::onModeToggle()
@@ -274,4 +499,90 @@ void MainWindow::onCursorMoved(double lon, double lat, double elev)
                               .arg(mapWidget_->pitchDeg(), 0, 'f', 1)
                               .arg(mapWidget_->rotationDeg(), 0, 'f', 1)
                               .arg(mapWidget_->viewMode() == maplite::ViewMode::Mode3D ? "3D" : "2D"));
+}
+
+void MainWindow::onSymbolModeChanged(int index)
+{
+    if (!mapWidget_ || !mapWidget_->map()) {
+        return;
+    }
+    auto baseLayer = mapWidget_->map()->layerById(QStringLiteral("vectors"));
+    auto* vectorLayer = dynamic_cast<maplite::layer::VectorLayer*>(baseLayer.get());
+    if (!vectorLayer) {
+        return;
+    }
+    const int mode = symbolCombo_ ? symbolCombo_->itemData(index).toInt() : index;
+    vectorLayer->setStyleFunction({});
+    vectorLayer->setMultiStyleFunction({});
+    vectorLayer->setStyles({});
+    switch (mode) {
+    case 0:
+        vectorLayer->setMultiStyleFunction(combinedSymbolStyles());
+        statusLabel_->setText(QStringLiteral("要素符号：图标/星形/文字注记 + 虚线 + 纹理面"));
+        break;
+    case 1:
+        vectorLayer->setMultiStyleFunction(geometricSymbolStyles());
+        statusLabel_->setText(QStringLiteral("要素符号：规则几何符号（星形+圆点）+ 文字注记"));
+        break;
+    default: {
+        maplite::style::Style base;
+        base.fill = maplite::style::Fill{QColor(46, 160, 110, 96)};
+        base.stroke = maplite::style::Stroke{QColor(24, 120, 84, 230), 2.0f};
+        maplite::style::CircleStyle circle;
+        circle.radius = 6.0f;
+        circle.fill = maplite::style::Fill{QColor(255, 122, 48, 240)};
+        circle.stroke = maplite::style::Stroke{QColor(255, 255, 255, 240), 1.5f};
+        base.circle = circle;
+        vectorLayer->setStyle(base);
+        statusLabel_->setText(QStringLiteral("要素符号：基础点线面样式"));
+        break;
+    }
+    }
+    mapWidget_->update();
+}
+
+void MainWindow::onDrawModeChanged(int index)
+{
+    if (!mapWidget_ || !mapWidget_->map()) {
+        return;
+    }
+    maplite::Map* map = mapWidget_->map();
+    const auto interactions = map->interactions();
+    for (const auto& interaction : interactions) {
+        if (dynamic_cast<maplite::DrawInteraction*>(interaction.get())) {
+            map->removeInteraction(interaction.get());
+        }
+    }
+    const int drawType = drawCombo_ ? drawCombo_->itemData(index).toInt() : -1;
+    if (drawType < 0) {
+        mapWidget_->unsetCursor();
+        if (statusLabel_) {
+            statusLabel_->setText(QStringLiteral("浏览模式：可拖拽平移地图"));
+        }
+        mapWidget_->update();
+        return;
+    }
+    auto draw = std::make_shared<maplite::DrawInteraction>(
+        mapWidget_->demoVectorSource(), static_cast<maplite::DrawType>(drawType));
+    map->addInteraction(draw);
+    connect(draw.get(), &maplite::DrawInteraction::drawEnd, this,
+            [this](std::shared_ptr<maplite::Feature> feature) {
+                if (feature) {
+                    feature->properties().insert(QStringLiteral("name"),
+                                                 QStringLiteral("绘制 %1").arg(++drawCounter_));
+                }
+                mapWidget_->update();
+            });
+    connect(draw.get(), &maplite::DrawInteraction::drawAbort, this, [this]() {
+        mapWidget_->update();
+        if (statusLabel_) {
+            statusLabel_->setText(QStringLiteral("已取消当前绘制"));
+        }
+    });
+    mapWidget_->setCursor(Qt::CrossCursor);
+    if (statusLabel_) {
+        statusLabel_->setText(QStringLiteral("绘制模式：左键加顶点，双击/回车完成，Esc 取消"));
+    }
+    mapWidget_->setFocus();
+    mapWidget_->update();
 }

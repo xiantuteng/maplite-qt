@@ -6,6 +6,7 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions_3_3_Core>
 #include <QPointF>
+#include <QVariant>
 #include <QWheelEvent>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -55,6 +56,14 @@ inline void configureHighDpi() {
 #if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
+#endif
+}
+
+inline int variantTypeId(const QVariant& v) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    return v.metaType().id();
+#else
+    return static_cast<int>(v.type());
 #endif
 }
 

@@ -74,9 +74,21 @@ void VectorLayer::setStyle(const style::Style& style)
     emit changed();
 }
 
+void VectorLayer::setStyles(const style::StyleList& styles)
+{
+    styles_ = styles;
+    emit changed();
+}
+
 void VectorLayer::setStyleFunction(style::StyleFunction fn)
 {
     styleFunction_ = std::move(fn);
+    emit changed();
+}
+
+void VectorLayer::setMultiStyleFunction(style::MultiStyleFunction fn)
+{
+    multiStyleFunction_ = std::move(fn);
     emit changed();
 }
 
@@ -88,7 +100,30 @@ style::Style VectorLayer::resolveStyle(const Feature& feature, double resolution
     if (styleFunction_) {
         return styleFunction_(feature, resolution);
     }
+    if (!styles_.isEmpty()) {
+        return styles_.first();
+    }
     return style_;
+}
+
+style::StyleList VectorLayer::resolveStyles(const Feature& feature, double resolution) const
+{
+    if (feature.styles()) {
+        return *feature.styles();
+    }
+    if (feature.style()) {
+        return style::StyleList{*feature.style()};
+    }
+    if (multiStyleFunction_) {
+        return multiStyleFunction_(feature, resolution);
+    }
+    if (styleFunction_) {
+        return style::StyleList{styleFunction_(feature, resolution)};
+    }
+    if (!styles_.isEmpty()) {
+        return styles_;
+    }
+    return style::StyleList{style_};
 }
 
 void VectorTileLayer::setSource(source::VectorTileSource* source)

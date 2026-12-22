@@ -100,14 +100,24 @@ public:
 
     void setStyle(const style::Style& style);
     const style::Style& style() const { return style_; }
+    /** 多个样式按顺序叠加绘制（类似 OpenLayers Style[]）。 */
+    void setStyles(const style::StyleList& styles);
+    const style::StyleList& styles() const { return styles_; }
     void setStyleFunction(style::StyleFunction fn);
     const style::StyleFunction& styleFunction() const { return styleFunction_; }
+    void setMultiStyleFunction(style::MultiStyleFunction fn);
+    const style::MultiStyleFunction& multiStyleFunction() const { return multiStyleFunction_; }
+    /** 解析要素最终生效的单个样式（兼容旧接口）。 */
     style::Style resolveStyle(const Feature& feature, double resolution) const;
+    /** 解析要素最终生效的样式列表（支持要素多样式、图层样式列表与样式函数）。 */
+    style::StyleList resolveStyles(const Feature& feature, double resolution) const;
 
 private:
     source::VectorSource* source_ = nullptr;
     style::Style style_;
+    style::StyleList styles_;
     style::StyleFunction styleFunction_;
+    style::MultiStyleFunction multiStyleFunction_;
 };
 
 class VectorTileLayer : public BaseLayer {
