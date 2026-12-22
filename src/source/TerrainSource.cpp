@@ -542,7 +542,16 @@ void OnlineTerrainSource::setMaxZoom(int maxZoom)
 
 void OnlineTerrainSource::setActiveZoom(int z)
 {
-    activeZoom_ = std::clamp(z, 0, maxZoom_);
+    const int clamped = std::clamp(z, 0, maxZoom_);
+    if (activeZoom_ == clamped) {
+        return;
+    }
+    activeZoom_ = clamped;
+    // Drop queued requests from stale zoom levels; in-flight requests may still
+    // finish and populate warm caches, but new prefetches should focus on the
+    // current zoom to avoid request storms while zooming.
+    pendingQueue_.clear();
+    pendingKeys_.clear();
 }
 
 void OnlineTerrainSource::setMemoryCacheCapacity(int tiles)
@@ -685,6 +694,12 @@ void OnlineTerrainSource::requestTile(const TileCoord& coord)
         return;
     }
 
+    // Cap the pending queue: tiles are requested in screen-priority order, so
+    // ignoring farther tiles beyond the cap prevents long backlogs during zooms.
+    constexpr int kMaxPending = 32;
+    if (pendingQueue_.size() >= kMaxPending) {
+        return;
+    }
     pendingKeys_.insert(key);
     pendingQueue_.append(tc);
     drainPendingQueue();

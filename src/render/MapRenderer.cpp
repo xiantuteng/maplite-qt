@@ -9,13 +9,11 @@
 #include "maplite/qt/QtCompat.h"
 #include "maplite/render/RayPicker.h"
 #include "maplite/render/TerrainMeshBuilder.h"
-#include "maplite/render/VectorStyleRenderer.h"
 #include "maplite/source/ProceduralTileGenerator.h"
 #include "maplite/source/TileCoord.h"
 #include "maplite/source/VectorSource.h"
 
 #include <QImage>
-#include <QPainter>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
@@ -76,8 +74,6 @@ in float vDist;
 in float vScreenY;
 out vec4 FragColor;
 uniform sampler2D uTex;
-uniform sampler2D uOverlayTex;
-uniform int uHasOverlay;
 uniform int uMode; // 0 imagery, 1 hypsometric, 2 hillshade
 uniform vec3 uLightDir;
 uniform float uOpacity;
@@ -96,10 +92,6 @@ void main(){
   if (uMode == 1) color = hypo * ndl;
   else if (uMode == 2) color = vec3(ndl);
   else color = tex.rgb * ndl;
-  if (uHasOverlay == 1) {
-    vec4 ov = texture(uOverlayTex, vUV);
-    color = mix(color, ov.rgb, ov.a);
-  }
   float alpha = uOpacity * (uMode == 0 ? tex.a : 1.0);
   if (uFogEnabled == 1) {
     // Soft Amap-style horizon haze. Low tilt keeps a pale, translucent wash over
@@ -378,6 +370,12 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
         release();
         return false;
     }
+    if (!vectorGl_.initialize(gl_)) {
+        release();
+        return false;
+    }
+    vectorGl_.setTerrainSource(terrain_);
+    vectorGl_.setVerticalExaggeration(verticalExaggeration_);
 
     // Fullscreen quad for sky (-1..1)
     const float sky[] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
@@ -426,10 +424,10 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
 
 void MapRenderer::release()
 {
-    vectorsDrawnToTerrain_ = false;
+    if (vectorGl_.isReady()) {
+        vectorGl_.release();
+    }
     if (!gl_) {
-        vectorOverlayTextureCache_.clear();
-        vectorOverlaySignatureValid_ = false;
         ready_ = false;
         return;
     }
@@ -479,8 +477,6 @@ void MapRenderer::release()
         }
     }
     models_.clear();
-    clearVectorOverlayTextures();
-    vectorOverlaySignatureValid_ = false;
 
     auto delProg = [&](GLuint& p) {
         if (p) {
@@ -574,116 +570,6 @@ void MapRenderer::clearTileTextures()
         destroyTexture(it.value());
         it = textureCache_.erase(it);
     }
-}
-
-void MapRenderer::clearVectorOverlayTextures()
-{
-    for (auto it = vectorOverlayTextureCache_.begin();
-         it != vectorOverlayTextureCache_.end(); ++it) {
-        destroyTexture(it.value());
-    }
-    vectorOverlayTextureCache_.clear();
-    vectorOverlaySignatureValid_ = false;
-}
-
-uint64_t MapRenderer::computeVectorOverlaySignature(const Map& map) const
-{
-    uint64_t hash = 1469598103934665603ull;
-    auto mix = [&hash](uint64_t v) {
-        hash ^= v;
-        hash *= 1099511628211ull;
-    };
-    auto mixString = [&](const QString& text) {
-        for (const QChar ch : text) {
-            mix(static_cast<uint64_t>(ch.unicode()));
-        }
-        mix(0x1f);
-    };
-    const View* view = map.view();
-    const double viewZoom = view ? view->zoom() : 0.0;
-    mixString(view ? view->projectionCode() : QString());
-    mix(static_cast<uint64_t>(tilePixelSize()));
-    mix(static_cast<uint64_t>(std::llround(pixelRatio_ * 1000.0)));
-
-    std::function<void(layer::BaseLayer*, double, bool)> walk =
-        [&](layer::BaseLayer* l, double parentOpacity, bool parentVisible) {
-            if (!l) {
-                return;
-            }
-            const bool visible = parentVisible && l->visible();
-            const double opacity = parentOpacity * std::clamp(l->opacity(), 0.0, 1.0);
-            mix(0x9e3779b97f4a7c15ull);
-            mix(static_cast<uint64_t>(l->layerType()));
-            mixString(l->id());
-            mix(visible ? 1u : 0u);
-            mix(static_cast<uint64_t>(std::llround(opacity * 1000.0)));
-            mix(static_cast<uint64_t>(static_cast<uint32_t>(l->zIndex())));
-            if (l->layerType() == LayerType::LayerGroup) {
-                if (auto* group = dynamic_cast<layer::LayerGroup*>(l)) {
-                    for (const auto& child : group->layers()) {
-                        walk(child.get(), opacity, visible);
-                    }
-                }
-            } else if (auto* vl = dynamic_cast<layer::VectorLayer*>(l)) {
-                mix(reinterpret_cast<quintptr>(vl->source()));
-                mix(vl->source() ? vl->source()->revision() : 0u);
-                mix(vl->styleRevision());
-                mix(static_cast<uint64_t>(std::llround(vl->minZoom() * 100.0)));
-                mix(static_cast<uint64_t>(std::llround(vl->maxZoom() * 100.0)));
-                mix((viewZoom >= vl->minZoom() && viewZoom <= vl->maxZoom()) ? 1u : 0u);
-            }
-        };
-    for (const auto& layer : map.layers()) {
-        walk(layer.get(), 1.0, true);
-    }
-    return hash;
-}
-
-GLuint MapRenderer::acquireVectorOverlayTexture(const Map& map, const TileCoord& tc,
-                                                const Extent& canonicalTileExtent,
-                                                double styleResolution)
-{
-    if (!gl_) {
-        return 0;
-    }
-    const QString key = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
-    auto it = vectorOverlayTextureCache_.find(key);
-    if (it != vectorOverlayTextureCache_.end()) {
-        it.value().lastUsed = ++useClock_;
-        return it.value().id;
-    }
-    const int texSize = tilePixelSize();
-    QImage image(texSize, texSize, QImage::Format_ARGB32_Premultiplied);
-    image.fill(Qt::transparent);
-    {
-        QPainter painter(&image);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.setRenderHint(QPainter::TextAntialiasing, true);
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        const double logicalSize = 256.0;
-        const double scale = static_cast<double>(texSize) / logicalSize;
-        painter.scale(scale, scale);
-        VectorStyleRenderer::paintTile(painter, map, canonicalTileExtent, 256, styleResolution);
-    }
-    bool anyAlpha = false;
-    for (int y = 0; y < texSize && !anyAlpha; ++y) {
-        const QRgb* line = reinterpret_cast<const QRgb*>(image.constScanLine(y));
-        for (int x = 0; x < texSize; ++x) {
-            if (qAlpha(line[x]) != 0) {
-                anyAlpha = true;
-                break;
-            }
-        }
-    }
-    GpuTexture tex;
-    tex.lastUsed = ++useClock_;
-    if (anyAlpha) {
-        gl_->glActiveTexture(GL_TEXTURE0);
-        tex = uploadTexture(image);
-        tex.lastUsed = ++useClock_;
-    }
-    auto inserted = vectorOverlayTextureCache_.insert(key, tex);
-    return inserted.value().id;
 }
 
 QVector<MapRenderer::ScreenLabel> MapRenderer::takeScreenLabels()
@@ -883,25 +769,6 @@ void MapRenderer::trimGpuCaches()
         }
         destroyTexture(victim.value());
         terrainOverlayCache_.erase(victim);
-    }
-    while (vectorOverlayTextureCache_.size() > vectorOverlayTextureCacheCapacity_) {
-        auto victim = vectorOverlayTextureCache_.end();
-        quint64 oldest = std::numeric_limits<quint64>::max();
-        for (auto it = vectorOverlayTextureCache_.begin();
-             it != vectorOverlayTextureCache_.end(); ++it) {
-            if (it->lastUsed > frameStartClock_) {
-                continue;
-            }
-            if (it->lastUsed < oldest) {
-                oldest = it->lastUsed;
-                victim = it;
-            }
-        }
-        if (victim == vectorOverlayTextureCache_.end()) {
-            break;
-        }
-        destroyTexture(victim.value());
-        vectorOverlayTextureCache_.erase(victim);
     }
 }
 
@@ -2016,34 +1883,43 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     double extMinY = c.y - diag;
     double extMaxY = c.y + diag;
     if (tilted) {
-        // Expand extent to cover the tilted perspective frustum toward the horizon.
+        // Sample a denser screen grid and project to ground to approximate the actual
+        // tilted frustum footprint (avoids the old symmetric max-reach square).
         const double maxReach = halfH * 4.5;
-        const double sampleX[] = {0.0, static_cast<double>(vp.width()) * 0.5, static_cast<double>(vp.width())};
-        const double sampleY[] = {static_cast<double>(vp.height()) * 0.2,
-                                  static_cast<double>(vp.height()) * 0.5,
-                                  static_cast<double>(vp.height())};
-        for (double sx : sampleX) {
-            for (double sy : sampleY) {
+        constexpr int kCols = 5;
+        constexpr int kRows = 5;
+        bool any = false;
+        double sMinX = c.x;
+        double sMaxX = c.x;
+        double sMinY = c.y;
+        double sMaxY = c.y;
+        for (int iy = 0; iy < kRows; ++iy) {
+            const double sy = (static_cast<double>(vp.height()) - 1.0)
+                * static_cast<double>(iy) / static_cast<double>(kRows - 1);
+            for (int ix = 0; ix < kCols; ++ix) {
+                const double sx = (static_cast<double>(vp.width()) - 1.0)
+                    * static_cast<double>(ix) / static_cast<double>(kCols - 1);
                 const Coordinate g = camera.screenToGround(sx, sy);
                 if (!g.isFinite()) {
                     continue;
                 }
                 const double dx = std::clamp(g.x - c.x, -maxReach, maxReach);
                 const double dy = std::clamp(g.y - c.y, -maxReach, maxReach);
-                extMinX = std::min(extMinX, c.x + dx);
-                extMaxX = std::max(extMaxX, c.x + dx);
-                extMinY = std::min(extMinY, c.y + dy);
-                extMaxY = std::max(extMaxY, c.y + dy);
+                sMinX = std::min(sMinX, c.x + dx);
+                sMaxX = std::max(sMaxX, c.x + dx);
+                sMinY = std::min(sMinY, c.y + dy);
+                sMaxY = std::max(sMaxY, c.y + dy);
+                any = true;
             }
         }
-        // Symmetric pad so rotating the tilted map never reveals missing corners.
-        const double pad = std::max(extMaxX - c.x, std::max(c.x - extMinX,
-                            std::max(extMaxY - c.y, c.y - extMinY)));
-        const double clampedPad = std::min(pad * 1.08, maxReach);
-        extMinX = c.x - clampedPad;
-        extMaxX = c.x + clampedPad;
-        extMinY = c.y - clampedPad;
-        extMaxY = c.y + clampedPad;
+        if (any) {
+            const double padX = std::max((sMaxX - sMinX) * 0.05, halfW * 0.05);
+            const double padY = std::max((sMaxY - sMinY) * 0.05, halfH * 0.05);
+            extMinX = sMinX - padX;
+            extMaxX = sMaxX + padX;
+            extMinY = sMinY - padY;
+            extMaxY = sMaxY + padY;
+        }
     }
     const Extent viewExt(extMinX, extMinY, extMaxX, extMaxY);
 
@@ -2171,6 +2047,57 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             tiles.append(PrioritizedTile{canonical, tileExt, dx * dx + dy * dy});
         }
     }
+    // Frustum culling of tiles in the (possibly tilted) square tile range.
+    {
+        const QMatrix4x4 cullMvp = camera.viewProjection();
+        const double veForCull = std::max(0.5, verticalExaggeration_);
+        const double minZ = (terrain_ && terrain_->isValid())
+            ? std::min(0.0, static_cast<double>(terrain_->minElevation()) * veForCull) - 50000.0
+            : -50000.0;
+        const double maxZ = (terrain_ && terrain_->isValid())
+            ? std::max(0.0, static_cast<double>(terrain_->maxElevation()) * veForCull) + 5000.0
+            : 5000.0;
+        auto potentiallyVisible = [&](const Extent& te) -> bool {
+            const double xs[2] = {te.minX - c.x, te.maxX - c.x};
+            const double ys[2] = {te.minY - c.y, te.maxY - c.y};
+            const double zs[2] = {minZ, maxZ};
+            bool allRight = true;
+            bool allLeft = true;
+            bool allTop = true;
+            bool allBottom = true;
+            for (double x : xs) {
+                for (double y : ys) {
+                    for (double z : zs) {
+                        const QVector4D clip =
+                            cullMvp * QVector4D(static_cast<float>(x), static_cast<float>(y),
+                                                static_cast<float>(z), 1.0f);
+                        if (!(clip.w() > 1e-4f)) {
+                            return true; // conservative when crossing the near plane
+                        }
+                        const float lim = clip.w() * 1.02f;
+                        if (!(clip.x() > lim)) {
+                            allRight = false;
+                        }
+                        if (!(clip.x() < -lim)) {
+                            allLeft = false;
+                        }
+                        if (!(clip.y() > lim)) {
+                            allTop = false;
+                        }
+                        if (!(clip.y() < -lim)) {
+                            allBottom = false;
+                        }
+                    }
+                }
+            }
+            return !(allRight || allLeft || allTop || allBottom);
+        };
+        tiles.erase(std::remove_if(tiles.begin(), tiles.end(),
+                                   [&](const PrioritizedTile& item) {
+                                       return !potentiallyVisible(item.extent);
+                                   }),
+                    tiles.end());
+    }
     std::sort(tiles.begin(), tiles.end(),
               [](const PrioritizedTile& a, const PrioritizedTile& b) { return a.dist2 < b.dist2; });
 
@@ -2178,19 +2105,6 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     if (useTerrainRelief) {
         terrain_->setActiveZoomHint(z);
     }
-    const bool useVectorOverlay = useTerrainRelief && terrainVectorOverlayEnabled_;
-    vectorsDrawnToTerrain_ = useVectorOverlay;
-    if (useVectorOverlay) {
-        const uint64_t overlaySig = computeVectorOverlaySignature(map);
-        if (!vectorOverlaySignatureValid_ || overlaySig != vectorOverlaySignature_) {
-            clearVectorOverlayTextures();
-            vectorOverlaySignature_ = overlaySig;
-            vectorOverlaySignatureValid_ = true;
-        }
-    } else if (vectorOverlaySignatureValid_) {
-        clearVectorOverlayTextures();
-    }
-
     const QMatrix4x4 mvp = camera.viewProjection();
     if (useTerrainRelief) {
         gl_->glEnable(GL_DEPTH_TEST);
@@ -2214,11 +2128,8 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), 0.4f, 0.3f, 0.85f);
     }
     const GLint locOpacity = gl_->glGetUniformLocation(progTerrain_, "uOpacity");
-    const GLint locHasOverlay = gl_->glGetUniformLocation(progTerrain_, "uHasOverlay");
     gl_->glUniform1f(locOpacity, 1.f);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uTex"), 0);
-    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uOverlayTex"), 1);
-    gl_->glUniform1i(locHasOverlay, 0);
     // Straight horizontal horizon haze driven by tilt angle. Keep it hidden at
     // shallow tilts and reveal both strength and band height smoothly as pitch
     // grows, so a small tilt stays map-only and the blue horizon expands gradually.
@@ -2254,10 +2165,17 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         QVector<quint8> valid(kExtStride * kExtStride, 0);
         terrain_->sampleTileGridWithMargin(tc, kExtStride, margin, elev.data(), valid.data());
 
+        bool allValid = true;
+        for (int i = 0; i < valid.size(); ++i) {
+            if (!valid[i]) {
+                allValid = false;
+                break;
+            }
+        }
         // Keep edge continuity when a neighbor sample is missing: fill from the
         // 8-neighborhood, iterate until stable, then fall back to the nearest
         // valid sample / tile mean so no vertex drops to 0 when the tile has data.
-        {
+        if (!allValid) {
             const QVector<float> origElev = elev;
             const QVector<quint8> origValid = valid;
             const int nb[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1},
@@ -2557,11 +2475,13 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             return 16;
         }
         if (dist2 < 16.0) {
-            return 10;
+            return 8;
         }
-        return 6;
+        return 4;
     };
 
+    qint64 terrainMeshBuildNanos = 0;
+    int terrainMeshesBuiltThisFrame = 0;
     const auto getTerrain2DMesh = [&](const TileCoord& tc, const Extent& te,
                                       double& outCx, double& outCy) -> const GpuMesh* {
         if (!useTerrainRelief) {
@@ -2595,8 +2515,17 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                                  .arg(isReprojected ? viewProj : QString());
         auto it = terrain2DMeshCache_.find(mKey);
         if (it == terrain2DMeshCache_.end()) {
+            if (terrainMeshBuildBudgetMs_ > 0.0 && terrainMeshesBuiltThisFrame > 0
+                && static_cast<double>(terrainMeshBuildNanos) * 1e-6
+                    >= terrainMeshBuildBudgetMs_) {
+                return nullptr; // keep frame smooth; build remaining meshes over next frames
+            }
+            QElapsedTimer buildTimer;
+            buildTimer.start();
             CachedMesh entry;
             entry.mesh = buildTerrain2DMesh(tc, te, outCx, outCy, segs);
+            terrainMeshBuildNanos += buildTimer.nsecsElapsed();
+            ++terrainMeshesBuiltThisFrame;
             entry.lastUsed = ++useClock_;
             it = terrain2DMeshCache_.insert(mKey, entry);
         } else {
@@ -2612,15 +2541,10 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
 
     auto drawQuad = [&](const Extent& te, GLuint texId,
                         float u0, float v0, float u1, float v1,
-                        float opacity = 1.f, GLuint overlayTexId = 0) {
+                        float opacity = 1.f) {
         gl_->glUniform1f(locOpacity, opacity);
-        gl_->glUniform1i(locHasOverlay, overlayTexId ? 1 : 0);
         gl_->glActiveTexture(GL_TEXTURE0);
         gl_->glBindTexture(GL_TEXTURE_2D, texId);
-        gl_->glActiveTexture(GL_TEXTURE1);
-        // 未启用叠加时也绑定有效纹理，避免驱动对空纹理单元的告警。
-        gl_->glBindTexture(GL_TEXTURE_2D, overlayTexId ? overlayTexId : texId);
-        gl_->glActiveTexture(GL_TEXTURE0);
         if (useTerrainRelief && currentTileCoord.z >= 0) {
             double cx = 0.0;
             double cy = 0.0;
@@ -2806,10 +2730,6 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         if (useTerrainRelief) {
             terrain_->prefetchTile(tc);
         }
-        GLuint overlayTexId = 0;
-        if (useVectorOverlay) {
-            overlayTexId = acquireVectorOverlayTexture(map, tc, grid.tileExtent(tc), gridRes);
-        }
         const QString key = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
         auto texIt = textureCache_.find(key);
         if (texIt == textureCache_.end()) {
@@ -2876,7 +2796,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                     if (!drawCachedPreview(tc, te, wrapOffsetX) && curTex.prevId != 0) {
                         drawQuad(te, curTex.prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
                     }
-                    drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, alpha, overlayTexId);
+                    drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, alpha);
                     continue;
                 }
                 curTex.fading = false;
@@ -2885,18 +2805,18 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                     curTex.prevId = 0;
                 }
             }
-            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f, overlayTexId);
+            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
             continue;
         }
 
         if (!tilePreviewEnabled_) {
-            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f, overlayTexId);
+            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
             continue;
         }
 
         // Draw placeholder underneath only if no ancestor preview fully covers the tile.
         if (!drawCachedPreview(tc, te, wrapOffsetX)) {
-            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f, overlayTexId);
+            drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, 1.f);
         }
     }
 
@@ -2948,9 +2868,7 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
                          ? 2
                          : (terrainMode_ == TerrainRenderMode::Hypsometric ? 1 : 1);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uMode"), mode);
-    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uHasOverlay"), 0);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uTex"), 0);
-    gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uOverlayTex"), 1);
     gl_->glUniform3f(gl_->glGetUniformLocation(progTerrain_, "uLightDir"), 0.35f, 0.25f, 0.9f);
     gl_->glUniform1f(gl_->glGetUniformLocation(progTerrain_, "uOpacity"), 1.f);
     gl_->glUniform1i(gl_->glGetUniformLocation(progTerrain_, "uFogEnabled"), 0);
@@ -2963,9 +2881,6 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
         textureCache_.insert(QStringLiteral("__white__"), uploadTexture(img.copy()));
     }
     fallback = textureCache_[QStringLiteral("__white__")];
-    gl_->glActiveTexture(GL_TEXTURE1);
-    gl_->glBindTexture(GL_TEXTURE_2D, fallback.id);
-    gl_->glActiveTexture(GL_TEXTURE0);
 
     for (int x = minX; x <= maxX; ++x) {
         for (int y = minY; y <= maxY; ++y) {
@@ -3120,6 +3035,7 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
         drawGlobe3D(map, camera);
     } else {
         drawTiles2D(map, camera);
+        vectorGl_.draw(map, camera);
         drawModels(map, camera);
     }
     trimGpuCaches();

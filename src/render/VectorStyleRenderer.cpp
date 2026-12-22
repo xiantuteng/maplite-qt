@@ -234,14 +234,18 @@ QImage iconImageForStyle(const style::IconStyle& icon)
 
 bool projectCoord(const Coordinate& c, const VectorStyleRenderContext& ctx, QPointF* out)
 {
-    Coordinate shifted = c;
-    if (ctx.coordinateTransform) {
-        shifted = ctx.coordinateTransform(shifted);
+    double z = 0.0;
+    if (ctx.elevationSampler) {
+        double sampled = 0.0;
+        if (ctx.elevationSampler(c, &sampled) && std::isfinite(sampled)) {
+            z = sampled;
+        }
     }
+    Coordinate shifted = c;
     if (ctx.worldOffsetX != 0.0) {
         shifted.x += ctx.worldOffsetX;
     }
-    return VectorStyleRenderer::projectPoint(shifted, ctx.origin, ctx.mvp, ctx.viewport, out);
+    return VectorStyleRenderer::projectPoint(shifted, ctx.origin, ctx.mvp, ctx.viewport, out, z);
 }
 
 QPointF projectOrInvalid(const Coordinate& c, const VectorStyleRenderContext& ctx, bool* ok)
@@ -730,14 +734,16 @@ void paintPolygonGeometry(QPainter& p, const style::Style& style,
 } // namespace
 
 bool VectorStyleRenderer::projectPoint(const Coordinate& coord, const Coordinate& origin,
-                                       const QMatrix4x4& mvp, const QSize& viewport, QPointF* out)
+                                       const QMatrix4x4& mvp, const QSize& viewport, QPointF* out,
+                                       double z)
 {
     if (!coord.isFinite() || viewport.width() <= 0 || viewport.height() <= 0) {
         return false;
     }
     const float lx = static_cast<float>(coord.x - origin.x);
     const float ly = static_cast<float>(coord.y - origin.y);
-    const QVector4D clip = mvp * QVector4D(lx, ly, 0.0f, 1.0f);
+    const float lz = static_cast<float>(std::isfinite(z) ? z : 0.0);
+    const QVector4D clip = mvp * QVector4D(lx, ly, lz, 1.0f);
     if (!(clip.w() > 1e-6f) || !std::isfinite(clip.w())) {
         return false;
     }
@@ -1001,6 +1007,55 @@ QVector<VectorLayerEntry> collectVisibleVectorLayers(const Map& map)
     return entries;
 }
 
+QVector<double> computeWorldOffsets(const Map& map, const MapCamera& camera, const QSize& viewport)
+{
+    QVector<double> offsets;
+    offsets.append(0.0);
+    const View* view = map.view();
+    if (!view) {
+        return offsets;
+    }
+    const proj::Projection viewProjInfo =
+        proj::ProjectionRegistry::instance().get(view->projectionCode());
+    const Extent projExtent = viewProjInfo.extent();
+    if (!viewProjInfo.canWrapX() || !projExtent.isValid() || !(projExtent.width() > 0.0)) {
+        return offsets;
+    }
+    Extent visExt = view->calculateExtent(viewport.width(), viewport.height());
+    if (view->pitch() > 1.0) {
+        const double sampleX[] = {0.0, static_cast<double>(viewport.width()) * 0.5,
+                                  static_cast<double>(viewport.width())};
+        const double sampleY[] = {static_cast<double>(viewport.height()) * 0.2,
+                                  static_cast<double>(viewport.height()) * 0.5,
+                                  static_cast<double>(viewport.height())};
+        for (double sx : sampleX) {
+            for (double sy : sampleY) {
+                bool ok = false;
+                const Coordinate g = camera.screenToGround(sx, sy, 0.0, &ok);
+                if (ok && g.isFinite()) {
+                    visExt.expand(g);
+                }
+            }
+        }
+    }
+    if (!visExt.isValid()) {
+        return offsets;
+    }
+    const double span = projExtent.width();
+    int kMin = static_cast<int>(std::ceil((visExt.minX - projExtent.maxX) / span - 1e-9));
+    int kMax = static_cast<int>(std::floor((visExt.maxX - projExtent.minX) / span + 1e-9));
+    kMin = std::max(kMin, -32);
+    kMax = std::min(kMax, 32);
+    if (kMax >= kMin && (kMin != 0 || kMax != 0)) {
+        offsets.clear();
+        offsets.reserve(kMax - kMin + 1);
+        for (int k = kMin; k <= kMax; ++k) {
+            offsets.append(static_cast<double>(k) * span);
+        }
+    }
+    return offsets;
+}
+
 void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCamera& camera)
 {
     const View* view = map.view();
@@ -1023,48 +1078,7 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
 
     // 世界循环：当视图横向范围超出投影世界范围（例如缩小到全球视图）时，
     // 在相邻世界副本的偏移处重复绘制矢量要素。
-    QVector<double> worldOffsets;
-    worldOffsets.append(0.0);
-    {
-        const proj::Projection viewProjInfo =
-            proj::ProjectionRegistry::instance().get(view->projectionCode());
-        const Extent projExtent = viewProjInfo.extent();
-        if (viewProjInfo.canWrapX() && projExtent.isValid() && projExtent.width() > 0.0) {
-            Extent visExt = view->calculateExtent(viewport.width(), viewport.height());
-            if (view->pitch() > 1.0) {
-                const double sampleX[] = {0.0, static_cast<double>(viewport.width()) * 0.5,
-                                          static_cast<double>(viewport.width())};
-                const double sampleY[] = {static_cast<double>(viewport.height()) * 0.2,
-                                          static_cast<double>(viewport.height()) * 0.5,
-                                          static_cast<double>(viewport.height())};
-                for (double sx : sampleX) {
-                    for (double sy : sampleY) {
-                        bool ok = false;
-                        const Coordinate g = camera.screenToGround(sx, sy, 0.0, &ok);
-                        if (ok && g.isFinite()) {
-                            visExt.expand(g);
-                        }
-                    }
-                }
-            }
-            if (visExt.isValid()) {
-                const double span = projExtent.width();
-                int kMin = static_cast<int>(
-                    std::ceil((visExt.minX - projExtent.maxX) / span - 1e-9));
-                int kMax = static_cast<int>(
-                    std::floor((visExt.maxX - projExtent.minX) / span + 1e-9));
-                kMin = std::max(kMin, -32);
-                kMax = std::min(kMax, 32);
-                if (kMax >= kMin && (kMin != 0 || kMax != 0)) {
-                    worldOffsets.clear();
-                    worldOffsets.reserve(kMax - kMin + 1);
-                    for (int k = kMin; k <= kMax; ++k) {
-                        worldOffsets.append(static_cast<double>(k) * span);
-                    }
-                }
-            }
-        }
-    }
+    const QVector<double> worldOffsets = computeWorldOffsets(map, camera, viewport);
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -1110,37 +1124,185 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
     painter.restore();
 }
 
-void VectorStyleRenderer::paintTile(QPainter& painter, const Map& map, const Extent& tileExtentMerc,
-                                    int logicalSize, double styleResolution)
+
+namespace {
+
+QVector<Coordinate> densifySymbolLine(const QVector<Coordinate>& coords, double step)
 {
-    const View* view = map.view();
-    if (!view || logicalSize <= 0 || !tileExtentMerc.isValid()
-        || !(tileExtentMerc.width() > 0.0) || !(tileExtentMerc.height() > 0.0)) {
+    if (coords.size() < 2) {
+        return coords;
+    }
+    const double s = std::max(1e-9, step);
+    QVector<Coordinate> out;
+    out.reserve(coords.size() * 2);
+    for (int i = 0; i + 1 < coords.size(); ++i) {
+        const Coordinate& a = coords.at(i);
+        const Coordinate& b = coords.at(i + 1);
+        out.append(a);
+        const double dx = b.x - a.x;
+        const double dy = b.y - a.y;
+        const double len = std::hypot(dx, dy);
+        if (len > s && std::isfinite(len)) {
+            int n = static_cast<int>(std::ceil(len / s));
+            n = std::clamp(n, 1, 512);
+            for (int k = 1; k < n; ++k) {
+                const double t = static_cast<double>(k) / static_cast<double>(n);
+                out.append(Coordinate(a.x + dx * t, a.y + dy * t));
+            }
+        }
+    }
+    out.append(coords.last());
+    return out;
+}
+
+void paintLineSymbolGeometry(QPainter& p, const style::Style& style,
+                             const QVector<Coordinate>& coords,
+                             const VectorStyleRenderContext& ctx)
+{
+    if (!style.text) {
         return;
     }
-    const QString viewProj = view->projectionCode();
-    const bool reprojected = viewProj.compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) != 0;
-
-    VectorStyleRenderContext ctx;
-    ctx.origin = Coordinate(tileExtentMerc.minX, tileExtentMerc.maxY);
-    ctx.mvp.setToIdentity();
-    ctx.mvp.ortho(0.f, static_cast<float>(tileExtentMerc.width()),
-                  static_cast<float>(-tileExtentMerc.height()), 0.f, -1.f, 1.f);
-    ctx.viewport = QSize(logicalSize, logicalSize);
-    ctx.resolution = std::max(1e-12, styleResolution);
-    ctx.viewRotation = 0.0;
-    if (reprojected) {
-        ctx.coordinateTransform = [viewProj](const Coordinate& c) {
-            return proj::transform(c, viewProj, QStringLiteral("EPSG:3857"));
-        };
+    if (coords.size() < 2) {
+        if (coords.size() == 1) {
+            QPointF pt;
+            if (projectCoord(coords.first(), ctx, &pt)) {
+                drawTextAtPoint(p, *style.text, pt, ctx);
+            }
+        }
+        return;
     }
+    if (style.text->placement == style::TextPlacement::LineString) {
+        QVector<Coordinate> sample = coords;
+        if (ctx.elevationSampler) {
+            sample = densifySymbolLine(coords, std::max(1e-9, ctx.resolution * 12.0));
+        }
+        QVector<QPointF> projected;
+        buildLinePath(sample, ctx, &projected);
+        QVector<QPointF> segment;
+        for (const QPointF& pt : projected) {
+            if (std::isnan(pt.x()) || std::isnan(pt.y())) {
+                if (segment.size() >= 2) {
+                    drawTextAlongPolyline(p, *style.text, segment);
+                }
+                segment.clear();
+            } else {
+                segment.append(pt);
+            }
+        }
+        if (segment.size() >= 2) {
+            drawTextAlongPolyline(p, *style.text, segment);
+        }
+    } else {
+        const Coordinate center = geom::LineString(coords).extent().center();
+        QPointF pt;
+        if (projectCoord(center, ctx, &pt)) {
+            drawTextAtPoint(p, *style.text, pt, ctx);
+        }
+    }
+}
 
+void paintSymbolGeometry(QPainter& p, const style::Style& style, const geom::Geometry& geometry,
+                         const VectorStyleRenderContext& ctx)
+{
+    if (geometry.isEmpty()) {
+        return;
+    }
+    switch (geometry.type()) {
+    case GeometryType::Point: {
+        const auto& pt = static_cast<const geom::Point&>(geometry);
+        if (!pt.isEmpty()) {
+            paintPointGeometry(p, style, pt.coordinate(), ctx);
+        }
+        break;
+    }
+    case GeometryType::MultiPoint: {
+        const auto& mp = static_cast<const geom::MultiPoint&>(geometry);
+        for (const Coordinate& c : mp.coordinates()) {
+            paintPointGeometry(p, style, c, ctx);
+        }
+        break;
+    }
+    case GeometryType::LineString: {
+        const auto& ls = static_cast<const geom::LineString&>(geometry);
+        paintLineSymbolGeometry(p, style, ls.coordinates(), ctx);
+        break;
+    }
+    case GeometryType::MultiLineString: {
+        const auto& mls = static_cast<const geom::MultiLineString&>(geometry);
+        for (const auto& line : mls.lines()) {
+            paintLineSymbolGeometry(p, style, line, ctx);
+        }
+        break;
+    }
+    case GeometryType::Polygon: {
+        if (style.text) {
+            const auto& poly = static_cast<const geom::Polygon&>(geometry);
+            QPointF pt;
+            if (projectCoord(poly.extent().center(), ctx, &pt)) {
+                drawTextAtPoint(p, *style.text, pt, ctx);
+            }
+        }
+        break;
+    }
+    case GeometryType::MultiPolygon: {
+        if (style.text) {
+            const auto& mp = static_cast<const geom::MultiPolygon&>(geometry);
+            QPointF pt;
+            if (projectCoord(mp.extent().center(), ctx, &pt)) {
+                drawTextAtPoint(p, *style.text, pt, ctx);
+            }
+        }
+        break;
+    }
+    case GeometryType::Circle: {
+        if (style.text) {
+            const auto& circle = static_cast<const geom::Circle&>(geometry);
+            QPointF pt;
+            if (projectCoord(circle.center(), ctx, &pt)) {
+                drawTextAtPoint(p, *style.text, pt, ctx);
+            }
+        }
+        break;
+    }
+    case GeometryType::GeometryCollection: {
+        const auto& gc = static_cast<const geom::GeometryCollection&>(geometry);
+        for (const auto& child : gc.geometries()) {
+            if (child) {
+                paintSymbolGeometry(p, style, *child, ctx);
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+} // namespace
+
+void VectorStyleRenderer::paintSymbols(
+    QPainter& painter, const Map& map, const MapCamera& camera,
+    std::function<bool(const Coordinate&, double* outZ)> elevationSampler)
+{
+    const View* view = map.view();
+    if (!view || view->mode() == ViewMode::Mode3D) {
+        return;
+    }
+    const QSize viewport = camera.viewportSize();
+    if (viewport.width() <= 0 || viewport.height() <= 0) {
+        return;
+    }
     const QVector<VectorLayerEntry> entries = collectVisibleVectorLayers(map);
+    VectorStyleRenderContext ctx;
+    ctx.mvp = camera.viewProjection();
+    ctx.origin = camera.origin();
+    ctx.viewport = viewport;
+    ctx.resolution = view->resolution();
+    ctx.viewRotation = view->rotation();
+    ctx.elevationSampler = std::move(elevationSampler);
+    const QVector<double> worldOffsets = computeWorldOffsets(map, camera, viewport);
     const double zoom = view->zoom();
-    const double resolution = std::max(1e-12, styleResolution);
-    const double margin = resolution * 256.0;
-    const Extent tileFilter(tileExtentMerc.minX - margin, tileExtentMerc.minY - margin,
-                            tileExtentMerc.maxX + margin, tileExtentMerc.maxY + margin);
+    const double resolution = std::max(1e-12, view->resolution());
 
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing, true);
@@ -1158,12 +1320,6 @@ void VectorStyleRenderer::paintTile(QPainter& painter, const Map& map, const Ext
             if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
                 continue;
             }
-            if (!reprojected) {
-                const Extent fe = feature->geometry()->extent();
-                if (fe.isValid() && !fe.intersects(tileFilter)) {
-                    continue;
-                }
-            }
             style::StyleList styles = vl->resolveStyles(*feature, resolution);
             if (styles.isEmpty()) {
                 continue;
@@ -1175,11 +1331,15 @@ void VectorStyleRenderer::paintTile(QPainter& painter, const Map& map, const Ext
                                  });
             }
             for (const style::Style& st : styles) {
-                painter.save();
-                painter.setOpacity(painter.opacity() * entry.opacity);
-                paintGeometry(painter, st, *feature->geometry(), ctx, feature.get());
-                painter.restore();
+                for (double offsetX : worldOffsets) {
+                    painter.save();
+                    painter.setOpacity(painter.opacity() * entry.opacity);
+                    ctx.worldOffsetX = offsetX;
+                    paintSymbolGeometry(painter, st, *feature->geometry(), ctx);
+                    painter.restore();
+                }
             }
+            ctx.worldOffsetX = 0.0;
         }
     }
     painter.restore();

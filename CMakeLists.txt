@@ -118,6 +118,7 @@ set(MLQT_SOURCES
     src/render/MapCamera.cpp
     src/render/MapRenderer.cpp
     src/render/VectorStyleRenderer.cpp
+    src/render/VectorGlRenderer.cpp
     src/layer/BaseLayer.cpp
     src/interaction/Interaction.cpp
     src/control/Control.cpp

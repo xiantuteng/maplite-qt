@@ -170,7 +170,7 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
   - 运行时修改要素符号样式：`VectorSource::setFeatureStyle(id, style)` / `setFeatureStyles(id, styles)` / `clearFeatureStyle(id)`，自动发出 `featureChanged`/`changed` 并触发重绘；
   - 绘制交互橡皮筋：`DrawInteraction` 提供 `sketchStyle()`、`vertices()`、`cursor()`、`sketchChanged()` 与 `featureStyle(s)`，`MapWidget` 实时绘制草图虚线、顶点句柄与跟随光标的弹性预览段（点/线/面/圆）；
   - 屏幕空间 `QPainter` 绘制（平面/俯视视图），命中测试会按显式点符号半径扩展像素容差；
-  - 倾斜地形贴地（D 方案）：`VectorStyleRenderer::paintTile()` 将可见矢量图层按当前样式栅格化到与底图同 UV 的 256 逻辑像素 EPSG:3857 RGBA 瓦片纹理，`MapRenderer` 以 `VectorSource::revision()` / `VectorLayer::styleRevision()` 生成缓存签名并在变更时失效，地形 shader 在同一地形网格上采样叠加纹理（与地形网格完全同源、同一深度缓冲，自动随坡面起伏并被山体遮挡）；平面或俯视视图仍走屏幕空间 `QPainter` 叠加，绘制橡皮筋保持屏幕空间实时预览。
+  - 倾斜地形贴地（C 方案）：`VectorGlRenderer` 在 GPU 上绘制线/面几何——面按地形高程细分缓存三角网、线使用屏幕空间等宽三角形带（顶点着色器按像素扩张，支持虚线/斜接），与地形共享深度缓冲并带深度偏移，随坡面起伏并被山体遮挡；点符号与文字注记由 `VectorStyleRenderer::paintSymbols()` 按地形高程投影后以屏幕空间 billboard 叠加；网格缓存基于 `VectorSource::revision()` / `VectorLayer::styleRevision()` 与地形版本失效；平面或俯视视图仍走屏幕空间 `QPainter` 叠加，橡皮筋保持屏幕空间实时预览；地形渲染增加视锥瓦片剔除、每帧网格构建时间预算、密集采样倾斜视域与在线高程队列去抖。
 - **`GeoJsonFormat`**：FeatureCollection 解析/导出，坐标按 `dataProjection` → `featureProjection` 变换。
 - **`MvtFormat`（MVT v2.1）**：
   - 零外部 Protobuf 代码生成依赖，内置 Wire 解析（Varint / ZigZag / Length-Delimited）；

@@ -220,7 +220,7 @@ void TestFunctionalVerification::verifyTerrainVectorOverlay()
     w.repaint();
     QTest::qWait(50);
     QVERIFY(w.renderer()->vectorsDrawnToTerrain());
-    QVERIFY(w.renderer()->cachedVectorOverlayTextureCount() > 0);
+    QVERIFY(w.renderer()->cachedVectorGlMeshCount() > 0);
     w.hide();
 }
 

@@ -38,8 +38,8 @@ struct VectorStyleRenderContext {
     double viewRotation = 0.0; // 弧度；用于 rotateWithView
     /** 世界循环副本的横向偏移（视图投影单位）；绘制重复世界时由渲染器设置。 */
     double worldOffsetX = 0.0;
-    /** 可选的坐标预处理（例如将非 EPSG:3857 视图投影坐标转换到瓦片墨卡托坐标）。 */
-    std::function<Coordinate(const Coordinate&)> coordinateTransform;
+    /** 符号/注记高程采样（返回用于投影的 z；仅 paintSymbols 使用，不参与面/线细分）。 */
+    std::function<bool(const Coordinate&, double* outZ)> elevationSampler;
 };
 
 /**
@@ -59,12 +59,11 @@ public:
     static void paint(QPainter& painter, const Map& map, const MapCamera& camera);
 
     /**
-     * 将可见矢量图层按当前样式栅格化到单张 EPSG:3857 瓦片。
-     * QPainter 逻辑坐标系：tileExtent 西北角为 (0,0)，东南角为 (logicalSize,logicalSize)，
-     * 样式尺寸按像素（logicalSize=256 对应标准瓦片 CSS 尺寸）。
+     * 仅绘制点符号（圆/规则符号/图标）与文字注记，面/线几何由 GPU 管线负责（C 方案）。
+     * elevationSampler 非空时符号锚点/注记按地形高程投影。
      */
-    static void paintTile(QPainter& painter, const Map& map, const Extent& tileExtentMerc,
-                          int logicalSize, double styleResolution);
+    static void paintSymbols(QPainter& painter, const Map& map, const MapCamera& camera,
+                             std::function<bool(const Coordinate&, double* outZ)> elevationSampler = {});
 
     /** 使用给定上下文绘制单个几何的单个样式。 */
     static void paintGeometry(QPainter& painter, const style::Style& style,
@@ -84,9 +83,10 @@ public:
     static void clearImageCache();
     static int cachedImageCount();
 
-    /** 将投影坐标投影到屏幕逻辑像素；位于相机后方时返回 false。 */
+    /** 将投影坐标（可选 z 高程）投影到屏幕逻辑像素；位于相机后方时返回 false。 */
     static bool projectPoint(const Coordinate& coord, const Coordinate& origin,
-                             const QMatrix4x4& mvp, const QSize& viewport, QPointF* out);
+                             const QMatrix4x4& mvp, const QSize& viewport, QPointF* out,
+                             double z = 0.0);
 };
 
 } // namespace render

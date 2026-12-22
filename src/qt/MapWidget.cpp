@@ -24,6 +24,7 @@
 #include <QSurfaceFormat>
 #include <QWheelEvent>
 #include <algorithm>
+#include <functional>
 #include <cmath>
 
 namespace maplite {
@@ -428,7 +429,38 @@ void MapWidget::drawVectorFeatures()
         return;
     }
     QPainter p(this);
-    if (!renderer_.vectorsDrawnToTerrain()) {
+    if (renderer_.vectorsDrawnToTerrain()) {
+        // C 方案：线/面几何由 GL 贴地管线绘制，这里只叠加屏幕空间点符号与注记。
+        std::function<bool(const Coordinate&, double*)> symbolElevation;
+        if (terrain_ && terrain_->isValid()) {
+            const QString projCode = map_->view()->projectionCode();
+            const bool isWebMercator =
+                projCode.compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) == 0;
+            const double ve = std::max(0.5, verticalExaggeration_);
+            std::shared_ptr<source::TerrainSource> terrain = terrain_;
+            symbolElevation = [terrain, projCode, isWebMercator, ve](
+                                  const Coordinate& c, double* outZ) {
+                if (!terrain || !terrain->isValid()) {
+                    return false;
+                }
+                const Coordinate ll = isWebMercator
+                    ? proj::toLonLat(c)
+                    : proj::transform(c, projCode, QStringLiteral("EPSG:4326"));
+                if (!ll.isFinite()) {
+                    return false;
+                }
+                float elev = 0.f;
+                if (!terrain->sampleElevation(ll.x, ll.y, elev) || !std::isfinite(elev)) {
+                    return false;
+                }
+                if (outZ) {
+                    *outZ = static_cast<double>(elev) * ve;
+                }
+                return true;
+            };
+        }
+        render::VectorStyleRenderer::paintSymbols(p, *map_, camera_, symbolElevation);
+    } else {
         render::VectorStyleRenderer::paint(p, *map_, camera_);
     }
 
