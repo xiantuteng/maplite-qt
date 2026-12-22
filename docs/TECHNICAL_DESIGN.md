@@ -167,6 +167,8 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
   - 线面：`Fill`（纯色/纹理图案）、`Stroke`（线宽、`lineDash`/`lineDashOffset`、端点与连接样式）、洞、MultiPolygon、Circle 几何；
   - 注记：`TextStyle`（字体、填充、描边光晕、背景框与内边距、偏移/旋转、对齐、沿折线排布）；
   - 样式叠加：`Feature::setStyle(s)` / `setStyles()`、`VectorLayer::setStyle()` / `setStyles()` / `setStyleFunction()` / `setMultiStyleFunction()`，支持 `zIndex`、图层组透明度/显隐递归与图层缩放范围；
+  - 运行时修改要素符号样式：`VectorSource::setFeatureStyle(id, style)` / `setFeatureStyles(id, styles)` / `clearFeatureStyle(id)`，自动发出 `featureChanged`/`changed` 并触发重绘；
+  - 绘制交互橡皮筋：`DrawInteraction` 提供 `sketchStyle()`、`vertices()`、`cursor()`、`sketchChanged()` 与 `featureStyle(s)`，`MapWidget` 实时绘制草图虚线、顶点句柄与跟随光标的弹性预览段（点/线/面/圆）；
   - 屏幕空间 `QPainter` 绘制，命中测试会按显式点符号半径扩展像素容差。
 - **`GeoJsonFormat`**：FeatureCollection 解析/导出，坐标按 `dataProjection` → `featureProjection` 变换。
 - **`MvtFormat`（MVT v2.1）**：
@@ -213,7 +215,7 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 
 1. `sky`：天空渐变  
 2. `terrain_tile`：2D 瓦片 / 3D 地形贴图 + 光照 + 设色 + 雾 + 线框  
-3. `vector`：点线面（耳切），3D 贴地防 Z-fighting  
+3. `vector`：矢量要素改由 `VectorStyleRenderer` 在屏幕空间以 `QPainter` 绘制（符号/虚线/填充/注记）  
 4. `model3d`：Blinn-Phong + 选中高亮 + 雾  
 
 #### HiDPI / Retina 显示

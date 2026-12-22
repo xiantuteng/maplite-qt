@@ -46,6 +46,14 @@ public:
      */
     virtual bool sampleTileGrid(const TileCoord& coord, int n, float* outElev,
                                 quint8* outValid = nullptr) const;
+    /**
+     * Sample a regular n×n grid covering the XYZ tile extended by `margin`
+     * (tile fractions, e.g. 1/segments) on every side: u/v run from -margin to
+     * 1+margin, row 0 = north. Used to compute seamless normals across tile
+     * borders with symmetric central differences.
+     */
+    virtual bool sampleTileGridWithMargin(const TileCoord& coord, int n, double margin,
+                                          float* outElev, quint8* outValid = nullptr) const;
     /** Hint to async/tiled sources that a tile at the given XYZ coord will be needed. */
     virtual void prefetchTile(const TileCoord& /*coord*/) const {}
     /** Hint for the active rendering zoom level used during sampling. */
@@ -174,6 +182,8 @@ public:
     bool hasElevationForTile(const TileCoord& coord) const override;
     bool sampleTileGrid(const TileCoord& coord, int n, float* outElev,
                         quint8* outValid = nullptr) const override;
+    bool sampleTileGridWithMargin(const TileCoord& coord, int n, double margin,
+                                  float* outElev, quint8* outValid = nullptr) const override;
     void prefetchTile(const TileCoord& coord) const override;
     void setActiveZoomHint(int zoom) override { setActiveZoom(zoom); }
 

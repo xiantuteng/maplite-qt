@@ -2052,9 +2052,15 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                                         double cx, double cy, int segs) -> GpuMesh {
         const int kSegs = std::max(2, segs);
         const int kStride = kSegs + 1;
-        QVector<float> elev(kStride * kStride, 0.f);
-        QVector<quint8> valid(kStride * kStride, 0);
-        terrain_->sampleTileGrid(tc, kStride, elev.data(), valid.data());
+        // Sample one extra cell around the tile so edge normals can use
+        // symmetric central differences that match neighboring tiles exactly.
+        // Without the margin, one-sided differences at tile borders are shifted
+        // half a cell inward and produce visible lighting seams between tiles.
+        const int kExtStride = kSegs + 3;
+        const double margin = 1.0 / static_cast<double>(kSegs);
+        QVector<float> elev(kExtStride * kExtStride, 0.f);
+        QVector<quint8> valid(kExtStride * kExtStride, 0);
+        terrain_->sampleTileGridWithMargin(tc, kExtStride, margin, elev.data(), valid.data());
 
         // Keep edge continuity when a neighbor sample is missing: fill from the
         // 8-neighborhood, iterate until stable, then fall back to the nearest
@@ -2066,14 +2072,14 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                                   {-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
             bool changed = true;
             int guard = 0;
-            const int maxPasses = kStride * kStride;
+            const int maxPasses = kExtStride * kExtStride;
             while (changed && guard++ < maxPasses) {
                 changed = false;
                 QVector<float> filledElev = elev;
                 QVector<quint8> filledValid = valid;
-                for (int iy = 0; iy < kStride; ++iy) {
-                    for (int ix = 0; ix < kStride; ++ix) {
-                        const int idx = iy * kStride + ix;
+                for (int iy = 0; iy < kExtStride; ++iy) {
+                    for (int ix = 0; ix < kExtStride; ++ix) {
+                        const int idx = iy * kExtStride + ix;
                         if (valid[idx]) {
                             continue;
                         }
@@ -2082,10 +2088,10 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                         for (const auto& d : nb) {
                             const int nx = ix + d[0];
                             const int ny = iy + d[1];
-                            if (nx < 0 || ny < 0 || nx >= kStride || ny >= kStride) {
+                            if (nx < 0 || ny < 0 || nx >= kExtStride || ny >= kExtStride) {
                                 continue;
                             }
-                            const int nidx = ny * kStride + nx;
+                            const int nidx = ny * kExtStride + nx;
                             if (valid[nidx]) {
                                 sum += elev[nidx];
                                 ++count;
@@ -2113,18 +2119,18 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             const float tileMean = (validCount > 0)
                 ? (validSum / static_cast<float>(validCount))
                 : 0.f;
-            for (int iy = 0; iy < kStride; ++iy) {
-                for (int ix = 0; ix < kStride; ++ix) {
-                    const int idx = iy * kStride + ix;
+            for (int iy = 0; iy < kExtStride; ++iy) {
+                for (int ix = 0; ix < kExtStride; ++ix) {
+                    const int idx = iy * kExtStride + ix;
                     if (valid[idx]) {
                         continue;
                     }
                     int bestDist2 = std::numeric_limits<int>::max();
                     float nearest = tileMean;
                     bool found = false;
-                    for (int jy = 0; jy < kStride; ++jy) {
-                        for (int jx = 0; jx < kStride; ++jx) {
-                            const int jidx = jy * kStride + jx;
+                    for (int jy = 0; jy < kExtStride; ++jy) {
+                        for (int jx = 0; jx < kExtStride; ++jx) {
+                            const int jidx = jy * kExtStride + jx;
                             if (!origValid[jidx]) {
                                 continue;
                             }
@@ -2155,13 +2161,17 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         const double ve = std::max(0.5, verticalExaggeration_);
         const double spanX = te.maxX - te.minX;
         const double spanY = te.maxY - te.minY;
+        const auto extAt = [&](int ey, int ex) -> double {
+            const int idx = ey * kExtStride + ex;
+            return valid[idx] ? static_cast<double>(elev[idx]) : 0.0;
+        };
         double minElev = std::numeric_limits<double>::infinity();
         double maxElev = -std::numeric_limits<double>::infinity();
         double minEdgeElev = minElev;
         double maxEdgeElev = maxElev;
         for (int iy = 0; iy < kStride; ++iy) {
             for (int ix = 0; ix < kStride; ++ix) {
-                const int idx = iy * kStride + ix;
+                const int idx = (iy + 1) * kExtStride + (ix + 1);
                 if (!valid[idx]) {
                     continue;
                 }
@@ -2198,14 +2208,13 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         for (int iy = 0; iy < kStride; ++iy) {
             const double t = static_cast<double>(iy) / static_cast<double>(kSegs);
             const double sy = (iy == 0) ? te.maxY : ((iy == kSegs) ? te.minY : (te.maxY - t * spanY));
-            const int iyU = std::max(iy - 1, 0);
-            const int iyD = std::min(iy + 1, kSegs);
-            const double spanIdxY = static_cast<double>(iyD - iyU);
+            const int ey = iy + 1;
             const float uvV = static_cast<float>(1.0 - t);
             for (int ix = 0; ix < kStride; ++ix) {
                 const double u = static_cast<double>(ix) / static_cast<double>(kSegs);
                 const double sx = (ix == 0) ? te.minX : ((ix == kSegs) ? te.maxX : (te.minX + u * spanX));
-                const int idx = iy * kStride + ix;
+                const int ex = ix + 1;
+                const int idx = ey * kExtStride + ex;
                 const double eVal = valid[idx] ? (static_cast<double>(elev[idx]) * ve) : 0.0;
 
                 float px = static_cast<float>(sx - cx);
@@ -2220,16 +2229,16 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                     py = static_cast<float>(dst.y - cy);
                 }
 
-                const int ixL = std::max(ix - 1, 0);
-                const int ixR = std::min(ix + 1, kSegs);
-                const double spanIdxX = static_cast<double>(ixR - ixL);
-                const double eL = valid[iy * kStride + ixL] ? elev[iy * kStride + ixL] : elev[idx];
-                const double eR = valid[iy * kStride + ixR] ? elev[iy * kStride + ixR] : elev[idx];
-                const double eU = valid[iyU * kStride + ix] ? elev[iyU * kStride + ix] : elev[idx];
-                const double eD = valid[iyD * kStride + ix] ? elev[iyD * kStride + ix] : elev[idx];
+                // Central differences centered on the vertex; for edge vertices
+                // the stencil reaches one cell into the neighboring tile so the
+                // normal is identical on both sides of a shared border.
+                const double eL = extAt(ey, ex - 1);
+                const double eR = extAt(ey, ex + 1);
+                const double eU = extAt(ey - 1, ex);
+                const double eD = extAt(ey + 1, ex);
 
-                const double dzdx = ((eR - eL) * ve) / (spanIdxX * cellMetersX);
-                const double dzdy = ((eU - eD) * ve) / (spanIdxY * cellMetersY);
+                const double dzdx = ((eR - eL) * ve) / (2.0 * cellMetersX);
+                const double dzdy = ((eU - eD) * ve) / (2.0 * cellMetersY);
                 double nx = -dzdx;
                 double ny = -dzdy;
                 double nz = 1.0;

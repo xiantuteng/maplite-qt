@@ -23,6 +23,7 @@
 #include <QToolBar>
 #include <QToolTip>
 #include <QWidget>
+#include <algorithm>
 #include <cmath>
 
 
@@ -221,6 +222,115 @@ maplite::style::MultiStyleFunction geometricSymbolStyles()
     };
 }
 
+maplite::GeometryType geometryTypeForDraw(maplite::DrawType type)
+{
+    switch (type) {
+    case maplite::DrawType::Point:
+        return maplite::GeometryType::Point;
+    case maplite::DrawType::LineString:
+        return maplite::GeometryType::LineString;
+    case maplite::DrawType::Polygon:
+        return maplite::GeometryType::Polygon;
+    case maplite::DrawType::Circle:
+        return maplite::GeometryType::Circle;
+    }
+    return maplite::GeometryType::Point;
+}
+
+maplite::style::StyleList buildEditedStyleList(maplite::GeometryType geomType, const QString& name,
+                                               int symbolIndex, const QColor& color, float size)
+{
+    using namespace maplite;
+    style::StyleList styles;
+    switch (geomType) {
+    case GeometryType::Point:
+    case GeometryType::MultiPoint: {
+        style::Style sym;
+        sym.fill.reset();
+        sym.stroke.reset();
+        double labelOffset = -(static_cast<double>(size) + 10.0);
+        if (symbolIndex == 9) {
+            style::IconStyle icon;
+            icon.src = QStringLiteral(MLQT_ASSETS_DIR "/vector/marker_pin.png");
+            icon.scale = size / 20.0f;
+            icon.anchor = QPointF(0.5, 1.0);
+            icon.color = color;
+            sym.icon = icon;
+            labelOffset = -(64.0 * static_cast<double>(icon.scale) + 8.0);
+        } else if (symbolIndex == 0) {
+            style::CircleStyle c;
+            c.radius = size;
+            c.fill = style::Fill{color};
+            c.stroke = style::Stroke{QColor(255, 255, 255, 240), 2.0f};
+            sym.circle = c;
+        } else {
+            static const style::RegularShapeType kShapes[] = {
+                style::RegularShapeType::Square,
+                style::RegularShapeType::Triangle,
+                style::RegularShapeType::Diamond,
+                style::RegularShapeType::Pentagon,
+                style::RegularShapeType::Hexagon,
+                style::RegularShapeType::Star,
+                style::RegularShapeType::Cross,
+                style::RegularShapeType::X,
+            };
+            const int idx = std::clamp(symbolIndex - 1, 0, 7);
+            style::RegularShapeStyle rs;
+            rs.shape = kShapes[idx];
+            rs.radius = size;
+            if (rs.shape == style::RegularShapeType::Star) {
+                rs.radius2 = size * 0.42f;
+            }
+            rs.fill = style::Fill{color};
+            rs.stroke = style::Stroke{QColor(255, 255, 255, 240), 1.8f};
+            sym.regularShape = rs;
+            labelOffset = -(static_cast<double>(size) + 10.0);
+        }
+        styles.append(sym);
+        if (!name.isEmpty()) {
+            styles.append(textLabelStyle(name, labelOffset, false));
+        }
+        break;
+    }
+    case GeometryType::LineString:
+    case GeometryType::MultiLineString: {
+        style::Style line;
+        line.fill.reset();
+        style::Stroke st;
+        st.color = color;
+        st.width = std::max(1.5f, size * 0.3f);
+        st.lineCap = Qt::RoundCap;
+        st.lineJoin = Qt::RoundJoin;
+        line.stroke = st;
+        styles.append(line);
+        if (!name.isEmpty()) {
+            styles.append(textLabelStyle(name, 0.0, true));
+        }
+        break;
+    }
+    case GeometryType::Polygon:
+    case GeometryType::MultiPolygon:
+    case GeometryType::Circle: {
+        style::Style area;
+        QColor fillColor = color;
+        fillColor.setAlpha(90);
+        area.fill = style::Fill{fillColor};
+        style::Stroke outline;
+        outline.color = color.darker(140);
+        outline.width = std::max(1.5f, size * 0.22f);
+        area.stroke = outline;
+        styles.append(area);
+        if (!name.isEmpty()) {
+            styles.append(textLabelStyle(name, 0.0, false));
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return styles;
+}
+
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent)
@@ -327,6 +437,55 @@ MainWindow::MainWindow(QWidget* parent)
     connect(drawCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
             &MainWindow::onDrawModeChanged);
 
+    {
+        auto* editBar = addToolBar(QStringLiteral("要素符号编辑"));
+        editBar->setObjectName(QStringLiteral("feature-style-toolbar"));
+        selectedFeatureLabel_ = new QLabel(QStringLiteral("选中: 无"), this);
+        editBar->addWidget(selectedFeatureLabel_);
+        editBar->addSeparator();
+
+        editSymbolCombo_ = new QComboBox(this);
+        editSymbolCombo_->addItem(QStringLiteral("圆形"), 0);
+        editSymbolCombo_->addItem(QStringLiteral("方形"), 1);
+        editSymbolCombo_->addItem(QStringLiteral("三角形"), 2);
+        editSymbolCombo_->addItem(QStringLiteral("菱形"), 3);
+        editSymbolCombo_->addItem(QStringLiteral("五边形"), 4);
+        editSymbolCombo_->addItem(QStringLiteral("六边形"), 5);
+        editSymbolCombo_->addItem(QStringLiteral("星形"), 6);
+        editSymbolCombo_->addItem(QStringLiteral("十字"), 7);
+        editSymbolCombo_->addItem(QStringLiteral("X"), 8);
+        editSymbolCombo_->addItem(QStringLiteral("图标"), 9);
+        editBar->addWidget(new QLabel(QStringLiteral(" 符号: "), this));
+        editBar->addWidget(editSymbolCombo_);
+
+        editColorCombo_ = new QComboBox(this);
+        editColorCombo_->addItem(QStringLiteral("红"), QColor(229, 57, 53));
+        editColorCombo_->addItem(QStringLiteral("蓝"), QColor(30, 136, 229));
+        editColorCombo_->addItem(QStringLiteral("绿"), QColor(67, 160, 71));
+        editColorCombo_->addItem(QStringLiteral("橙"), QColor(251, 140, 0));
+        editColorCombo_->addItem(QStringLiteral("紫"), QColor(142, 36, 170));
+        editColorCombo_->addItem(QStringLiteral("青"), QColor(0, 172, 193));
+        editColorCombo_->addItem(QStringLiteral("金"), QColor(251, 192, 45));
+        editBar->addWidget(new QLabel(QStringLiteral(" 颜色: "), this));
+        editBar->addWidget(editColorCombo_);
+
+        editSizeCombo_ = new QComboBox(this);
+        editSizeCombo_->addItem(QStringLiteral("小 (8px)"), 8.0);
+        editSizeCombo_->addItem(QStringLiteral("中 (12px)"), 12.0);
+        editSizeCombo_->addItem(QStringLiteral("大 (16px)"), 16.0);
+        editSizeCombo_->setCurrentIndex(1);
+        editBar->addWidget(new QLabel(QStringLiteral(" 尺寸: "), this));
+        editBar->addWidget(editSizeCombo_);
+        editBar->addAction(QStringLiteral("恢复默认样式"), this, &MainWindow::onClearFeatureStyle);
+
+        connect(editSymbolCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { onEditStyleChanged(); });
+        connect(editColorCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { onEditStyleChanged(); });
+        connect(editSizeCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) { onEditStyleChanged(); });
+    }
+
     auto* previewCheck = new QCheckBox(QStringLiteral("预览缓存"), this);
     previewCheck->setChecked(mapWidget_->tilePreviewEnabled());
     toolbar->addWidget(previewCheck);
@@ -386,6 +545,8 @@ MainWindow::MainWindow(QWidget* parent)
     statusBar()->addWidget(statusLabel_, 1);
 
     connect(mapWidget_, &maplite::qt::MapWidget::cursorGeoMoved, this, &MainWindow::onCursorMoved);
+    connect(mapWidget_, &maplite::qt::MapWidget::featureClicked, this,
+            &MainWindow::onFeatureClicked);
     connect(mapWidget_, &maplite::qt::MapWidget::terrainLoaded, this, [this](const QString& path) {
         statusLabel_->setText(QStringLiteral("地形已加载: %1").arg(path));
         layerModel_->refresh();
@@ -564,12 +725,29 @@ void MainWindow::onDrawModeChanged(int index)
     }
     auto draw = std::make_shared<maplite::DrawInteraction>(
         mapWidget_->demoVectorSource(), static_cast<maplite::DrawType>(drawType));
+    const auto drawTypeEnum = static_cast<maplite::DrawType>(drawType);
+    draw->setFeatureStyles(buildEditedStyleList(geometryTypeForDraw(drawTypeEnum), QString(),
+                                                editSymbolIndex(), editColor(), editSize()));
     map->addInteraction(draw);
     connect(draw.get(), &maplite::DrawInteraction::drawEnd, this,
             [this](std::shared_ptr<maplite::Feature> feature) {
                 if (feature) {
                     feature->properties().insert(QStringLiteral("name"),
                                                  QStringLiteral("绘制 %1").arg(++drawCounter_));
+                    const maplite::GeometryType gt = feature->geometry()
+                        ? feature->geometry()->type()
+                        : maplite::GeometryType::Point;
+                    if (mapWidget_->demoVectorSource()) {
+                        mapWidget_->demoVectorSource()->setFeatureStyles(
+                            feature->id(),
+                            buildEditedStyleList(gt, feature->property(QStringLiteral("name")).toString(),
+                                                 editSymbolIndex(), editColor(), editSize()));
+                    }
+                    selectedFeature_ = feature;
+                    if (selectedFeatureLabel_) {
+                        selectedFeatureLabel_->setText(
+                            QStringLiteral("选中: %1").arg(feature->property(QStringLiteral("name")).toString()));
+                    }
                 }
                 mapWidget_->update();
             });
@@ -584,5 +762,88 @@ void MainWindow::onDrawModeChanged(int index)
         statusLabel_->setText(QStringLiteral("绘制模式：左键加顶点，双击/回车完成，Esc 取消"));
     }
     mapWidget_->setFocus();
+    mapWidget_->update();
+}
+
+int MainWindow::editSymbolIndex() const
+{
+    return editSymbolCombo_ ? editSymbolCombo_->currentIndex() : 0;
+}
+
+QColor MainWindow::editColor() const
+{
+    return editColorCombo_ ? editColorCombo_->currentData().value<QColor>()
+                           : QColor(229, 57, 53);
+}
+
+float MainWindow::editSize() const
+{
+    return editSizeCombo_ ? editSizeCombo_->currentData().toFloat() : 12.0f;
+}
+
+void MainWindow::onFeatureClicked(const QString& id)
+{
+    if (!mapWidget_ || !mapWidget_->demoVectorSource()) {
+        return;
+    }
+    const auto feature = mapWidget_->demoVectorSource()->featureById(id);
+    if (!feature) {
+        return;
+    }
+    selectedFeature_ = feature;
+    const QString name = feature->property(QStringLiteral("name")).toString();
+    if (selectedFeatureLabel_) {
+        selectedFeatureLabel_->setText(QStringLiteral("选中: %1").arg(name.isEmpty() ? id : name));
+    }
+    if (statusLabel_) {
+        statusLabel_->setText(QStringLiteral("已选中要素 %1，可在「要素符号编辑」工具栏修改符号样式").arg(id));
+    }
+    mapWidget_->update();
+}
+
+void MainWindow::onEditStyleChanged()
+{
+    if (!mapWidget_) {
+        return;
+    }
+    if (selectedFeature_ && mapWidget_->demoVectorSource()) {
+        const QString id = selectedFeature_->id();
+        const maplite::GeometryType gt = selectedFeature_->geometry()
+            ? selectedFeature_->geometry()->type()
+            : maplite::GeometryType::Point;
+        const QString name = selectedFeature_->property(QStringLiteral("name")).toString();
+        mapWidget_->demoVectorSource()->setFeatureStyles(
+            id, buildEditedStyleList(gt, name, editSymbolIndex(), editColor(), editSize()));
+        if (statusLabel_) {
+            statusLabel_->setText(QStringLiteral("已修改要素 %1 的符号样式").arg(id));
+        }
+    }
+    if (mapWidget_->map()) {
+        for (const auto& interaction : mapWidget_->map()->interactions()) {
+            auto* draw = dynamic_cast<maplite::DrawInteraction*>(interaction.get());
+            if (!draw) {
+                continue;
+            }
+            draw->setFeatureStyles(buildEditedStyleList(
+                geometryTypeForDraw(draw->drawType()), QString(), editSymbolIndex(), editColor(),
+                editSize()));
+        }
+    }
+    mapWidget_->update();
+}
+
+void MainWindow::onClearFeatureStyle()
+{
+    if (!mapWidget_ || !selectedFeature_ || !mapWidget_->demoVectorSource()) {
+        if (statusLabel_) {
+            statusLabel_->setText(QStringLiteral("请先点击选择一个要素"));
+        }
+        return;
+    }
+    const QString id = selectedFeature_->id();
+    mapWidget_->demoVectorSource()->clearFeatureStyle(id);
+    if (statusLabel_) {
+        statusLabel_->setText(QStringLiteral("已恢复要素 %1 的图层默认样式").arg(id));
+    }
     mapWidget_->update();
 }

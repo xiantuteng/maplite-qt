@@ -161,6 +161,7 @@ private:
     void updateTileTextureBudget();
     double tileZoomBiasForSource() const;
     void drawVectorFeatures();
+    bool hasActiveDrawPreview() const;
     void drawScreenLabels();
     void drawScaleLineHud();
     bool dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseButton button, Qt::KeyboardModifiers modifiers);

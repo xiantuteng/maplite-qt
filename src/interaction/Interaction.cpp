@@ -7,6 +7,27 @@
 
 namespace maplite {
 
+namespace {
+
+style::Style defaultSketchStyle()
+{
+    style::Style s;
+    s.fill = style::Fill{QColor(45, 140, 255, 70)};
+    style::Stroke stroke;
+    stroke.color = QColor(20, 110, 230, 235);
+    stroke.width = 2.0f;
+    stroke.lineDash = {6.0f, 4.0f};
+    s.stroke = stroke;
+    style::CircleStyle handle;
+    handle.radius = 4.5f;
+    handle.fill = style::Fill{QColor(255, 255, 255, 240)};
+    handle.stroke = style::Stroke{QColor(20, 110, 230, 255), 2.0f};
+    s.circle = handle;
+    return s;
+}
+
+} // namespace
+
 Interaction::Interaction(QObject* parent)
     : QObject(parent)
 {
@@ -107,6 +128,7 @@ DrawInteraction::DrawInteraction(source::VectorSource* target, DrawType type, QO
     : Interaction(parent)
     , target_(target)
     , type_(type)
+    , sketchStyle_(defaultSketchStyle())
 {
 }
 
@@ -129,6 +151,7 @@ void DrawInteraction::startIfNeeded()
     vertices_.clear();
     sketch_.reset();
     emit drawStart();
+    emit sketchChanged();
 }
 
 void DrawInteraction::addVertex(const Coordinate& c)
@@ -137,6 +160,7 @@ void DrawInteraction::addVertex(const Coordinate& c)
         return;
     }
     vertices_.push_back(c);
+    emit sketchChanged();
 }
 
 std::shared_ptr<geom::Geometry> DrawInteraction::buildGeometry(bool closed) const
@@ -213,6 +237,7 @@ void DrawInteraction::updateSketch(const Coordinate& cursor)
         break;
     }
     }
+    emit sketchChanged();
 }
 
 bool DrawInteraction::canFinish() const
@@ -240,12 +265,16 @@ bool DrawInteraction::finishDrawing()
         return false;
     }
     auto feature = std::make_shared<Feature>(QUuid::createUuid().toString(QUuid::WithoutBraces), geom);
+    if (featureStyles_) {
+        feature->setStyles(*featureStyles_);
+    }
     if (target_) {
         target_->addFeature(feature);
     }
     drawing_ = false;
     vertices_.clear();
     sketch_.reset();
+    emit sketchChanged();
     emit drawEnd(feature);
     return true;
 }
@@ -258,6 +287,7 @@ void DrawInteraction::abortDrawing()
     drawing_ = false;
     vertices_.clear();
     sketch_.reset();
+    emit sketchChanged();
     emit drawAbort();
 }
 
@@ -276,10 +306,15 @@ bool DrawInteraction::handlePointerMove(const QPointF& pixel, Qt::KeyboardModifi
     if (!active_ || !map_) {
         return false;
     }
-    if (!drawing_ && type_ != DrawType::Circle) {
+    if (!drawing_ && type_ != DrawType::Circle && type_ != DrawType::Point) {
         return false;
     }
     const Coordinate c = map_->getCoordinateFromPixel(pixel);
+    if (type_ == DrawType::Point && !drawing_) {
+        // 点绘制模式：悬停时显示待落点预览。
+        updateSketch(c);
+        return false;
+    }
     if (drawing_ || type_ == DrawType::Circle) {
         updateSketch(c);
         return drawing_;

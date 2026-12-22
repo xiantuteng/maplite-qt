@@ -307,6 +307,37 @@ bool TerrainSource::sampleTileGrid(const TileCoord& coord, int n, float* outElev
     return any;
 }
 
+bool TerrainSource::sampleTileGridWithMargin(const TileCoord& coord, int n, double margin,
+                                             float* outElev, quint8* outValid) const
+{
+    if (!outElev || n <= 0) {
+        return false;
+    }
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const Extent te = grid.tileExtent(coord);
+    const double denom = (n > 1) ? static_cast<double>(n - 1) : 1.0;
+    const double span = 1.0 + 2.0 * margin;
+    bool any = false;
+    for (int iy = 0; iy < n; ++iy) {
+        const double ty = -margin + span * static_cast<double>(iy) / denom;
+        const double yMerc = te.maxY + (te.minY - te.maxY) * ty;
+        for (int ix = 0; ix < n; ++ix) {
+            const double tx = -margin + span * static_cast<double>(ix) / denom;
+            const double xMerc = te.minX + (te.maxX - te.minX) * tx;
+            const Coordinate ll = proj::toLonLat(Coordinate(xMerc, yMerc));
+            const int idx = iy * n + ix;
+            float e = 0.f;
+            const bool ok = ll.isFinite() && sampleElevation(ll.x, ll.y, e);
+            outElev[idx] = ok ? e : 0.f;
+            if (outValid) {
+                outValid[idx] = ok ? 1 : 0;
+            }
+            any = any || ok;
+        }
+    }
+    return any;
+}
+
 namespace {
 
 inline float decodeTerrariumPixel(QRgb pixel)
@@ -905,6 +936,55 @@ bool OnlineTerrainSource::sampleTileGrid(const TileCoord& coord, int n, float* o
             const bool interior = ix < n - 1 && iy < n - 1;
             const bool ok = (tileImg && interior) ? sampleFromImage(*tileImg, u, v, e)
                                                   : sampleAtTileCoords(gx, gy, zSample, e);
+            outElev[idx] = ok ? e : 0.f;
+            if (outValid) {
+                outValid[idx] = ok ? 1 : 0;
+            }
+            any = any || ok;
+        }
+    }
+    return any;
+}
+
+bool OnlineTerrainSource::sampleTileGridWithMargin(const TileCoord& coord, int n, double margin,
+                                                   float* outElev, quint8* outValid) const
+{
+    if (!outElev || n <= 0 || !enabled_) {
+        return false;
+    }
+    const TileCoord tc = spatialCoord(coord);
+    const int zSample = std::min(elevationQueryZoom(), tc.z);
+    const double scale = std::ldexp(1.0, zSample - tc.z);
+    const double denom = (n > 1) ? static_cast<double>(n - 1) : 1.0;
+    const double span = 1.0 + 2.0 * margin;
+    const QImage* tileImg = (zSample == tc.z) ? cachedImage(tc.z, tc.x, tc.y) : nullptr;
+    // Snap exact tile borders so edge samples consistently use neighbor tiles
+    // instead of flipping between own pixel 255 and neighbor pixel 0 due to
+    // floating-point rounding.
+    const auto snapBorder = [](double t) {
+        if (std::abs(t) < 1e-12) {
+            return 0.0;
+        }
+        if (std::abs(t - 1.0) < 1e-12) {
+            return 1.0;
+        }
+        return t;
+    };
+    bool any = false;
+    for (int iy = 0; iy < n; ++iy) {
+        const double v = snapBorder(-margin + span * static_cast<double>(iy) / denom);
+        const double gy = (static_cast<double>(tc.y) + v) * scale;
+        for (int ix = 0; ix < n; ++ix) {
+            const double u = snapBorder(-margin + span * static_cast<double>(ix) / denom);
+            const double gx = (static_cast<double>(tc.x) + u) * scale;
+            const int idx = iy * n + ix;
+            float e = 0.f;
+            // Fast path: samples strictly inside this tile. Exact right/bottom
+            // borders belong to the neighboring tile and go through global
+            // tile-coordinate sampling so both sides read identical pixels.
+            const bool inTile = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
+            const bool ok = (tileImg && inTile) ? sampleFromImage(*tileImg, u, v, e)
+                                                : sampleAtTileCoords(gx, gy, zSample, e);
             outElev[idx] = ok ? e : 0.f;
             if (outValid) {
                 outValid[idx] = ok ? 1 : 0;

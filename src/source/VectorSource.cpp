@@ -67,6 +67,45 @@ std::shared_ptr<Feature> VectorSource::featureById(const QString& id) const
     return nullptr;
 }
 
+bool VectorSource::setFeatureStyle(const QString& id, const style::Style& style)
+{
+    const auto feature = featureById(id);
+    if (!feature) {
+        return false;
+    }
+    feature->clearStyles();
+    feature->setStyle(style);
+    emit featureChanged(id);
+    emit changed();
+    return true;
+}
+
+bool VectorSource::setFeatureStyles(const QString& id, const style::StyleList& styles)
+{
+    const auto feature = featureById(id);
+    if (!feature) {
+        return false;
+    }
+    feature->clearStyle();
+    feature->setStyles(styles);
+    emit featureChanged(id);
+    emit changed();
+    return true;
+}
+
+bool VectorSource::clearFeatureStyle(const QString& id)
+{
+    const auto feature = featureById(id);
+    if (!feature) {
+        return false;
+    }
+    feature->clearStyle();
+    feature->clearStyles();
+    emit featureChanged(id);
+    emit changed();
+    return true;
+}
+
 QVector<std::shared_ptr<Feature>> VectorSource::getFeaturesInExtent(const Extent& extent) const
 {
     QVector<std::shared_ptr<Feature>> out;

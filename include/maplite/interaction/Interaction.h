@@ -10,6 +10,7 @@
 #include <QVector>
 #include <algorithm>
 #include <memory>
+#include <optional>
 
 namespace maplite {
 
@@ -110,6 +111,20 @@ public:
 
     bool drawing() const { return drawing_; }
     std::shared_ptr<geom::Geometry> sketch() const { return sketch_; }
+    /** 已提交的顶点（不含跟随光标的橡皮筋端点）。 */
+    const QVector<Coordinate>& vertices() const { return vertices_; }
+    /** 最近一次光标/鼠标映射到的地图坐标。 */
+    Coordinate cursor() const { return cursor_; }
+
+    /** 绘制草图（橡皮筋）样式：线描边、面填充及句柄圆点样式。 */
+    const style::Style& sketchStyle() const { return sketchStyle_; }
+    void setSketchStyle(const style::Style& style) { sketchStyle_ = style; }
+
+    /** 绘制完成时写入新要素的符号样式（可选，覆盖图层默认样式）。 */
+    const std::optional<style::StyleList>& featureStyles() const { return featureStyles_; }
+    void setFeatureStyle(const style::Style& style) { featureStyles_ = style::StyleList{style}; }
+    void setFeatureStyles(const style::StyleList& styles) { featureStyles_ = styles; }
+    void clearFeatureStyle() { featureStyles_.reset(); }
 
     bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
                            Qt::KeyboardModifiers modifiers) override;
@@ -127,6 +142,8 @@ signals:
     void drawStart();
     void drawEnd(std::shared_ptr<maplite::Feature> feature);
     void drawAbort();
+    /** 草图/顶点/光标变化时触发，便于视图刷新橡皮筋。 */
+    void sketchChanged();
 
 private:
     void startIfNeeded();
@@ -143,6 +160,8 @@ private:
     Coordinate cursor_;
     QPointF downPixel_;
     std::shared_ptr<geom::Geometry> sketch_;
+    style::Style sketchStyle_;
+    std::optional<style::StyleList> featureStyles_;
 };
 
 } // namespace maplite

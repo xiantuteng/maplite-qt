@@ -26,6 +26,13 @@ public:
     std::shared_ptr<Feature> featureById(const QString& id) const;
     const QVector<std::shared_ptr<Feature>>& features() const { return features_; }
 
+    /** 修改指定要素的单个符号样式并通知视图刷新。 */
+    bool setFeatureStyle(const QString& id, const style::Style& style);
+    /** 修改指定要素的样式列表（多样式叠加，类似 OpenLayers Style[]）。 */
+    bool setFeatureStyles(const QString& id, const style::StyleList& styles);
+    /** 清除指定要素的自定义样式，恢复使用图层样式。 */
+    bool clearFeatureStyle(const QString& id);
+
     QVector<std::shared_ptr<Feature>> getFeaturesInExtent(const Extent& extent) const;
     Extent extent() const;
 
@@ -37,6 +44,7 @@ signals:
     void changed();
     void featureAdded(const QString& id);
     void featureRemoved(const QString& id);
+    void featureChanged(const QString& id);
     void cleared();
 
 private:

@@ -64,7 +64,16 @@ void BaseLayer::setZIndex(int zIndex)
 
 void VectorLayer::setSource(source::VectorSource* source)
 {
+    if (source_ == source) {
+        return;
+    }
+    if (source_) {
+        disconnect(source_, nullptr, this, nullptr);
+    }
     source_ = source;
+    if (source_) {
+        connect(source_, &source::VectorSource::changed, this, [this]() { emit changed(); });
+    }
     emit changed();
 }
 

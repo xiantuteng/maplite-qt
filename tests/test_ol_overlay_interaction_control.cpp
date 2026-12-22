@@ -24,6 +24,8 @@ private slots:
     void drawPointLinePolygonCircleAbortComplete();
     void scaleLineMetricImperialAndLatitude();
     void drawDoubleClickReleaseDoesNotRestart();
+    void drawSketchRubberBandAndStyles();
+    void vectorSourceModifiesFeatureStyle();
     void selectIgnoresDragRelease();
     void emptyGeometryNotHitByPixel();
     void overlayAllNinePositioningModes();
@@ -314,6 +316,140 @@ void TestOlOverlayInteractionControl::drawDoubleClickReleaseDoesNotRestart()
         draw.handlePointerUp(px, Qt::LeftButton, Qt::NoModifier);
         QCOMPARE(target.count(), 1);
     }
+}
+
+void TestOlOverlayInteractionControl::drawSketchRubberBandAndStyles()
+{
+    Map map;
+    map.setViewportSize(200, 200);
+    map.view()->setCenter(Coordinate(0, 0));
+    map.view()->setResolution(1.0);
+
+    source::VectorSource target;
+    DrawInteraction draw(&target, DrawType::LineString);
+    draw.setMap(&map);
+
+    // 默认草图样式带虚线与句柄圆点
+    QVERIFY(draw.sketchStyle().stroke.has_value());
+    QVERIFY(!draw.sketchStyle().stroke->lineDash.isEmpty());
+    QVERIFY(draw.sketchStyle().circle.has_value());
+    style::Style custom = draw.sketchStyle();
+    custom.stroke->color = QColor(Qt::magenta);
+    draw.setSketchStyle(custom);
+    QCOMPARE(draw.sketchStyle().stroke->color, QColor(Qt::magenta));
+
+    QSignalSpy sketchSpy(&draw, &DrawInteraction::sketchChanged);
+    auto px = [&](double x, double y) {
+        return map.getPixelFromCoordinate(Coordinate(x, y));
+    };
+
+    draw.handlePointerDown(px(0, 0), Qt::LeftButton, Qt::NoModifier);
+    draw.handlePointerUp(px(0, 0), Qt::LeftButton, Qt::NoModifier);
+    QVERIFY(draw.drawing());
+    QCOMPARE(draw.vertices().size(), 1);
+
+    draw.handlePointerMove(px(10, 0), Qt::NoModifier);
+    auto sketch = std::dynamic_pointer_cast<geom::LineString>(draw.sketch());
+    QVERIFY(sketch);
+    QCOMPARE(sketch->coordinates().size(), 2);
+    QVERIFY(sketch->coordinates().last().approximatelyEqual(Coordinate(10, 0), 1e-6));
+    QVERIFY(draw.cursor().approximatelyEqual(Coordinate(10, 0), 1e-6));
+
+    const int before = sketchSpy.count();
+    draw.handlePointerMove(px(5, 5), Qt::NoModifier);
+    QVERIFY(sketchSpy.count() > before);
+    auto moved = std::dynamic_pointer_cast<geom::LineString>(draw.sketch());
+    QVERIFY(moved);
+    QVERIFY(moved->coordinates().last().approximatelyEqual(Coordinate(5, 5), 1e-6));
+
+    style::Style red;
+    red.fill.reset();
+    style::CircleStyle circle;
+    circle.radius = 10.f;
+    circle.fill = style::Fill{QColor(Qt::red)};
+    red.circle = circle;
+    draw.setFeatureStyle(red);
+    QVERIFY(draw.featureStyles().has_value());
+    QCOMPARE(draw.featureStyles()->size(), 1);
+
+    draw.handlePointerDown(px(10, 0), Qt::LeftButton, Qt::NoModifier);
+    draw.handlePointerUp(px(10, 0), Qt::LeftButton, Qt::NoModifier);
+    QVERIFY(draw.vertices().size() >= 2);
+    QVERIFY(draw.handleKey(Qt::Key_Return, Qt::NoModifier));
+    QCOMPARE(target.count(), 1);
+    const auto feature = target.features().first();
+    QVERIFY(feature->styles().has_value());
+    QCOMPARE(feature->styles()->size(), 1);
+    QVERIFY(feature->styles()->first().circle.has_value());
+    QCOMPARE(feature->styles()->first().circle->radius, 10.f);
+    QVERIFY(!draw.sketch());
+
+    // 点绘制模式：悬停时提供落点预览草图
+    DrawInteraction pointDraw(&target, DrawType::Point);
+    pointDraw.setMap(&map);
+    pointDraw.handlePointerMove(px(3, 4), Qt::NoModifier);
+    auto preview = std::dynamic_pointer_cast<geom::Point>(pointDraw.sketch());
+    QVERIFY(preview);
+    QVERIFY(preview->coordinate().approximatelyEqual(Coordinate(3, 4), 1e-6));
+
+    // 圆绘制：光标移动时半径动态变化（橡皮筋）
+    DrawInteraction circleDraw(&target, DrawType::Circle);
+    circleDraw.setMap(&map);
+    circleDraw.handlePointerDown(px(0, 0), Qt::LeftButton, Qt::NoModifier);
+    circleDraw.handlePointerUp(px(0, 0), Qt::LeftButton, Qt::NoModifier);
+    QVERIFY(circleDraw.drawing());
+    circleDraw.handlePointerMove(px(6, 0), Qt::NoModifier);
+    auto circleSketch = std::dynamic_pointer_cast<geom::Circle>(circleDraw.sketch());
+    QVERIFY(circleSketch);
+    QVERIFY(std::abs(circleSketch->radius() - 6.0) < 1e-6);
+    circleDraw.abortDrawing();
+    QVERIFY(!circleDraw.drawing());
+    QVERIFY(!circleDraw.sketch());
+}
+
+void TestOlOverlayInteractionControl::vectorSourceModifiesFeatureStyle()
+{
+    source::VectorSource src;
+    auto feature = std::make_shared<Feature>(QStringLiteral("a"),
+                                             std::make_shared<geom::Point>(0, 0));
+    src.addFeature(feature);
+    layer::VectorLayer layer;
+    layer.setSource(&src);
+
+    QSignalSpy sourceSpy(&src, &source::VectorSource::changed);
+    QSignalSpy featureSpy(&src, &source::VectorSource::featureChanged);
+    QSignalSpy layerSpy(&layer, &layer::BaseLayer::changed);
+
+    style::Style style;
+    style.fill.reset();
+    style.circle = style::CircleStyle{};
+    style.circle->radius = 7.f;
+    QVERIFY(src.setFeatureStyle(QStringLiteral("a"), style));
+    QVERIFY(feature->style().has_value());
+    QCOMPARE(feature->style()->circle->radius, 7.f);
+    QVERIFY(!feature->styles().has_value());
+    QCOMPARE(featureSpy.count(), 1);
+    QVERIFY(sourceSpy.count() >= 1);
+    QVERIFY(layerSpy.count() >= 1);
+
+    style::StyleList list;
+    style::Style a;
+    a.zIndex = 1.f;
+    style::Style b;
+    b.zIndex = 2.f;
+    list << a << b;
+    QVERIFY(src.setFeatureStyles(QStringLiteral("a"), list));
+    QVERIFY(feature->styles().has_value());
+    QCOMPARE(feature->styles()->size(), 2);
+    QVERIFY(!feature->style().has_value());
+
+    QVERIFY(src.clearFeatureStyle(QStringLiteral("a")));
+    QVERIFY(!feature->style().has_value());
+    QVERIFY(!feature->styles().has_value());
+
+    QVERIFY(!src.setFeatureStyle(QStringLiteral("missing"), style));
+    QVERIFY(!src.setFeatureStyles(QStringLiteral("missing"), list));
+    QVERIFY(!src.clearFeatureStyle(QStringLiteral("missing")));
 }
 
 void TestOlOverlayInteractionControl::selectIgnoresDragRelease()

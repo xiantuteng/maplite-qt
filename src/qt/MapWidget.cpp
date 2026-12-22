@@ -11,6 +11,7 @@
 #include "maplite/source/TerrainSource.h"
 #include "maplite/source/VectorSource.h"
 
+#include <QBrush>
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
@@ -27,6 +28,55 @@
 
 namespace maplite {
 namespace qt {
+
+namespace {
+
+void paintRubberHandle(QPainter& p, const QPointF& pos, const style::CircleStyle& handle)
+{
+    const double radius = std::abs(static_cast<double>(handle.radius));
+    const double opacity = std::clamp(static_cast<double>(handle.opacity), 0.0, 1.0);
+    if (!(radius > 0.0) || opacity <= 0.0) {
+        return;
+    }
+    const QRectF rect(pos.x() - radius, pos.y() - radius, radius * 2.0, radius * 2.0);
+    p.save();
+    p.setOpacity(p.opacity() * opacity);
+    if (!handle.fill.pattern.isNull()) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QBrush(handle.fill.pattern));
+        p.drawEllipse(rect);
+    } else if (handle.fill.color.alpha() > 0) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(QBrush(handle.fill.color));
+        p.drawEllipse(rect);
+    }
+    if (handle.stroke.width > 0.0f && handle.stroke.color.alpha() > 0) {
+        QPen pen(handle.stroke.color);
+        pen.setWidthF(static_cast<qreal>(handle.stroke.width));
+        pen.setCapStyle(handle.stroke.lineCap);
+        pen.setJoinStyle(handle.stroke.lineJoin);
+        p.setBrush(Qt::NoBrush);
+        p.setPen(pen);
+        p.drawEllipse(rect);
+    }
+    p.restore();
+}
+
+QPen rubberBandPen(const style::Style& sketchStyle)
+{
+    QPen pen(QColor(20, 110, 230, 235));
+    pen.setWidthF(2.0);
+    pen.setCapStyle(Qt::RoundCap);
+    pen.setJoinStyle(Qt::RoundJoin);
+    if (sketchStyle.stroke && sketchStyle.stroke->color.alpha() > 0
+        && sketchStyle.stroke->width > 0.0f) {
+        pen.setColor(sketchStyle.stroke->color);
+        pen.setWidthF(std::max<qreal>(1.0, static_cast<qreal>(sketchStyle.stroke->width)));
+    }
+    return pen;
+}
+
+} // namespace
 
 MapWidget::MapWidget(QWidget* parent)
     : QOpenGLWidget(parent)
@@ -375,31 +425,111 @@ void MapWidget::drawVectorFeatures()
     }
     QPainter p(this);
     render::VectorStyleRenderer::paint(p, *map_, camera_);
-    // 绘制中草图（DrawInteraction::sketch）样式预览
+
+    // 绘制中橡皮筋：草图几何 + 已落顶点句柄 + 跟随光标的弹性预览段。
     render::VectorStyleRenderContext ctx;
     ctx.mvp = camera_.viewProjection();
     ctx.origin = camera_.origin();
     ctx.viewport = camera_.viewportSize();
     ctx.resolution = map_->view()->resolution();
     ctx.viewRotation = map_->view()->rotation();
-    style::Style sketchStyle;
-    sketchStyle.fill = style::Fill{QColor(45, 140, 255, 70)};
-    style::Stroke sketchStroke{QColor(20, 110, 230, 235), 2.0f};
-    sketchStroke.lineDash = {6.0f, 4.0f};
-    sketchStyle.stroke = sketchStroke;
-    style::CircleStyle handle;
-    handle.radius = 5.0f;
-    handle.fill = style::Fill{QColor(255, 255, 255, 240)};
-    handle.stroke = style::Stroke{QColor(20, 110, 230, 255), 2.0f};
-    sketchStyle.circle = handle;
+
+    auto project = [&ctx](const Coordinate& c, QPointF* out) {
+        return render::VectorStyleRenderer::projectPoint(c, ctx.origin, ctx.mvp, ctx.viewport, out);
+    };
+
     for (const auto& interaction : map_->interactions()) {
         auto* draw = dynamic_cast<DrawInteraction*>(interaction.get());
-        if (!draw || !draw->drawing() || !draw->sketch()) {
+        if (!draw || !draw->active()) {
             continue;
         }
+        const bool hasPreviewSketch = draw->sketch()
+            && (draw->drawing()
+                || (draw->drawType() == DrawType::Point && draw->drawing() == false));
+        if (!hasPreviewSketch) {
+            continue;
+        }
+        const style::Style& sketchStyle = draw->sketchStyle();
         render::VectorStyleRenderer::paintGeometry(p, sketchStyle, *draw->sketch(), ctx);
+
+        style::CircleStyle handle;
+        if (sketchStyle.circle) {
+            handle = *sketchStyle.circle;
+        } else {
+            handle.radius = 4.5f;
+            handle.fill = style::Fill{QColor(255, 255, 255, 240)};
+            handle.stroke = style::Stroke{QColor(20, 110, 230, 255), 2.0f};
+        }
+        const QPen rubberPen = rubberBandPen(sketchStyle);
+        const QVector<Coordinate>& vertices = draw->vertices();
+
+        if (draw->drawType() == DrawType::Circle) {
+            if (!draw->drawing() || vertices.isEmpty()) {
+                continue;
+            }
+            QPointF centerPt;
+            QPointF edgePt;
+            const bool okCenter = project(vertices.first(), &centerPt);
+            const bool okEdge = project(draw->cursor(), &edgePt);
+            if (okCenter && okEdge) {
+                p.save();
+                p.setPen(rubberPen);
+                p.drawLine(centerPt, edgePt);
+                p.restore();
+            }
+            if (okCenter) {
+                paintRubberHandle(p, centerPt, handle);
+            }
+            if (okEdge) {
+                paintRubberHandle(p, edgePt, handle);
+            }
+            continue;
+        }
+
+        if (draw->drawType() == DrawType::LineString
+            || draw->drawType() == DrawType::Polygon) {
+            if (!draw->drawing()) {
+                continue;
+            }
+            QVector<QPointF> vertexPoints;
+            for (const Coordinate& v : vertices) {
+                QPointF pt;
+                if (project(v, &pt)) {
+                    vertexPoints.append(pt);
+                    paintRubberHandle(p, pt, handle);
+                }
+            }
+            QPointF cursorPt;
+            if (!vertices.isEmpty() && project(draw->cursor(), &cursorPt)) {
+                QPointF lastPt;
+                if (project(vertices.last(), &lastPt)) {
+                    p.save();
+                    p.setPen(rubberPen);
+                    p.drawLine(lastPt, cursorPt);
+                    if (draw->drawType() == DrawType::Polygon && !vertexPoints.isEmpty()) {
+                        p.drawLine(cursorPt, vertexPoints.first());
+                    }
+                    p.restore();
+                }
+                paintRubberHandle(p, cursorPt, handle);
+            }
+        }
     }
     p.end();
+}
+
+bool MapWidget::hasActiveDrawPreview() const
+{
+    if (!map_) {
+        return false;
+    }
+    for (const auto& interaction : map_->interactions()) {
+        auto* draw = dynamic_cast<DrawInteraction*>(interaction.get());
+        if (draw && draw->active() && (draw->drawing() || draw->drawType() == DrawType::Point)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void MapWidget::drawScreenLabels()
@@ -1134,6 +1264,7 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
     stopAnimations();
     lastMouse_ = mousePos(event);
     if (dispatchInteractionsPointerDown(lastMouse_, event->button(), event->modifiers())) {
+        update();
         return;
     }
     const bool orbitGesture = (event->button() == Qt::RightButton)
@@ -1189,7 +1320,10 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
 void MapWidget::mouseMoveEvent(QMouseEvent* event)
 {
     const QPointF p = mousePos(event);
-    dispatchInteractionsPointerMove(p, event->modifiers());
+    const bool interactionConsumed = dispatchInteractionsPointerMove(p, event->modifiers());
+    if (interactionConsumed || hasActiveDrawPreview()) {
+        update();
+    }
     if (rotating_) {
         const double dx = p.x() - lastMouse_.x();
         const double dy = p.y() - lastMouse_.y();
@@ -1275,10 +1409,15 @@ void MapWidget::mouseDoubleClickEvent(QMouseEvent* event)
         return;
     }
     const QPointF p = mousePos(event);
+    bool handled = false;
     for (const auto& interaction : map_->interactions()) {
-        if (interaction && interaction->active()) {
-            interaction->handleDoubleClick(p, event->button(), event->modifiers());
+        if (interaction && interaction->active()
+            && interaction->handleDoubleClick(p, event->button(), event->modifiers())) {
+            handled = true;
         }
+    }
+    if (handled) {
+        update();
     }
 }
 
@@ -1289,6 +1428,7 @@ void MapWidget::keyPressEvent(QKeyEvent* event)
             if (interaction && interaction->active()
                 && interaction->handleKey(event->key(), event->modifiers())) {
                 event->accept();
+                update();
                 return;
             }
         }

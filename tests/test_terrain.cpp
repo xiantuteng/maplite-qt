@@ -34,6 +34,8 @@ private slots:
     void onlineAntimeridianWrapConsistency();
     void onlineCacheEvictionBindsImageAndVersion();
     void onlineSampleTileGridFastPathMatchesSampleElevation();
+    void defaultMarginGridMatchesSampleElevation();
+    void onlineMarginGridMatchesAcrossTileBorders();
 };
 
 void TestTerrain::initTestCase()
@@ -612,6 +614,96 @@ void TestTerrain::onlineSampleTileGridFastPathMatchesSampleElevation()
         float eastElev = 0.f;
         QVERIFY(src.sampleElevation(eastLl.x, eastLl.y, eastElev));
         QVERIFY(std::abs(elev[(n / 2) * n + (n - 1)] - eastElev) < 2.f);
+    }
+}
+
+void TestTerrain::defaultMarginGridMatchesSampleElevation()
+{
+    ProceduralTerrainSource src(400.f);
+    const TileCoord tile{4, 8, 5};
+    const int kSegs = 4;
+    const int n = kSegs + 3;
+    const double margin = 1.0 / kSegs;
+    QVector<float> elev(n * n, 0.f);
+    QVector<quint8> valid(n * n, 0);
+    QVERIFY(src.sampleTileGridWithMargin(tile, n, margin, elev.data(), valid.data()));
+
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const Extent te = grid.tileExtent(tile);
+    for (int iy = 0; iy < n; ++iy) {
+        for (int ix = 0; ix < n; ++ix) {
+            const double u = (ix - 1) / static_cast<double>(kSegs);
+            const double v = (iy - 1) / static_cast<double>(kSegs);
+            const double xMerc = te.minX + (te.maxX - te.minX) * u;
+            const double yMerc = te.maxY + (te.minY - te.maxY) * v;
+            const Coordinate ll = proj::toLonLat(Coordinate(xMerc, yMerc));
+            float expected = 0.f;
+            QVERIFY(src.sampleElevation(ll.x, ll.y, expected));
+            const int idx = iy * n + ix;
+            QVERIFY(valid[idx] != 0);
+            QVERIFY(std::abs(elev[idx] - expected) < 1e-3f);
+        }
+    }
+}
+
+void TestTerrain::onlineMarginGridMatchesAcrossTileBorders()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    OnlineTerrainSource src;
+    src.setCacheDirectory(tmp.path());
+    src.setDiskCacheEnabled(true);
+    src.setOfflineMode(true);
+    src.setActiveZoom(3);
+
+    const TileCoord west{3, 4, 3};
+    const TileCoord east{3, 5, 3};
+    const TileCoord southEast{3, 5, 4};
+    // Seed the full 3x3 neighborhood around west/east so every margin sample
+    // has a valid neighbor tile.
+    for (int y = 2; y <= 4; ++y) {
+        for (int x = 3; x <= 6; ++x) {
+            const TileCoord tc{3, x, y};
+            seedDiskTile(src, tc, gradientTerrariumTile(16));
+            src.requestTile(tc);
+        }
+    }
+
+    const int kSegs = 4;
+    const int n = kSegs + 3;
+    const double margin = 1.0 / kSegs;
+    QVector<float> gridW(n * n, 0.f);
+    QVector<float> gridE(n * n, 0.f);
+    QVector<quint8> validW(n * n, 0);
+    QVector<quint8> validE(n * n, 0);
+    QVERIFY(src.sampleTileGridWithMargin(west, n, margin, gridW.data(), validW.data()));
+    QVERIFY(src.sampleTileGridWithMargin(east, n, margin, gridE.data(), validE.data()));
+    for (int i = 0; i < n * n; ++i) {
+        QVERIFY(validW[i] != 0);
+        QVERIFY(validE[i] != 0);
+    }
+
+    // West tile's extended columns (u = 1.0 and u = 1.25) must read the exact
+    // same pixels as the east tile's own columns (u = 0.0 and u = 0.25); the
+    // east tile's west margin (u = -0.25) must match the west tile at u = 0.75.
+    // Together these form identical symmetric central-difference stencils on
+    // both sides of the shared border, so normals match and no lighting seam
+    // appears between tiles.
+    for (int iy = 0; iy < n; ++iy) {
+        const int row = iy * n;
+        QVERIFY(std::abs(gridW[row + (kSegs + 1)] - gridE[row + 1]) < 1e-3f);
+        QVERIFY(std::abs(gridW[row + (kSegs + 2)] - gridE[row + 2]) < 1e-3f);
+        QVERIFY(std::abs(gridE[row + 0] - gridW[row + kSegs]) < 1e-3f);
+    }
+
+    // East tile's bottom margin must match the south-east tile's top rows.
+    QVector<float> gridSE(n * n, 0.f);
+    QVector<quint8> validSE(n * n, 0);
+    QVERIFY(src.sampleTileGridWithMargin(southEast, n, margin, gridSE.data(), validSE.data()));
+    for (int ix = 0; ix < n; ++ix) {
+        QVERIFY(std::abs(gridE[(kSegs + 1) * n + ix] - gridSE[1 * n + ix]) < 1e-3f);
+        QVERIFY(std::abs(gridE[(kSegs + 2) * n + ix] - gridSE[2 * n + ix]) < 1e-3f);
     }
 }
 
