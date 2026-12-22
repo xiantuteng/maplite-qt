@@ -122,6 +122,7 @@ set(MLQT_SOURCES
     src/interaction/Interaction.cpp
     src/control/Control.cpp
     src/qt/MapWidget.cpp
+    src/qt/FrameRateMonitor.cpp
     # Headers with Q_OBJECT must be listed for AUTOMOC.
     include/maplite/source/VectorSource.h
     include/maplite/source/ClusterSource.h
@@ -139,6 +140,7 @@ set(MLQT_SOURCES
     include/maplite/control/Control.h
     include/maplite/qt/LayerListModel.h
     include/maplite/qt/MapWidget.h
+    include/maplite/qt/FrameRateMonitor.h
 )
 
 add_library(MapLiteQt STATIC ${MLQT_SOURCES})
@@ -185,6 +187,7 @@ if(MLQT_BUILD_TESTS)
     mlqt_add_test(test_terrain tests/test_terrain.cpp)
     mlqt_add_test(test_model_loader_and_picker tests/test_model_loader_and_picker.cpp)
     mlqt_add_test(test_camera_and_map_widget tests/test_camera_and_map_widget.cpp)
+    mlqt_add_test(test_frame_rate_monitor tests/test_frame_rate_monitor.cpp)
     mlqt_add_test(test_hidpi_display tests/test_hidpi_display.cpp)
     mlqt_add_test(test_functional_verification tests/test_functional_verification.cpp)
     mlqt_add_test(test_vector_style_symbols tests/test_vector_style_symbols.cpp)

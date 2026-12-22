@@ -2,6 +2,7 @@
 
 #include "maplite/core/Map.h"
 #include "maplite/core/Types.h"
+#include "maplite/qt/FrameRateMonitor.h"
 #include "maplite/render/MapCamera.h"
 #include "maplite/render/MapRenderer.h"
 #include "maplite/source/XYZTileSource.h"
@@ -36,6 +37,7 @@ class MapWidget : public QOpenGLWidget {
     Q_PROPERTY(int displayScalePercent READ displayScalePercent WRITE setDisplayScalePercent)
     Q_PROPERTY(bool screenSpaceLabelsEnabled READ screenSpaceLabelsEnabled WRITE setScreenSpaceLabelsEnabled)
     Q_PROPERTY(bool scaleLineEnabled READ scaleLineEnabled WRITE setScaleLineEnabled)
+    Q_PROPERTY(bool fpsDisplayEnabled READ fpsDisplayEnabled WRITE setFpsDisplayEnabled)
 public:
     /** 用户可选的界面显示倍率；Auto 跟随系统设备像素比。 */
     enum class DisplayScaleMode {
@@ -103,6 +105,15 @@ public:
     void setScreenSpaceLabelsEnabled(bool enabled);
     bool scaleLineEnabled() const { return scaleLineEnabled_; }
     void setScaleLineEnabled(bool enabled);
+    /** 是否在地图视图右上角显示当前帧率与帧率曲线。 */
+    bool fpsDisplayEnabled() const { return fpsDisplayEnabled_; }
+    void setFpsDisplayEnabled(bool enabled);
+    /** 最近一次渲染的平滑帧率（FPS）；尚未采样时为 0。 */
+    double currentFps() const { return frameRateMonitor_.currentFps(); }
+    /** 最近一次渲染的帧耗时（毫秒）；尚未采样时为 0。 */
+    double currentFrameTimeMs() const { return frameRateMonitor_.frameTimeMs(); }
+    /** 帧率曲线历史数据（最新样本在末尾，最多 kDefaultHistorySize 条）。 */
+    const QVector<float>& fpsHistory() const { return frameRateMonitor_.history(); }
 
     bool starFieldEnabled() const;
     void setStarFieldEnabled(bool enabled);
@@ -164,6 +175,7 @@ private:
     bool hasActiveDrawPreview() const;
     void drawScreenLabels();
     void drawScaleLineHud();
+    void drawFpsHud();
     bool dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseButton button, Qt::KeyboardModifiers modifiers);
     bool dispatchInteractionsPointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers);
     bool dispatchInteractionsPointerUp(const QPointF& pixel, Qt::MouseButton button, Qt::KeyboardModifiers modifiers);
@@ -173,6 +185,9 @@ private:
 
     Map* map_ = nullptr;
     bool scaleLineEnabled_ = false;
+    bool fpsDisplayEnabled_ = true;
+    FrameRateMonitor frameRateMonitor_;
+    QElapsedTimer frameClock_;
     render::MapCamera camera_;
     render::MapRenderer renderer_;
     source::XYZTileSource* baseMap_ = nullptr;

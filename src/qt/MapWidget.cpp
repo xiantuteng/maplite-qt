@@ -150,6 +150,7 @@ MapWidget::MapWidget(QWidget* parent)
     terrainRepaintTimer_.setInterval(60);
     connect(&terrainRepaintTimer_, &QTimer::timeout, this, QOverload<>::of(&MapWidget::update));
     lastEffectivePixelRatio_ = effectivePixelRatio();
+    frameClock_.start();
     applyDisplayOptions();
 }
 
@@ -1143,6 +1144,12 @@ void MapWidget::paintGL()
     if (!glReady_ || !gl_) {
         return;
     }
+    if (fpsDisplayEnabled_) {
+        if (!frameClock_.isValid()) {
+            frameClock_.start();
+        }
+        frameRateMonitor_.recordFrame(frameClock_.nsecsElapsed() * 1e-9);
+    }
     applyDisplayOptions();
     if (tileTexturesDirty_) {
         renderer_.clearTileTextures();
@@ -1163,6 +1170,7 @@ void MapWidget::paintGL()
     drawVectorFeatures();
     drawScreenLabels();
     drawScaleLineHud();
+    drawFpsHud();
     if (renderer_.hasActiveTileFades() && !fadeRepaintScheduled_) {
         fadeRepaintScheduled_ = true;
         QTimer::singleShot(16, this, [this]() {
@@ -1226,6 +1234,140 @@ void MapWidget::setScaleLineEnabled(bool enabled)
     }
     scaleLineEnabled_ = enabled;
     update();
+}
+
+void MapWidget::setFpsDisplayEnabled(bool enabled)
+{
+    if (fpsDisplayEnabled_ == enabled) {
+        return;
+    }
+    fpsDisplayEnabled_ = enabled;
+    if (enabled) {
+        frameRateMonitor_.reset();
+        frameClock_.restart();
+    }
+    update();
+}
+
+void MapWidget::drawFpsHud()
+{
+    if (!fpsDisplayEnabled_ || width() < 220 || height() < 130) {
+        return;
+    }
+    const qreal panelW = 200.0;
+    const qreal panelH = 94.0;
+    const qreal margin = 10.0;
+    const QRectF panel(width() - panelW - margin, margin, panelW, panelH);
+
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+
+    // 面板底与边框
+    p.setPen(QPen(QColor(255, 255, 255, 45), 1.0));
+    p.setBrush(QColor(16, 20, 26, 205));
+    p.drawRoundedRect(panel, 6.0, 6.0);
+
+    const bool hasSample = frameRateMonitor_.hasSample();
+    const double fps = frameRateMonitor_.currentFps();
+    QColor accent(90, 200, 250);
+    if (hasSample) {
+        if (fps >= 55.0) {
+            accent = QColor(76, 209, 120);
+        } else if (fps >= 30.0) {
+            accent = QColor(255, 196, 61);
+        } else {
+            accent = QColor(255, 96, 96);
+        }
+    }
+
+    // 标题：当前帧率 + 帧耗时
+    QFont headerFont = p.font();
+    headerFont.setPixelSize(12);
+    headerFont.setBold(true);
+    p.setFont(headerFont);
+    p.setPen(QColor(240, 244, 248));
+    const QString fpsText = hasSample
+        ? QStringLiteral("FPS %1").arg(fps, 0, 'f', 1)
+        : QStringLiteral("FPS --");
+    p.drawText(QPointF(panel.left() + 12.0, panel.top() + 21.0), fpsText);
+
+    QFont smallFont = p.font();
+    smallFont.setPixelSize(10);
+    smallFont.setBold(false);
+    p.setFont(smallFont);
+    if (hasSample) {
+        const QString msText =
+            QStringLiteral("%1 ms").arg(frameRateMonitor_.frameTimeMs(), 0, 'f', 1);
+        const QFontMetricsF fm(smallFont);
+        p.setPen(QColor(170, 182, 194));
+        p.drawText(QPointF(panel.right() - 12.0 - fm.horizontalAdvance(msText),
+                           panel.top() + 21.0),
+                   msText);
+    }
+
+    // 曲线区域
+    const QRectF graph(panel.left() + 12.0, panel.top() + 30.0, panel.width() - 24.0,
+                       panel.height() - 42.0);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0, 0, 0, 70));
+    p.drawRoundedRect(graph, 3.0, 3.0);
+
+    const QVector<float>& history = frameRateMonitor_.history();
+    double scaleMax = 60.0;
+    for (float v : history) {
+        scaleMax = std::max(scaleMax, static_cast<double>(v));
+    }
+    scaleMax = std::ceil(scaleMax / 30.0) * 30.0;
+    if (!(scaleMax > 0.0)) {
+        scaleMax = 60.0;
+    }
+
+    // 参考线（30 / 60 / 120 FPS）
+    p.setPen(QPen(QColor(255, 255, 255, 32), 1.0, Qt::DashLine));
+    for (double level : {30.0, 60.0, 120.0}) {
+        if (level < scaleMax) {
+            const qreal y = graph.bottom() - (level / scaleMax) * graph.height();
+            p.drawLine(QPointF(graph.left(), y), QPointF(graph.right(), y));
+        }
+    }
+
+    if (history.isEmpty()) {
+        p.setPen(QColor(150, 160, 172));
+        p.drawText(graph, Qt::AlignCenter, QStringLiteral("采样中..."));
+    } else {
+        const int n = history.size();
+        const int capacity = std::max(2, frameRateMonitor_.historyCapacity());
+        const qreal step = graph.width() / static_cast<qreal>(capacity - 1);
+        auto pointAt = [&](int index) {
+            const qreal x = graph.right() - static_cast<qreal>(n - 1 - index) * step;
+            const double v = std::clamp(static_cast<double>(history.at(index)), 0.0, scaleMax);
+            const qreal y = graph.bottom() - (v / scaleMax) * graph.height();
+            return QPointF(x, y);
+        };
+        QPainterPath curve;
+        curve.moveTo(pointAt(0));
+        for (int i = 1; i < n; ++i) {
+            curve.lineTo(pointAt(i));
+        }
+        // 曲线下方半透明填充
+        QPainterPath area = curve;
+        area.lineTo(pointAt(n - 1).x(), graph.bottom());
+        area.lineTo(pointAt(0).x(), graph.bottom());
+        area.closeSubpath();
+        p.save();
+        p.setClipRect(graph.adjusted(-1.0, -1.0, 1.0, 1.0));
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 52));
+        p.drawPath(area);
+        QPen curvePen(accent, 1.6);
+        curvePen.setJoinStyle(Qt::RoundJoin);
+        curvePen.setCapStyle(Qt::RoundCap);
+        p.setPen(curvePen);
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(curve);
+        p.restore();
+    }
 }
 
 void MapWidget::drawScaleLineHud()

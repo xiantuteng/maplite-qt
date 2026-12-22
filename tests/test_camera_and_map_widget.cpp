@@ -147,6 +147,15 @@ void TestCameraAndMapWidget::mapWidgetPropertiesAndSlots()
     QVERIFY(std::abs(w.centerLat() - 31.2) < 1e-6);
     QCOMPARE(w.zoom(), 11.0);
 
+    QVERIFY(w.fpsDisplayEnabled());
+    QCOMPARE(w.currentFps(), 0.0);
+    QCOMPARE(w.currentFrameTimeMs(), 0.0);
+    QVERIFY(w.fpsHistory().isEmpty());
+    w.setFpsDisplayEnabled(false);
+    QVERIFY(!w.fpsDisplayEnabled());
+    w.setFpsDisplayEnabled(true);
+    QVERIFY(w.fpsDisplayEnabled());
+
     QVERIFY(w.inertiaEnabled());
     w.setVerticalExaggeration(4.0);
     QCOMPARE(w.verticalExaggeration(), 4.0);

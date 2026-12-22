@@ -506,6 +506,12 @@ MainWindow::MainWindow(QWidget* parent)
     onlineTerrainCheck->setToolTip(QStringLiteral("启用 AWS Terrarium 全球在线高程服务（2D 晕渲叠加 / 3D 地形起伏）"));
     onlineTerrainCheck->setChecked(mapWidget_->onlineTerrainEnabled());
     toolbar->addWidget(onlineTerrainCheck);
+
+    auto* fpsCheck = new QCheckBox(QStringLiteral("帧率"), this);
+    fpsCheck->setToolTip(QStringLiteral("在地图视图右上角显示当前帧率与帧率曲线"));
+    fpsCheck->setChecked(mapWidget_->fpsDisplayEnabled());
+    toolbar->addWidget(fpsCheck);
+    connect(fpsCheck, &QCheckBox::toggled, mapWidget_, &maplite::qt::MapWidget::setFpsDisplayEnabled);
     connect(onlineTerrainCheck, &QCheckBox::toggled, mapWidget_,
             &maplite::qt::MapWidget::setOnlineTerrainEnabled);
     connect(mapWidget_, &maplite::qt::MapWidget::onlineTerrainChanged, this,

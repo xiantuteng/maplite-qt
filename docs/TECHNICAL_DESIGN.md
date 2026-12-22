@@ -228,10 +228,11 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 - **纹理质量**：瓦片纹理使用 `GL_LINEAR_MIPMAP_LINEAR` + `glGenerateMipmap`，检测到扩展时启用各向异性过滤（上限 8）。
 - **屏幕空间标签**：`XYZTileSource` 解析 MVT 点要素文字并缓存；`MapRenderer` 在 2D（MVP 投影）与 3D（球面投影 + 背面剔除）收集 `ScreenLabel`，`MapWidget::drawScreenLabels` 用 `QPainter` 绘制，带碰撞避让、白色光晕，最多 200 条。
 - **纹理预算**：显示倍率变化时纹理数量预算按 `max(64, 256 / r²)` 调整，避免高分屏显存膨胀。
+- **帧率 HUD**：`FrameRateMonitor` 统计 `paintGL()` 帧间隔（指数平滑，空闲间隔 >0.5s 不计入）并保留最近 120 帧历史；`MapWidget::drawFpsHud` 在视图右上角绘制当前 FPS、帧耗时（ms）及帧率曲线（≥55 绿 / ≥30 黄 / 其余红），可用 `fpsDisplayEnabled` 开关（Demo 工具栏“帧率”）。
 
 #### `MapWidget` 对外接口（摘要）
 
-- **属性**：`viewMode`、`centerLon/Lat`、`zoom`、`rotationDeg`、`pitchDeg`、`verticalExaggeration`、`displayScalePercent`、`screenSpaceLabelsEnabled`
+- **属性**：`viewMode`、`centerLon/Lat`、`zoom`、`rotationDeg`、`pitchDeg`、`verticalExaggeration`、`displayScalePercent`、`screenSpaceLabelsEnabled`、`fpsDisplayEnabled`
 - **槽**：`setViewMode`、`toggleViewMode`、`zoomIn/Out`、`flyTo`、`fitExtent`、`loadTerrainFile`、`loadModelFile`、`setBaseMapPreset`、`setDisplayScaleMode`、`setDisplayScalePercent`、`setScreenSpaceLabelsEnabled`
 - **信号**：`viewChanged`、`modeChanged`、`cursorGeoMoved`、`featureClicked`、`modelClicked`、`mapClicked`、`terrainLoaded`、`modelLoaded`
 
