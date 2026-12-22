@@ -107,6 +107,8 @@ public:
     const style::StyleFunction& styleFunction() const { return styleFunction_; }
     void setMultiStyleFunction(style::MultiStyleFunction fn);
     const style::MultiStyleFunction& multiStyleFunction() const { return multiStyleFunction_; }
+    /** 样式配置版本号（用于贴地矢量纹理缓存失效）。 */
+    quint64 styleRevision() const { return styleRevision_; }
     /** 解析要素最终生效的单个样式（兼容旧接口）。 */
     style::Style resolveStyle(const Feature& feature, double resolution) const;
     /** 解析要素最终生效的样式列表（支持要素多样式、图层样式列表与样式函数）。 */
@@ -118,6 +120,7 @@ private:
     style::StyleList styles_;
     style::StyleFunction styleFunction_;
     style::MultiStyleFunction multiStyleFunction_;
+    quint64 styleRevision_ = 0;
 };
 
 class VectorTileLayer : public BaseLayer {

@@ -424,7 +424,9 @@ void MapWidget::drawVectorFeatures()
         return;
     }
     QPainter p(this);
-    render::VectorStyleRenderer::paint(p, *map_, camera_);
+    if (!renderer_.vectorsDrawnToTerrain()) {
+        render::VectorStyleRenderer::paint(p, *map_, camera_);
+    }
 
     // 绘制中橡皮筋：草图几何 + 已落顶点句柄 + 跟随光标的弹性预览段。
     render::VectorStyleRenderContext ctx;

@@ -1,5 +1,7 @@
 #include "maplite/core/Map.h"
 #include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/core/Projection.h"
 #include "maplite/feature/Feature.h"
 #include "maplite/feature/Style.h"
 #include "maplite/geom/Geometry.h"
@@ -106,6 +108,7 @@ private slots:
     void geometryCollectionRender();
     void hitTestExpandsForExplicitSymbol();
     void worldWrapRepeatsVectorFeatures();
+    void vectorOverlayTileRasterization();
 };
 
 void TestVectorStyleSymbols::initTestCase()
@@ -735,6 +738,103 @@ void TestVectorStyleSymbols::worldWrapRepeatsVectorFeatures()
     QVERIFY(map.hasFeatureAtPixel(QPointF(centerX - offset, centerY), 3.0));
     QVERIFY(map.hasFeatureAtPixel(QPointF(centerX + offset, centerY), 3.0));
     QVERIFY(!map.hasFeatureAtPixel(QPointF(centerX - offset / 2, centerY), 3.0));
+}
+
+void TestVectorStyleSymbols::vectorOverlayTileRasterization()
+{
+    const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
+    const TileCoord tc{4, 8, 5};
+    const Extent ext = grid.tileExtent(tc);
+    QVERIFY(ext.isValid());
+    const double w = ext.width();
+    const double h = ext.height();
+
+    Map map;
+    source::VectorSource src;
+
+    auto pointFeature = std::make_shared<Feature>(
+        QStringLiteral("pt"),
+        std::make_shared<geom::Point>(ext.minX + 0.25 * w, ext.maxY - 0.25 * h));
+    style::Style pointStyle = symbolOnly();
+    style::CircleStyle circle;
+    circle.radius = 10.f;
+    circle.fill = style::Fill{QColor(255, 0, 0, 255)};
+    pointStyle.circle = circle;
+    pointFeature->setStyle(pointStyle);
+    src.addFeature(pointFeature);
+
+    auto lineFeature = std::make_shared<Feature>(
+        QStringLiteral("line"),
+        std::make_shared<geom::LineString>(QVector<Coordinate>{
+            Coordinate(ext.minX + 0.2 * w, ext.maxY - 0.75 * h),
+            Coordinate(ext.minX + 0.8 * w, ext.maxY - 0.75 * h)}));
+    style::Style lineStyle;
+    lineStyle.fill.reset();
+    style::Stroke stroke;
+    stroke.color = QColor(0, 0, 255, 255);
+    stroke.width = 4.0f;
+    stroke.lineCap = Qt::FlatCap;
+    lineStyle.stroke = stroke;
+    lineFeature->setStyle(lineStyle);
+    src.addFeature(lineFeature);
+
+    QVector<Coordinate> ring;
+    ring << Coordinate(ext.minX + 0.6 * w, ext.maxY - 0.4 * h)
+         << Coordinate(ext.minX + 0.8 * w, ext.maxY - 0.4 * h)
+         << Coordinate(ext.minX + 0.8 * w, ext.maxY - 0.2 * h)
+         << Coordinate(ext.minX + 0.6 * w, ext.maxY - 0.2 * h)
+         << Coordinate(ext.minX + 0.6 * w, ext.maxY - 0.4 * h);
+    auto polyFeature = std::make_shared<Feature>(
+        QStringLiteral("poly"), std::make_shared<geom::Polygon>(QVector<QVector<Coordinate>>{ring}));
+    style::Style polyStyle;
+    polyStyle.fill = style::Fill{QColor(0, 200, 0, 255)};
+    polyStyle.stroke.reset();
+    polyFeature->setStyle(polyStyle);
+    src.addFeature(polyFeature);
+    addVectorLayer(map, src);
+    map.view()->setCenter(ext.center());
+    map.view()->setResolution(grid.resolution(tc.z));
+
+    QImage tile(256, 256, QImage::Format_ARGB32_Premultiplied);
+    tile.fill(Qt::transparent);
+    QPainter p(&tile);
+    render::VectorStyleRenderer::paintTile(p, map, ext, 256, grid.resolution(tc.z));
+    p.end();
+
+    // 瓦片左上角为西北角：(0.25,0.25) -> (64,64)
+    QVERIFY(tile.pixelColor(64, 64).red() > 200 && tile.pixelColor(64, 64).green() < 60);
+    QCOMPARE(qAlpha(tile.pixel(100, 100)), 0);
+    // 水平线在 y=0.75*256=192，x 中心 = 128
+    QVERIFY(tile.pixelColor(128, 192).blue() > 200 && tile.pixelColor(128, 192).red() < 60);
+    // 面填充中心 (0.7*256, 0.3*256)
+    QVERIFY(tile.pixelColor(179, 77).green() > 150 && tile.pixelColor(179, 77).red() < 60);
+    QCOMPARE(qAlpha(tile.pixel(240, 240)), 0);
+
+    // 非 EPSG:3857 视图投影：要素在视图投影中，纹理需转换到墨卡托瓦片坐标
+    Map reprojMap;
+    source::VectorSource reprojSrc;
+    const Coordinate tileCenter(ext.minX + 0.5 * w, ext.maxY - 0.5 * h);
+    const Coordinate centerLonLat = proj::toLonLat(tileCenter);
+    auto reprojFeature = std::make_shared<Feature>(
+        QStringLiteral("pt"), std::make_shared<geom::Point>(centerLonLat.x, centerLonLat.y));
+    style::Style reprojStyle = symbolOnly();
+    style::CircleStyle rc;
+    rc.radius = 10.f;
+    rc.fill = style::Fill{QColor(255, 0, 0, 255)};
+    reprojStyle.circle = rc;
+    reprojFeature->setStyle(reprojStyle);
+    reprojSrc.addFeature(reprojFeature);
+    addVectorLayer(reprojMap, reprojSrc);
+    reprojMap.view()->setProjection(QStringLiteral("EPSG:4326"));
+    reprojMap.view()->setCenter(centerLonLat);
+    reprojMap.view()->setResolution(grid.resolution(tc.z));
+    QImage reprojTile(256, 256, QImage::Format_ARGB32_Premultiplied);
+    reprojTile.fill(Qt::transparent);
+    QPainter rp(&reprojTile);
+    render::VectorStyleRenderer::paintTile(rp, reprojMap, ext, 256, grid.resolution(tc.z));
+    rp.end();
+    QVERIFY(reprojTile.pixelColor(128, 128).red() > 200
+            && reprojTile.pixelColor(128, 128).green() < 60);
 }
 
 QTEST_MAIN(TestVectorStyleSymbols)

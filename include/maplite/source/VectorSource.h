@@ -23,6 +23,8 @@ public:
     void clear();
 
     int count() const { return features_.size(); }
+    /** 数据/样式变更版本号（用于瓦片纹理叠加缓存失效）。 */
+    quint64 revision() const { return revision_; }
     std::shared_ptr<Feature> featureById(const QString& id) const;
     const QVector<std::shared_ptr<Feature>>& features() const { return features_; }
 
@@ -48,7 +50,10 @@ signals:
     void cleared();
 
 private:
+    void bumpRevision() { ++revision_; }
+
     QVector<std::shared_ptr<Feature>> features_;
+    quint64 revision_ = 0;
 };
 
 } // namespace source

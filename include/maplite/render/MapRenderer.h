@@ -85,6 +85,19 @@ public:
     void setTileZoomBias(double bias) { tileZoomBias_ = std::clamp(bias, 0.0, 4.0); }
     double tileZoomBias() const { return tileZoomBias_; }
 
+    /**
+     * 2D 倾斜地形下将矢量图层栅格化为瓦片纹理并贴地采样（D 方案）。
+     * 启用时 GL 渲染器直接在地形网格上绘制矢量；MapWidget 仅保留屏幕空间橡皮筋草图。
+     */
+    void setTerrainVectorOverlayEnabled(bool enabled) { terrainVectorOverlayEnabled_ = enabled; }
+    bool terrainVectorOverlayEnabled() const { return terrainVectorOverlayEnabled_; }
+    /** 上一帧是否已由 GL 贴地管线绘制矢量图层。 */
+    bool vectorsDrawnToTerrain() const { return vectorsDrawnToTerrain_; }
+    /** 贴地矢量叠加瓦片纹理缓存数量。 */
+    int cachedVectorOverlayTextureCount() const { return vectorOverlayTextureCache_.size(); }
+    /** 清空贴地矢量叠加瓦片纹理缓存（需在 GL 上下文当前时调用）。 */
+    void clearVectorOverlayTextures();
+
     /** 屏幕空间文字标签（由 MVT 瓦片解析得到，渲染后由 MapWidget 用 QPainter 绘制）。 */
     struct ScreenLabel {
         QPointF pos;
@@ -191,6 +204,10 @@ private:
     GpuMesh buildPolarCapMesh(bool north, int lonSegs) const;
     GpuMesh buildAtmosphereMesh(int lonSegs, int latSegs, float radius) const;
     void trimGpuCaches();
+    uint64_t computeVectorOverlaySignature(const Map& map) const;
+    GLuint acquireVectorOverlayTexture(const Map& map, const TileCoord& tc,
+                                       const Extent& canonicalTileExtent,
+                                       double styleResolution);
 
     Extent visibleExtent(const Map& map, const MapCamera& camera) const;
     int visibleZoom(const Map& map) const;
@@ -251,6 +268,12 @@ private:
 
     QHash<QString, GpuTexture> textureCache_;
     QHash<QString, GpuTexture> terrainOverlayCache_;
+    QHash<QString, GpuTexture> vectorOverlayTextureCache_;
+    uint64_t vectorOverlaySignature_ = 0;
+    bool vectorOverlaySignatureValid_ = false;
+    bool terrainVectorOverlayEnabled_ = true;
+    bool vectorsDrawnToTerrain_ = false;
+    int vectorOverlayTextureCacheCapacity_ = 128;
     QHash<QString, CachedMesh> terrainMeshCache_;
     QHash<QString, CachedMesh> terrain2DMeshCache_;
     QVector<ModelGpu> models_;

@@ -31,6 +31,7 @@ private slots:
     void verifyBrowsingCachesStayBounded();
     void verifyReprojectionSwitch();
     void verifyGlobalWorldWrapsHorizontally();
+    void verifyTerrainVectorOverlay();
 };
 
 void TestFunctionalVerification::initTestCase()
@@ -198,6 +199,28 @@ void TestFunctionalVerification::verifyGlobalWorldWrapsHorizontally()
     QVERIFY(std::abs(centerPx.red() - rightPx.red()) <= 8);
     QVERIFY(std::abs(centerPx.green() - rightPx.green()) <= 8);
     QVERIFY(std::abs(centerPx.blue() - rightPx.blue()) <= 8);
+    w.hide();
+}
+
+void TestFunctionalVerification::verifyTerrainVectorOverlay()
+{
+    MapWidget w;
+    w.resize(800, 600);
+    w.setBaseMapPreset(static_cast<int>(source::BaseMapPreset::OfflineGrid));
+    QVERIFY(w.loadGeoJsonFile(QStringLiteral(MLQT_ASSETS_DIR "/vector/demo_features.geojson")));
+    QVERIFY(w.loadTerrainFile(QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc")));
+    w.setVerticalExaggeration(5.0);
+    w.flyTo(116.4, 39.91, 12.0, 55.0);
+    w.setPitchDeg(55.0);
+    w.show();
+    QTest::qWait(150);
+    if (!w.renderer()->isReady()) {
+        QSKIP("OpenGL context unavailable in this environment");
+    }
+    w.repaint();
+    QTest::qWait(50);
+    QVERIFY(w.renderer()->vectorsDrawnToTerrain());
+    QVERIFY(w.renderer()->cachedVectorOverlayTextureCount() > 0);
     w.hide();
 }
 

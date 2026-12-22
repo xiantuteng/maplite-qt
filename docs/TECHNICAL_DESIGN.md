@@ -169,7 +169,8 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
   - 样式叠加：`Feature::setStyle(s)` / `setStyles()`、`VectorLayer::setStyle()` / `setStyles()` / `setStyleFunction()` / `setMultiStyleFunction()`，支持 `zIndex`、图层组透明度/显隐递归与图层缩放范围；
   - 运行时修改要素符号样式：`VectorSource::setFeatureStyle(id, style)` / `setFeatureStyles(id, styles)` / `clearFeatureStyle(id)`，自动发出 `featureChanged`/`changed` 并触发重绘；
   - 绘制交互橡皮筋：`DrawInteraction` 提供 `sketchStyle()`、`vertices()`、`cursor()`、`sketchChanged()` 与 `featureStyle(s)`，`MapWidget` 实时绘制草图虚线、顶点句柄与跟随光标的弹性预览段（点/线/面/圆）；
-  - 屏幕空间 `QPainter` 绘制，命中测试会按显式点符号半径扩展像素容差。
+  - 屏幕空间 `QPainter` 绘制（平面/俯视视图），命中测试会按显式点符号半径扩展像素容差；
+  - 倾斜地形贴地（D 方案）：`VectorStyleRenderer::paintTile()` 将可见矢量图层按当前样式栅格化到与底图同 UV 的 256 逻辑像素 EPSG:3857 RGBA 瓦片纹理，`MapRenderer` 以 `VectorSource::revision()` / `VectorLayer::styleRevision()` 生成缓存签名并在变更时失效，地形 shader 在同一地形网格上采样叠加纹理（与地形网格完全同源、同一深度缓冲，自动随坡面起伏并被山体遮挡）；平面或俯视视图仍走屏幕空间 `QPainter` 叠加，绘制橡皮筋保持屏幕空间实时预览。
 - **`GeoJsonFormat`**：FeatureCollection 解析/导出，坐标按 `dataProjection` → `featureProjection` 变换。
 - **`MvtFormat`（MVT v2.1）**：
   - 零外部 Protobuf 代码生成依赖，内置 Wire 解析（Varint / ZigZag / Length-Delimited）；

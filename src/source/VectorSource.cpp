@@ -16,6 +16,7 @@ void VectorSource::addFeature(std::shared_ptr<Feature> feature)
         return;
     }
     features_.push_back(feature);
+    bumpRevision();
     emit featureAdded(feature->id());
     emit changed();
 }
@@ -30,6 +31,7 @@ void VectorSource::addFeatures(const QVector<std::shared_ptr<Feature>>& features
         emit featureAdded(f->id());
     }
     if (!features.isEmpty()) {
+        bumpRevision();
         emit changed();
     }
 }
@@ -39,6 +41,7 @@ bool VectorSource::removeFeature(const QString& id)
     for (int i = 0; i < features_.size(); ++i) {
         if (features_.at(i) && features_.at(i)->id() == id) {
             features_.removeAt(i);
+            bumpRevision();
             emit featureRemoved(id);
             emit changed();
             return true;
@@ -53,6 +56,7 @@ void VectorSource::clear()
         return;
     }
     features_.clear();
+    bumpRevision();
     emit cleared();
     emit changed();
 }
@@ -75,6 +79,7 @@ bool VectorSource::setFeatureStyle(const QString& id, const style::Style& style)
     }
     feature->clearStyles();
     feature->setStyle(style);
+    bumpRevision();
     emit featureChanged(id);
     emit changed();
     return true;
@@ -88,6 +93,7 @@ bool VectorSource::setFeatureStyles(const QString& id, const style::StyleList& s
     }
     feature->clearStyle();
     feature->setStyles(styles);
+    bumpRevision();
     emit featureChanged(id);
     emit changed();
     return true;
@@ -101,6 +107,7 @@ bool VectorSource::clearFeatureStyle(const QString& id)
     }
     feature->clearStyle();
     feature->clearStyles();
+    bumpRevision();
     emit featureChanged(id);
     emit changed();
     return true;

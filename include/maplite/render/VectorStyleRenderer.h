@@ -1,6 +1,7 @@
 #pragma once
 
 #include "maplite/core/Coordinate.h"
+#include "maplite/core/Extent.h"
 #include "maplite/feature/Feature.h"
 #include "maplite/feature/Style.h"
 #include "maplite/render/MapCamera.h"
@@ -12,6 +13,7 @@
 #include <QPolygonF>
 #include <QSize>
 #include <QVector>
+#include <functional>
 
 namespace maplite {
 
@@ -36,6 +38,8 @@ struct VectorStyleRenderContext {
     double viewRotation = 0.0; // 弧度；用于 rotateWithView
     /** 世界循环副本的横向偏移（视图投影单位）；绘制重复世界时由渲染器设置。 */
     double worldOffsetX = 0.0;
+    /** 可选的坐标预处理（例如将非 EPSG:3857 视图投影坐标转换到瓦片墨卡托坐标）。 */
+    std::function<Coordinate(const Coordinate&)> coordinateTransform;
 };
 
 /**
@@ -53,6 +57,14 @@ class VectorStyleRenderer {
 public:
     /** 绘制地图中所有可见矢量图层（按 zIndex 与图层组递归顺序）。 */
     static void paint(QPainter& painter, const Map& map, const MapCamera& camera);
+
+    /**
+     * 将可见矢量图层按当前样式栅格化到单张 EPSG:3857 瓦片。
+     * QPainter 逻辑坐标系：tileExtent 西北角为 (0,0)，东南角为 (logicalSize,logicalSize)，
+     * 样式尺寸按像素（logicalSize=256 对应标准瓦片 CSS 尺寸）。
+     */
+    static void paintTile(QPainter& painter, const Map& map, const Extent& tileExtentMerc,
+                          int logicalSize, double styleResolution);
 
     /** 使用给定上下文绘制单个几何的单个样式。 */
     static void paintGeometry(QPainter& painter, const style::Style& style,

@@ -74,30 +74,35 @@ void VectorLayer::setSource(source::VectorSource* source)
     if (source_) {
         connect(source_, &source::VectorSource::changed, this, [this]() { emit changed(); });
     }
+    ++styleRevision_;
     emit changed();
 }
 
 void VectorLayer::setStyle(const style::Style& style)
 {
     style_ = style;
+    ++styleRevision_;
     emit changed();
 }
 
 void VectorLayer::setStyles(const style::StyleList& styles)
 {
     styles_ = styles;
+    ++styleRevision_;
     emit changed();
 }
 
 void VectorLayer::setStyleFunction(style::StyleFunction fn)
 {
     styleFunction_ = std::move(fn);
+    ++styleRevision_;
     emit changed();
 }
 
 void VectorLayer::setMultiStyleFunction(style::MultiStyleFunction fn)
 {
     multiStyleFunction_ = std::move(fn);
+    ++styleRevision_;
     emit changed();
 }
 

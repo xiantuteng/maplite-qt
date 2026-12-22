@@ -1,6 +1,7 @@
 #include "maplite/render/VectorStyleRenderer.h"
 
 #include "maplite/core/Map.h"
+#include "maplite/core/Projection.h"
 #include "maplite/core/View.h"
 #include "maplite/geom/Geometry.h"
 #include "maplite/layer/BaseLayer.h"
@@ -234,6 +235,9 @@ QImage iconImageForStyle(const style::IconStyle& icon)
 bool projectCoord(const Coordinate& c, const VectorStyleRenderContext& ctx, QPointF* out)
 {
     Coordinate shifted = c;
+    if (ctx.coordinateTransform) {
+        shifted = ctx.coordinateTransform(shifted);
+    }
     if (ctx.worldOffsetX != 0.0) {
         shifted.x += ctx.worldOffsetX;
     }
@@ -961,23 +965,14 @@ void VectorStyleRenderer::paintGeometry(QPainter& painter, const style::Style& s
     }
 }
 
-void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCamera& camera)
+struct VectorLayerEntry {
+    layer::VectorLayer* layer = nullptr;
+    double opacity = 1.0;
+};
+
+QVector<VectorLayerEntry> collectVisibleVectorLayers(const Map& map)
 {
-    const View* view = map.view();
-    if (!view || view->mode() == ViewMode::Mode3D) {
-        return;
-    }
-    const QSize viewport = camera.viewportSize();
-    if (viewport.width() <= 0 || viewport.height() <= 0) {
-        return;
-    }
-
-    struct LayerEntry {
-        layer::VectorLayer* layer = nullptr;
-        double opacity = 1.0;
-    };
-    QVector<LayerEntry> entries;
-
+    QVector<VectorLayerEntry> entries;
     std::function<void(layer::BaseLayer*, double, bool)> collect =
         [&](layer::BaseLayer* l, double parentOpacity, bool parentVisible) {
             if (!l || !l->visible() || !parentVisible) {
@@ -993,16 +988,31 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
                     collect(child.get(), opacity, true);
                 }
             } else if (auto* vl = dynamic_cast<layer::VectorLayer*>(l)) {
-                entries.append(LayerEntry{vl, opacity});
+                entries.append(VectorLayerEntry{vl, opacity});
             }
         };
     for (const auto& layer : map.layers()) {
         collect(layer.get(), 1.0, true);
     }
     std::stable_sort(entries.begin(), entries.end(),
-                     [](const LayerEntry& a, const LayerEntry& b) {
+                     [](const VectorLayerEntry& a, const VectorLayerEntry& b) {
                          return a.layer->zIndex() < b.layer->zIndex();
                      });
+    return entries;
+}
+
+void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCamera& camera)
+{
+    const View* view = map.view();
+    if (!view || view->mode() == ViewMode::Mode3D) {
+        return;
+    }
+    const QSize viewport = camera.viewportSize();
+    if (viewport.width() <= 0 || viewport.height() <= 0) {
+        return;
+    }
+
+    const QVector<VectorLayerEntry> entries = collectVisibleVectorLayers(map);
 
     VectorStyleRenderContext ctx;
     ctx.mvp = camera.viewProjection();
@@ -1063,7 +1073,7 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
     const double zoom = view->zoom();
     const double resolution = std::max(1e-12, view->resolution());
 
-    for (const LayerEntry& entry : entries) {
+    for (const VectorLayerEntry& entry : entries) {
         layer::VectorLayer* vl = entry.layer;
         if (!vl || !vl->source() || entry.opacity <= 0.0) {
             continue;
@@ -1095,6 +1105,81 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
                 }
             }
             ctx.worldOffsetX = 0.0;
+        }
+    }
+    painter.restore();
+}
+
+void VectorStyleRenderer::paintTile(QPainter& painter, const Map& map, const Extent& tileExtentMerc,
+                                    int logicalSize, double styleResolution)
+{
+    const View* view = map.view();
+    if (!view || logicalSize <= 0 || !tileExtentMerc.isValid()
+        || !(tileExtentMerc.width() > 0.0) || !(tileExtentMerc.height() > 0.0)) {
+        return;
+    }
+    const QString viewProj = view->projectionCode();
+    const bool reprojected = viewProj.compare(QStringLiteral("EPSG:3857"), Qt::CaseInsensitive) != 0;
+
+    VectorStyleRenderContext ctx;
+    ctx.origin = Coordinate(tileExtentMerc.minX, tileExtentMerc.maxY);
+    ctx.mvp.setToIdentity();
+    ctx.mvp.ortho(0.f, static_cast<float>(tileExtentMerc.width()),
+                  static_cast<float>(-tileExtentMerc.height()), 0.f, -1.f, 1.f);
+    ctx.viewport = QSize(logicalSize, logicalSize);
+    ctx.resolution = std::max(1e-12, styleResolution);
+    ctx.viewRotation = 0.0;
+    if (reprojected) {
+        ctx.coordinateTransform = [viewProj](const Coordinate& c) {
+            return proj::transform(c, viewProj, QStringLiteral("EPSG:3857"));
+        };
+    }
+
+    const QVector<VectorLayerEntry> entries = collectVisibleVectorLayers(map);
+    const double zoom = view->zoom();
+    const double resolution = std::max(1e-12, styleResolution);
+    const double margin = resolution * 256.0;
+    const Extent tileFilter(tileExtentMerc.minX - margin, tileExtentMerc.minY - margin,
+                            tileExtentMerc.maxX + margin, tileExtentMerc.maxY + margin);
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    for (const VectorLayerEntry& entry : entries) {
+        layer::VectorLayer* vl = entry.layer;
+        if (!vl || !vl->source() || entry.opacity <= 0.0) {
+            continue;
+        }
+        if (zoom < vl->minZoom() || zoom > vl->maxZoom()) {
+            continue;
+        }
+        for (const auto& feature : vl->source()->features()) {
+            if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
+                continue;
+            }
+            if (!reprojected) {
+                const Extent fe = feature->geometry()->extent();
+                if (fe.isValid() && !fe.intersects(tileFilter)) {
+                    continue;
+                }
+            }
+            style::StyleList styles = vl->resolveStyles(*feature, resolution);
+            if (styles.isEmpty()) {
+                continue;
+            }
+            if (styles.size() > 1) {
+                std::stable_sort(styles.begin(), styles.end(),
+                                 [](const style::Style& a, const style::Style& b) {
+                                     return a.zIndex < b.zIndex;
+                                 });
+            }
+            for (const style::Style& st : styles) {
+                painter.save();
+                painter.setOpacity(painter.opacity() * entry.opacity);
+                paintGeometry(painter, st, *feature->geometry(), ctx, feature.get());
+                painter.restore();
+            }
         }
     }
     painter.restore();
