@@ -294,6 +294,11 @@ if(MLQT_BUILD_DEMO)
         demo/main.cpp
         demo/MainWindow.cpp
         demo/MainWindow.h
+        demo/SdkDemoSections.cpp
+        demo/SdkDemosViewLayer.cpp
+        demo/SdkDemosSourceRaster.cpp
+        demo/SdkDemosDataStyle.cpp
+        demo/SdkDemosInteractionUi.cpp
     )
     target_link_libraries(demo-maplite-qt PRIVATE MapLiteQt)
     target_include_directories(demo-maplite-qt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/demo)

@@ -39,7 +39,7 @@ ctest --test-dir build-qt5 --output-on-failure
 
 | 程序 | 说明 |
 | :--- | :--- |
-| `demo-maplite-qt` | 交互式桌面 Demo：2D/3D、底图、投影、地形、模型、图层列表、显示倍率 |
+| `demo-maplite-qt` | 交互式桌面 Demo：左侧 SDK 功能演示面板（分组/折叠/搜索），右侧图层面板（显隐/重命名/透明度/顺序/删除），中央二三维地图 |
 | `test_functional_verification` | 离屏端到端功能验收（资产 / 离线瓦片 / MBTiles / MapWidget 工作流 / 重投影） |
 | `test_hidpi_display` | HiDPI 验证（程序化/矢量瓦片分辨率、@2x 缓存隔离、显示倍率与屏幕空间标签） |
 | `test_3dtiles` | 3D Tiles 解析/遍历/本地与在线服务验证（`MLQT_TEST_ONLINE=1` 启用在线用例） |
@@ -49,7 +49,7 @@ ctest --test-dir build-qt5 --output-on-failure
 
 ### HiDPI / Retina 显示
 
-- 工具栏“显示倍率”支持自动 / 100% / 125% / 150% / 200%；内容像素比取 `devicePixelRatio × 显示倍率`（限制 1..4）。
+- 左侧“快速控制”的“显示倍率”支持自动 / 100% / 125% / 150% / 200%；内容像素比取 `devicePixelRatio × 显示倍率`（限制 1..4）。
 - 矢量瓦片与离线占位瓦片按内容像素比光栅化（256px → 512/768/1024px）；CARTO Voyager 在倍率 ≥150% 时请求 `@2x` 瓦片，并与 1x 分开缓存。
 - 栅格底图按显示倍率的 `log2` 层级请求更低层级瓦片并放大，使底图注记更大；纹理开启 Mipmap 与各向异性过滤。
 - “清晰文字”开启后，MVT 文字从位图剥离，改由 `QPainter` 在屏幕空间绘制（带避让与白色光晕，3D 模式同样可见）。
@@ -66,7 +66,7 @@ ctest --test-dir build-qt5 --output-on-failure
 - 免费在线示例服务（无需 token）：
   `https://sandcastle.cesium.com/SampleData/Cesium3DTiles/Tilesets/Tileset/tileset.json`；
 - 本地演示数据：`assets/tiles3d/demo/tileset.json`（带纹理的建筑盒体）；
-- Demo 工具栏“加载3D Tiles”（本地）、“在线3D Tiles”（加载上述 Cesium 示例并定位）与“3D Tiles URL...”（自定义 URL，可通过 `MLQT_TILES3D_HEADERS` 环境变量或对话框按行传入 `Name: Value` 请求头，例如 Authorization/Cookie）；加载完成后自动定位到根节点中心；
+- 左侧“三维与地球”分组提供本地 3D Tiles、在线 Cesium 示例、自定义 URL 与请求头（`MLQT_TILES3D_HEADERS` 环境变量或对话框按行传入 `Name: Value`，例如 Authorization/Cookie）以及清除功能；加载完成后自动定位到根节点中心；
 - API：`MapWidget::load3DTiles(urlOrLocalPath, anchorLon, anchorLat, headers)`；
 - 测试：`test_3dtiles`（Ecef/ENU、tileset/b3dm/i3dm/pnts/cmpt/GLB 解析、外部 tileset、SSE 遍历、本地加载；设置 `MLQT_TEST_ONLINE=1` 可运行在线服务用例）；
 - 手动渲染验证：`./build-qt6/manual_3dtiles_render <url或本地路径> <输出png> [2d|3d] [lon lat zoom pitch]`（请求头通过 `MLQT_TILES3D_HEADERS` 环境变量按行传入）；
@@ -75,7 +75,13 @@ ctest --test-dir build-qt5 --output-on-failure
 ### 帧率显示
 
 - 地图视图右上角实时显示当前帧率、帧耗时（ms）与最近 120 帧的帧率曲线（≥55 FPS 绿 / ≥30 FPS 黄 / 其余红）。
-- 空闲暂停超过 0.5s 的间隔不计入统计；Demo 工具栏“帧率”复选框可开关该 HUD。
+- 空闲暂停超过 0.5s 的间隔不计入统计；左侧“快速控制”的“帧率 HUD”复选框可开关该 HUD。
+
+### Demo 界面结构
+
+- **左侧「SDK 功能演示」面板**：顶部为快速控制（2D/3D、底图、投影、显示倍率、高程夸张、在线高程、磁盘缓存等）；下方按领域分组展示全部 SDK 能力：视图与投影、图层与渲染、数据源与服务、栅格与影像、数据与格式、样式与注记、要素符号与绘制、交互与编辑、控件与浮层、导出与状态、三维与地球。分组可折叠，搜索框可按名称或 REQ 编号（如 `LAYER-02`、`STYLE`）过滤。
+- **右侧「图层」面板**：实时列出地图图层，支持勾选显隐、双击重命名、选中后调整透明度、上移/下移（zIndex）、删除以及一键清理 `example-*` 示例图层。面板包含 BaseLayer 类型、ID、zIndex 与透明度信息。
+- **能力覆盖**：`VIEW-01..05`、`LAYER-01..07`、`SRC-01..07`、`RAS-01..07`、`DATA-01..04`、`STYLE-01..06`、`INT-01..06`、`UI-01..05`、`EXP-01..02` 共 52 项 REQ 能力全部可交互演示，另含图层组（LayerGroup）、离线目录/MBTiles、三维地形/模型/3D Tiles、星空与星系交互等扩展能力。
 
 启动 Demo：
 

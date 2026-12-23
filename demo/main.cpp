@@ -18,7 +18,7 @@ int main(int argc, char* argv[])
     maplite::qt::registerMetaTypes();
 
     MainWindow w;
-    w.resize(1280, 800);
+    w.resize(1480, 920);
     w.show();
     return app.exec();
 }
