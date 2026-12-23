@@ -312,7 +312,11 @@ if(MLQT_BUILD_DEMO)
         demo/SdkDemosInteractionUi.cpp
     )
     if(WIN32)
-        file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/packaging/icons/maplite-qt.ico" MLQT_ICON_ICO)
+        configure_file(
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/icons/maplite-qt.ico
+            ${CMAKE_CURRENT_BINARY_DIR}/maplite-qt.ico
+            COPYONLY
+        )
         configure_file(
             ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/demo.rc.in
             ${CMAKE_CURRENT_BINARY_DIR}/demo.rc
