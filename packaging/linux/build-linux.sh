@@ -25,6 +25,10 @@ fi
 BUILD_DIR="${BUILD_DIR:-build-linux}"
 DIST_DIR="${DIST_DIR:-dist}"
 WORK_DIR="${WORK_DIR:-build-linux-package}"
+case "$WORK_DIR" in
+    /*) ;;
+    *) WORK_DIR="$ROOT/$WORK_DIR" ;;
+esac
 QT_MAJOR="${MLQT_QT_VERSION:-5}"
 
 ARCH="$(uname -m)"

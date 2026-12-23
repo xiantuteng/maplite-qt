@@ -10,6 +10,7 @@
 #   VERSION     package version (defaults to CMakeLists.txt)
 #   BUILD_DIR   CMake build directory (default build-windows-<arch>)
 #   DIST_DIR    output directory (default dist)
+#   ZLIB_ROOT   zlib installation prefix (include/zlib.h + lib/zlib.lib)
 #   WIN7_COMPAT "1" to target Windows 7 SP1+ (Qt 5 x64 builds)
 param(
     [string]$Arch = $(if ($env:ARCH) { $env:ARCH } else { "x64" }),
@@ -18,6 +19,7 @@ param(
     [string]$Version = $env:VERSION,
     [string]$BuildDir = $(if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build-windows-$env:ARCH" }),
     [string]$DistDir = $(if ($env:DIST_DIR) { $env:DIST_DIR } else { "dist" }),
+    [string]$ZlibRoot = $env:ZLIB_ROOT,
     [string]$Win7Compat = $env:WIN7_COMPAT
 )
 
@@ -68,6 +70,10 @@ $cmakeArgs = @(
 if ($Win7Compat -eq "1") {
     $cmakeArgs += "-DMLQT_WIN7_COMPAT=ON"
 }
+if ($ZlibRoot) {
+    $cmakeArgs += "-DZLIB_ROOT=$ZlibRoot"
+    $cmakeArgs += "-DZLIB_USE_STATIC_LIBS=ON"
+}
 
 Write-Host "== Configure MapLiteQt demo ${Version} (windows-${OutArch}, Qt ${QtMajor}) =="
 & cmake @cmakeArgs
@@ -101,11 +107,29 @@ if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 # Deploy the MSVC runtime from the active toolset so no redistributable
 # installer is required (v142 runtime is used for the Windows 7 compatible build).
 $crtFiles = @()
-if ($env:VCToolsRedistDir) {
+$crtSource = ""
+if ($Win7Compat -eq "1" -and $env:VCToolsInstallDir) {
+    # Prefer the v142 (14.29) redistributable, which supports Windows 7 SP1.
+    $vcRoot = Split-Path (Split-Path (Split-Path (Split-Path $env:VCToolsInstallDir -Parent) -Parent) -Parent) -Parent
+    $redistBase = Join-Path $vcRoot "Redist\MSVC"
+    if (Test-Path $redistBase) {
+        $v142Roots = Get-ChildItem -Path $redistBase -Directory | Where-Object { $_.Name -like "14.29.*" } | Sort-Object Name -Descending
+        foreach ($root in $v142Roots) {
+            $candidate = Join-Path $root.FullName "$CrtArch\Microsoft.VC142.CRT"
+            if (Test-Path (Join-Path $candidate "vcruntime140.dll")) {
+                $crtFiles = @(Get-ChildItem -Path $candidate -Filter "*.dll")
+                $crtSource = $candidate
+                break
+            }
+        }
+    }
+}
+if ($crtFiles.Count -eq 0 -and $env:VCToolsRedistDir) {
     $redistRoot = $env:VCToolsRedistDir
     $crtDir = Get-ChildItem -Path (Join-Path $redistRoot $CrtArch) -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($crtDir) {
         $crtFiles = @(Get-ChildItem -Path $crtDir.FullName -Filter "*.dll")
+        $crtSource = $crtDir.FullName
     }
 }
 if ($crtFiles.Count -eq 0) {
@@ -118,6 +142,7 @@ if ($crtFiles.Count -eq 0) {
                 $crtDir = Get-ChildItem -Path (Get-ChildItem $redistBase -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName $CrtArch }) -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Select-Object -First 1
                 if ($crtDir) {
                     $crtFiles = @(Get-ChildItem -Path $crtDir.FullName -Filter "*.dll")
+                    $crtSource = $crtDir.FullName
                 }
             }
         }
@@ -129,7 +154,7 @@ if ($crtFiles.Count -eq 0) {
 foreach ($dll in $crtFiles) {
     Copy-Item $dll.FullName $stage -Force
 }
-Write-Host "Copied MSVC runtime DLLs: $($crtFiles.Name -join ', ')"
+Write-Host "Copied MSVC runtime DLLs from ${crtSource}: $($crtFiles.Name -join ', ')"
 
 # Windows 7 SP1 needs the Universal CRT available app-locally (unless KB2999226
 # is installed). Copy the UCRT redistributable DLLs when present in the SDK.
