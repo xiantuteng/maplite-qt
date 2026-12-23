@@ -72,9 +72,9 @@ jobs:
           test -f dist/*.deb
           test -f dist/*.rpm
           dpkg-deb --info dist/*.deb | sed -n '1,20p'
-          dpkg-deb --contents dist/*.deb | head -25
-          rpm -qp --info dist/*.rpm | head -20
-          rpm -qlp dist/*.rpm | head -20
+          dpkg-deb --contents dist/*.deb | sed -n '1,25p'
+          rpm -qp --info dist/*.rpm | sed -n '1,20p'
+          rpm -qlp dist/*.rpm | sed -n '1,20p'
           # Ubuntu 20.04 ships glibc 2.31; the build container is glibc 2.31.
           max_glibc="$(objdump -T build-linux/demo-maplite-qt \
             | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -1)"
@@ -138,7 +138,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release `
               -DZLIB_BUILD_EXAMPLES=OFF `
               -DZLIB_BUILD_TESTING=OFF `
-              -DCMAKE_INSTALL_PREFIX=$zlibRoot
+              "-DCMAKE_INSTALL_PREFIX=$zlibRoot"
             if ($LASTEXITCODE -ne 0) { throw "zlib configure failed" }
             & cmake --build $zlibBuild --target install
             if ($LASTEXITCODE -ne 0) { throw "zlib build failed" }
