@@ -1,3 +1,4 @@
+#include "DemoAssets.h"
 #include "MainWindow.h"
 
 #include "maplite/core/Extent.h"
@@ -385,11 +386,11 @@ void MainWindow::addSourceDemos()
                   [this]() {
                       using namespace maplite;
                       source::OfflineDirectoryTileSource dir;
-                      const bool okDir = dir.open(QStringLiteral(MLQT_ASSETS_DIR "/tiles"));
+                      const bool okDir = dir.open(demoAssetPath(QStringLiteral("tiles")));
                       const QImage dirImg = dir.getTile(TileCoord{0, 0, 0});
                       source::MBTilesTileSource mb;
                       const bool okMb = mb.open(
-                          QStringLiteral(MLQT_ASSETS_DIR "/tiles/demo_raster.mbtiles"));
+                          demoAssetPath(QStringLiteral("tiles/demo_raster.mbtiles")));
                       const QImage mbImg = mb.getRasterTile(TileCoord{0, 0, 0});
                       QTemporaryDir tmp;
                       const QString outPath = tmp.path() + QStringLiteral("/created.mbtiles");

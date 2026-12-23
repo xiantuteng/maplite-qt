@@ -1,3 +1,4 @@
+#include "DemoAssets.h"
 #include "MainWindow.h"
 
 #include "maplite/core/Map.h"
@@ -98,7 +99,7 @@ maplite::style::MultiStyleFunction combinedSymbolStyles()
             iconStyle.fill.reset();
             iconStyle.stroke.reset();
             style::IconStyle icon;
-            icon.src = QStringLiteral(MLQT_ASSETS_DIR "/vector/marker_pin.png");
+            icon.src = demoAssetPath(QStringLiteral("vector/marker_pin.png"));
             icon.scale = 0.55f;
             icon.anchor = QPointF(0.5, 1.0);
             iconStyle.icon = icon;
@@ -267,7 +268,7 @@ maplite::style::StyleList buildEditedStyleList(maplite::GeometryType geomType, c
         double labelOffset = -(static_cast<double>(size) + 10.0);
         if (symbolIndex == 9) {
             style::IconStyle icon;
-            icon.src = QStringLiteral(MLQT_ASSETS_DIR "/vector/marker_pin.png");
+            icon.src = demoAssetPath(QStringLiteral("vector/marker_pin.png"));
             icon.scale = size / 20.0f;
             icon.anchor = QPointF(0.5, 1.0);
             icon.color = color;
@@ -412,10 +413,10 @@ void MainWindow::buildUi()
     mapWidget_->flyTo(116.3974, 39.9093, 11.0, 50.0);
     mapWidget_->setBaseMapPreset(static_cast<int>(maplite::source::BaseMapPreset::OfflineGrid));
     // Seed demo assets for interactive verification.
-    mapWidget_->loadGeoJsonFile(QStringLiteral(MLQT_ASSETS_DIR "/vector/demo_features.geojson"));
+    mapWidget_->loadGeoJsonFile(demoAssetPath(QStringLiteral("vector/demo_features.geojson")));
     mapWidget_->setVerticalExaggeration(5.0);
     mapWidget_->setOnlineTerrainEnabled(true);
-    mapWidget_->loadModelFile(QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"),
+    mapWidget_->loadModelFile(demoAssetPath(QStringLiteral("models/landmark_tower.obj")),
                               116.3974, 39.9093);
 
     layerModel_ = new maplite::qt::LayerListModel(this);
@@ -1229,7 +1230,7 @@ void MainWindow::onLoadTerrain()
 {
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("选择 DEM (.asc)"),
-        QStringLiteral(MLQT_ASSETS_DIR "/terrain"),
+        demoAssetPath(QStringLiteral("terrain")),
         QStringLiteral("ASCII Grid (*.asc);;All (*)"));
     if (!path.isEmpty() && !mapWidget_->loadTerrainFile(path)) {
         setStatus(QStringLiteral("地形加载失败: %1").arg(path));
@@ -1240,7 +1241,7 @@ void MainWindow::onLoadModel()
 {
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("选择 3D 模型"),
-        QStringLiteral(MLQT_ASSETS_DIR "/models"),
+        demoAssetPath(QStringLiteral("models")),
         QStringLiteral("Models (*.obj *.glb *.gltf *.fbx);;All (*)"));
     if (!path.isEmpty()) {
         mapWidget_->loadModelFile(path, mapWidget_->centerLon(), mapWidget_->centerLat());

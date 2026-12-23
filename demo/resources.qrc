@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="maplite-qt.png">../packaging/icons/maplite-qt-256.png</file>
+    </qresource>
+</RCC>

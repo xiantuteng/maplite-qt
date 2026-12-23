@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(MapLiteQt VERSION 0.1.0 LANGUAGES CXX)
 
+if(WIN32)
+    enable_language(RC)
+endif()
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -11,6 +15,8 @@ set(CMAKE_AUTOUIC ON)
 option(MLQT_BUILD_TESTS "Build QtTest unit tests" ON)
 option(MLQT_BUILD_DEMO "Build desktop demo application" ON)
 option(MLQT_ENABLE_DRACO "Decode KHR_draco_mesh_compression when Draco is available" ON)
+option(MLQT_DEMO_MACOS_BUNDLE "Build the demo as a macOS .app bundle" OFF)
+option(MLQT_WIN7_COMPAT "Target Windows 7 SP1 and later (use with Qt 5 builds)" OFF)
 set(MLQT_QT_VERSION "AUTO" CACHE STRING "Preferred Qt major version: AUTO, 6, 5")
 set_property(CACHE MLQT_QT_VERSION PROPERTY STRINGS AUTO 6 5)
 
@@ -225,6 +231,9 @@ target_compile_definitions(MapLiteQt
 if(APPLE)
     target_compile_definitions(MapLiteQt PUBLIC GL_SILENCE_DEPRECATION)
 endif()
+if(WIN32 AND MLQT_WIN7_COMPAT)
+    target_compile_definitions(MapLiteQt PUBLIC WINVER=0x0601 _WIN32_WINNT=0x0601)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -290,18 +299,54 @@ if(MLQT_BUILD_TESTS)
 endif()
 
 if(MLQT_BUILD_DEMO)
-    add_executable(demo-maplite-qt
+    set(MLQT_DEMO_SOURCES
         demo/main.cpp
         demo/MainWindow.cpp
         demo/MainWindow.h
+        demo/DemoAssets.h
+        demo/resources.qrc
         demo/SdkDemoSections.cpp
         demo/SdkDemosViewLayer.cpp
         demo/SdkDemosSourceRaster.cpp
         demo/SdkDemosDataStyle.cpp
         demo/SdkDemosInteractionUi.cpp
     )
+    if(WIN32)
+        file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/packaging/icons/maplite-qt.ico" MLQT_ICON_ICO)
+        configure_file(
+            ${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/demo.rc.in
+            ${CMAKE_CURRENT_BINARY_DIR}/demo.rc
+            @ONLY
+        )
+        list(APPEND MLQT_DEMO_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/demo.rc)
+    endif()
+
+    add_executable(demo-maplite-qt ${MLQT_DEMO_SOURCES})
     target_link_libraries(demo-maplite-qt PRIVATE MapLiteQt)
     target_include_directories(demo-maplite-qt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/demo)
+
+    if(WIN32)
+        set_target_properties(demo-maplite-qt PROPERTIES WIN32_EXECUTABLE TRUE)
+        if(MLQT_QT_MAJOR EQUAL 5)
+            target_link_libraries(demo-maplite-qt PRIVATE Qt5::WinMain)
+        endif()
+    endif()
+
+    if(APPLE AND MLQT_DEMO_MACOS_BUNDLE)
+        set_target_properties(demo-maplite-qt PROPERTIES
+            MACOSX_BUNDLE TRUE
+            MACOSX_BUNDLE_BUNDLE_NAME "MapLiteQt Demo"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "com.maplite.qt.demo"
+            MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in"
+        )
+    endif()
+
+    install(TARGETS demo-maplite-qt
+        RUNTIME DESTINATION bin
+        BUNDLE DESTINATION .
+    )
 
     add_executable(manual_3dtiles_render tests/manual_3dtiles_render.cpp)
     target_link_libraries(manual_3dtiles_render PRIVATE MapLiteQt)

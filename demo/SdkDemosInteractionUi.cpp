@@ -1,3 +1,4 @@
+#include "DemoAssets.h"
 #include "MainWindow.h"
 
 #include "maplite/core/Extent.h"
@@ -698,7 +699,7 @@ void MainWindow::add3DDemos()
                   QStringLiteral("loadTerrainFile 加载 assets/terrain/demo_mountain.asc 并参与 2D/3D 渲染"),
                   [this]() {
                       const QString path =
-                          QStringLiteral(MLQT_ASSETS_DIR "/terrain/demo_mountain.asc");
+                          demoAssetPath(QStringLiteral("terrain/demo_mountain.asc"));
                       const bool ok = mapWidget_->loadTerrainFile(path);
                       if (!ok) {
                           setStatus(QStringLiteral("3D-TERRAIN: 地形加载失败 %1").arg(path));
@@ -742,7 +743,7 @@ void MainWindow::add3DDemos()
                   QStringLiteral("loadModelFile 加载地标塔 OBJ 模型并贴合地形"),
                   [this]() {
                       const bool ok = mapWidget_->loadModelFile(
-                          QStringLiteral(MLQT_ASSETS_DIR "/models/landmark_tower.obj"),
+                          demoAssetPath(QStringLiteral("models/landmark_tower.obj")),
                           mapWidget_->centerLon(), mapWidget_->centerLat());
                       if (!ok) {
                           setStatus(QStringLiteral("3D-MODEL: 模型加载失败"));
@@ -761,7 +762,7 @@ void MainWindow::add3DDemos()
                       mapWidget_->flyTo(116.3974, 39.9093, 16.0, 45.0);
                       mapWidget_->setPitchDeg(50.0);
                       const bool ok = mapWidget_->load3DTiles(
-                          QStringLiteral(MLQT_ASSETS_DIR "/tiles3d/demo/tileset.json"));
+                          demoAssetPath(QStringLiteral("tiles3d/demo/tileset.json")));
                       if (ok) {
                           setStatus(QStringLiteral(
                               "3D-TILES: 正在加载本地示例建筑 tileset.json"));
@@ -772,7 +773,7 @@ void MainWindow::add3DDemos()
                   [this, resetFor3DTiles, flyToLoadedTiles]() {
                       const QString path = QFileDialog::getOpenFileName(
                           this, QStringLiteral("选择 tileset.json"),
-                          QStringLiteral(MLQT_ASSETS_DIR "/tiles3d/demo"),
+                          demoAssetPath(QStringLiteral("tiles3d/demo")),
                           QStringLiteral("3D Tiles (tileset.json *.json);;All (*)"));
                       if (path.isEmpty()) {
                           return;

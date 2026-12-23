@@ -35,6 +35,25 @@ cmake --build build-qt5
 ctest --test-dir build-qt5 --output-on-failure
 ```
 
+## 预编译示例程序（GitHub Actions）
+
+工作流 [`.github/workflows/build-demo.yml`](.github/workflows/build-demo.yml) 在推送到 `main`、推送 `v*` 标签或手动触发 `workflow_dispatch` 时构建三平台示例程序 `demo-maplite-qt`，产物在 Actions 运行页的 Artifacts 中下载；推送 `v*` 标签时自动创建 GitHub Release 并附带全部安装包与 `SHA256SUMS`。
+
+| 平台 | 架构 | 产物 | 最低系统要求 |
+| :--- | :--- | :--- | :--- |
+| Windows | x86_64 | `MapLiteQtDemo-<版本>-windows-x86_64.zip` | Windows 7 SP1+（Qt 5.15.2 + MSVC 2019 v142 运行时） |
+| Windows | ARM64 | `MapLiteQtDemo-<版本>-windows-arm64.zip` | Windows 10/11 ARM64（Qt 6.8.3；Windows 7 无 ARM64 版本） |
+| Linux | x86_64 | `.AppImage`、`.deb`、`.rpm` | Ubuntu 20.04+（glibc 2.31） |
+| Linux | aarch64 | `.AppImage`、`.deb`、`.rpm` | Ubuntu 20.04 arm64+（glibc 2.31） |
+| macOS | x86_64 | `MapLiteQtDemo-<版本>-macos-x86_64.zip`（`.app`） | macOS 15+ |
+| macOS | arm64 | `MapLiteQtDemo-<版本>-macos-arm64.zip`（`.app`） | macOS 15+ |
+
+- 安装包内置 Qt 运行时、平台插件与 `assets/` 示例数据；资源目录按可执行文件位置自动定位，也可用环境变量 `MAPLITE_ASSETS_DIR` 覆盖。
+- Linux 包在 Debian 11（glibc 2.31、Qt 5.15.2）容器中构建，并随包附带 `libstdc++`/`libgcc_s`，兼容 Ubuntu 20.04 及以上；DEB/RPM 安装到 `/opt/maplite-qt`，注册 `/usr/bin/demo-maplite-qt` 与桌面入口。
+- 发布包不启用 GDAL/Assimp/PROJ/Draco 等可选依赖，保持开箱即用；如需启用可在本地构建时传入对应选项。
+- macOS 产物为已做 ad-hoc 签名的 `.app`（`LSMinimumSystemVersion=15.0`），解压后直接运行。
+- 本地复现打包：Linux 执行 `packaging/linux/build-linux.sh`（Debian 11/Ubuntu 20.04 容器），macOS 执行 `QT_ROOT=<Qt> packaging/macos/build-macos.sh`，Windows 在已初始化 MSVC 环境的终端中设置 `QT_ROOT=<Qt>` 后执行 `packaging/windows/build-windows.ps1`。
+
 ## 功能验证程序
 
 | 程序 | 说明 |

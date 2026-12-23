@@ -1,0 +1,321 @@
+name: Build Demo Packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-demo-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }} (Ubuntu 20.04+)
+    runs-on: ${{ matrix.runner }}
+    container: debian:bullseye
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    steps:
+      - name: Prepare apt sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Debian 11 (bullseye) provides glibc 2.31 and Qt 5.15.2, matching
+          # the Ubuntu 20.04 baseline. It is past end-of-life, so use the
+          # official archive mirrors (deb.debian.org no longer serves all
+          # bullseye-security packages).
+          cat > /etc/apt/sources.list <<'SOURCES'
+          deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian-security bullseye-security main
+          SOURCES
+          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until
+          apt-get update
+
+      - name: Install build and packaging dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config zlib1g-dev \
+            qtbase5-dev qtbase5-dev-tools qt5-qmake libqt5sql5-sqlite \
+            libgl1-mesa-dev libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-xinerama0 libx11-6 libxext6 libxrender1 libfontconfig1 \
+            libfreetype6 libdbus-1-3 libglib2.0-0 \
+            file patchelf binutils squashfs-tools fakeroot dpkg-dev rpm \
+            ca-certificates curl git
+
+      - uses: actions/checkout@v4
+
+      - name: Build and package (AppImage, DEB, RPM)
+        shell: bash
+        run: packaging/linux/build-linux.sh
+
+      - name: Verify packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          test -x dist/*.AppImage
+          test -f dist/*.deb
+          test -f dist/*.rpm
+          dpkg-deb --info dist/*.deb | sed -n '1,20p'
+          dpkg-deb --contents dist/*.deb | head -25
+          rpm -qp --info dist/*.rpm | head -20
+          rpm -qlp dist/*.rpm | head -20
+          # Ubuntu 20.04 ships glibc 2.31; the build container is glibc 2.31.
+          max_glibc="$(objdump -T build-linux/demo-maplite-qt \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -V | tail -1)"
+          echo "Max required glibc symbol version: ${max_glibc}"
+          test "$(printf '%s\n' 2.31 "$max_glibc" | sort -V | tail -1)" = "2.31"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQtDemo-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows-x86_64:
+    name: Windows x86_64 (Win7+)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt 5.15.2 (MSVC 2019 x64)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\Qt\5.15.2\msvc2019_64
+          key: qt-windows-5.15.2-msvc2019_64
+
+      - name: Install Qt 5.15.2 (MSVC 2019 x64)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check aqtinstall==3.3.0
+          python -m aqt install-qt windows desktop 5.15.2 win64_msvc2019_64 --outputdir "$env:RUNNER_TEMP\Qt"
+
+      - name: Initialize MSVC 2019 (v142) x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: 14.29
+
+      - name: Build and package
+        shell: pwsh
+        env:
+          QT_ROOT: ${{ runner.temp }}\Qt\5.15.2\msvc2019_64
+          QT_MAJOR: '5'
+          ARCH: x64
+          WIN7_COMPAT: '1'
+        run: ./packaging/windows/build-windows.ps1
+
+      - name: Verify package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Get-ChildItem dist\*.zip | Select-Object -First 1
+          if (-not $zip) { throw "No Windows zip package was produced" }
+          $verify = Join-Path $env:RUNNER_TEMP "verify-win-x64"
+          if (Test-Path $verify) { Remove-Item -Recurse -Force $verify }
+          Expand-Archive -Path $zip.FullName -DestinationPath $verify
+          $exe = Join-Path $verify "demo-maplite-qt.exe"
+          if (-not (Test-Path $exe)) { throw "demo-maplite-qt.exe missing from zip" }
+          if (-not (Test-Path (Join-Path $verify "assets\tiles3d\demo\tileset.json"))) {
+            throw "Bundled assets missing from zip"
+          }
+          if (-not (Test-Path (Join-Path $verify "platforms\qwindows.dll"))) {
+            throw "Qt platform plugin missing from zip"
+          }
+          if (-not (Test-Path (Join-Path $verify "msvcp140.dll"))) {
+            throw "MSVC runtime DLL missing from zip"
+          }
+          Write-Host "Windows x86_64 package contents:"
+          Get-ChildItem $verify | Select-Object Name, Length | Format-Table
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQtDemo-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  windows-arm64:
+    name: Windows ARM64
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt 6.8.3 (MSVC 2022 ARM64)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\Qt\6.8.3\msvc2022_arm64
+          key: qt-windows-arm64-6.8.3-msvc2022
+
+      - name: Install Qt 6.8.3 (MSVC 2022 ARM64)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check aqtinstall==3.3.0
+          python -m aqt install-qt windows_arm64 desktop 6.8.3 win64_msvc2022_arm64 --outputdir "$env:RUNNER_TEMP\Qt"
+
+      - name: Initialize MSVC ARM64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Build and package
+        shell: pwsh
+        env:
+          QT_ROOT: ${{ runner.temp }}\Qt\6.8.3\msvc2022_arm64
+          QT_MAJOR: '6'
+          ARCH: arm64
+        run: ./packaging/windows/build-windows.ps1
+
+      - name: Verify package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Get-ChildItem dist\*.zip | Select-Object -First 1
+          if (-not $zip) { throw "No Windows ARM64 zip package was produced" }
+          $verify = Join-Path $env:RUNNER_TEMP "verify-win-arm64"
+          if (Test-Path $verify) { Remove-Item -Recurse -Force $verify }
+          Expand-Archive -Path $zip.FullName -DestinationPath $verify
+          $exe = Join-Path $verify "demo-maplite-qt.exe"
+          if (-not (Test-Path $exe)) { throw "demo-maplite-qt.exe missing from zip" }
+          if (-not (Test-Path (Join-Path $verify "assets\tiles3d\demo\tileset.json"))) {
+            throw "Bundled assets missing from zip"
+          }
+          if (-not (Test-Path (Join-Path $verify "platforms\qwindows.dll"))) {
+            throw "Qt platform plugin missing from zip"
+          }
+          Write-Host "Windows ARM64 package contents:"
+          Get-ChildItem $verify | Select-Object Name, Length | Format-Table
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQtDemo-windows-arm64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }} (macOS 15+)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt 6.8.3 (macOS)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt/6.8.3/macos
+          key: qt-macos-6.8.3-clang_64
+
+      - name: Install Qt 6.8.3 (macOS)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install --disable-pip-version-check aqtinstall==3.3.0
+          python -m aqt install-qt mac desktop 6.8.3 clang_64 --outputdir "$RUNNER_TEMP/Qt"
+
+      - name: Build and package .app
+        env:
+          QT_ROOT: ${{ runner.temp }}/Qt/6.8.3/macos
+          ARCH: ${{ matrix.arch }}
+          MLQT_QT_VERSION: '6'
+        run: packaging/macos/build-macos.sh
+
+      - name: Verify bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          APP="build-macos-${ARCH}/demo-maplite-qt.app"
+          test -x "$APP/Contents/MacOS/demo-maplite-qt"
+          test -f "$APP/Contents/Resources/assets/tiles3d/demo/tileset.json"
+          test -f "$APP/Contents/Resources/maplite-qt.icns"
+          min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+          echo "LSMinimumSystemVersion: ${min_os}"
+          test "$min_os" = "15.0"
+          archs="$(lipo -archs "$APP/Contents/MacOS/demo-maplite-qt")"
+          echo "Mach-O architectures: ${archs}"
+          echo "$archs" | grep -qw "$ARCH"
+          # Verify the minimum OS load command too.
+          otool -l "$APP/Contents/MacOS/demo-maplite-qt" | grep -A3 LC_BUILD_VERSION | grep -q 'minos 15.0'
+          QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/demo-maplite-qt" >/tmp/maplite-smoke.log 2>&1 &
+          pid=$!
+          sleep 5
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "macOS demo exited unexpectedly during smoke test" >&2
+            cat /tmp/maplite-smoke.log || true
+            exit 1
+          fi
+          kill "$pid"
+          wait "$pid" 2>/dev/null || true
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQtDemo-macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - linux
+      - windows-x86_64
+      - windows-arm64
+      - macos
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Compute release checksums
+        run: |
+          set -euo pipefail
+          cd release-files
+          ls -lh
+          sha256sum ./*.AppImage ./*.deb ./*.rpm ./*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

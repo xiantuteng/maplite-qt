@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MapLiteQt Demo
+Comment=MapLiteQt SDK demo application
+Exec=demo-maplite-qt
+Icon=maplite-qt
+Terminal=false
+Categories=Development;Science;Education;
+Keywords=map;gis;maplite;qt;3d;tiles;
+StartupWMClass=demo-maplite-qt

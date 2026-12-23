@@ -1,0 +1,191 @@
+# Build and package the MapLiteQt demo for Windows.
+#
+# Required environment:
+#   QT_ROOT     Qt installation prefix (contains bin\windeployqt.exe)
+#   MSVC dev environment must be initialized before running this script
+#   (e.g. via ilammy/msvc-dev-cmd).
+# Optional environment:
+#   ARCH        x64 (default) or arm64
+#   QT_MAJOR    5 or 6 (default 6)
+#   VERSION     package version (defaults to CMakeLists.txt)
+#   BUILD_DIR   CMake build directory (default build-windows-<arch>)
+#   DIST_DIR    output directory (default dist)
+#   WIN7_COMPAT "1" to target Windows 7 SP1+ (Qt 5 x64 builds)
+param(
+    [string]$Arch = $(if ($env:ARCH) { $env:ARCH } else { "x64" }),
+    [string]$QtMajor = $(if ($env:QT_MAJOR) { $env:QT_MAJOR } else { "6" }),
+    [string]$QtRoot = $env:QT_ROOT,
+    [string]$Version = $env:VERSION,
+    [string]$BuildDir = $(if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build-windows-$env:ARCH" }),
+    [string]$DistDir = $(if ($env:DIST_DIR) { $env:DIST_DIR } else { "dist" }),
+    [string]$Win7Compat = $env:WIN7_COMPAT
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+$Arch = $Arch.ToLowerInvariant()
+switch ($Arch) {
+    "x64"   { $OutArch = "x86_64"; $CrtArch = "x64" }
+    "arm64" { $OutArch = "arm64";  $CrtArch = "arm64" }
+    default { throw "Unsupported ARCH: $Arch (expected x64 or arm64)" }
+}
+
+if (-not $QtRoot) {
+    throw "QT_ROOT must point to the Qt installation prefix"
+}
+if (-not (Test-Path $QtRoot)) {
+    throw "QT_ROOT does not exist: $QtRoot"
+}
+
+if (-not $Version) {
+    $cmakeLists = Get-Content "CMakeLists.txt" -Raw
+    if ($cmakeLists -match 'project\(MapLiteQt VERSION ([0-9A-Za-z._-]+)') {
+        $Version = $Matches[1]
+    } else {
+        throw "Unable to determine project version from CMakeLists.txt"
+    }
+}
+if (-not $BuildDir -or $BuildDir -eq "build-windows-") {
+    $BuildDir = "build-windows-$Arch"
+}
+
+$cmakeArgs = @(
+    "-S", ".",
+    "-B", $BuildDir,
+    "-G", "Ninja",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DMLQT_QT_VERSION=$QtMajor",
+    "-DMLQT_BUILD_TESTS=OFF",
+    "-DMLQT_BUILD_DEMO=ON",
+    "-DMLQT_ENABLE_DRACO=OFF",
+    "-DCMAKE_DISABLE_FIND_PACKAGE_GDAL=ON",
+    "-DCMAKE_DISABLE_FIND_PACKAGE_assimp=ON",
+    "-DCMAKE_DISABLE_FIND_PACKAGE_PROJ=ON",
+    "-DCMAKE_PREFIX_PATH=$QtRoot",
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+)
+if ($Win7Compat -eq "1") {
+    $cmakeArgs += "-DMLQT_WIN7_COMPAT=ON"
+}
+
+Write-Host "== Configure MapLiteQt demo ${Version} (windows-${OutArch}, Qt ${QtMajor}) =="
+& cmake @cmakeArgs
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+& cmake --build $BuildDir --parallel
+if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+
+$exe = Join-Path $BuildDir "demo-maplite-qt.exe"
+if (-not (Test-Path $exe)) {
+    throw "Built executable not found: $exe"
+}
+
+$stage = Join-Path $BuildDir "dist-stage"
+if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+New-Item -ItemType Directory -Force $stage | Out-Null
+Copy-Item $exe (Join-Path $stage "demo-maplite-qt.exe")
+Copy-Item -Recurse "assets" (Join-Path $stage "assets")
+Copy-Item "README.md" (Join-Path $stage "README.md")
+
+$windeployqt = Join-Path $QtRoot "bin\windeployqt.exe"
+if (-not (Test-Path $windeployqt)) {
+    $windeployqt = Join-Path $QtRoot "bin\windeployqt6.exe"
+}
+if (-not (Test-Path $windeployqt)) {
+    throw "windeployqt not found under $QtRoot\bin"
+}
+Write-Host "== Deploying Qt runtime with $windeployqt =="
+& $windeployqt --release --dir $stage (Join-Path $stage "demo-maplite-qt.exe")
+if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+
+# Deploy the MSVC runtime from the active toolset so no redistributable
+# installer is required (v142 runtime is used for the Windows 7 compatible build).
+$crtFiles = @()
+if ($env:VCToolsRedistDir) {
+    $redistRoot = $env:VCToolsRedistDir
+    $crtDir = Get-ChildItem -Path (Join-Path $redistRoot $CrtArch) -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($crtDir) {
+        $crtFiles = @(Get-ChildItem -Path $crtDir.FullName -Filter "*.dll")
+    }
+}
+if ($crtFiles.Count -eq 0) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -products * -property installationPath
+        if ($vsPath) {
+            $redistBase = Join-Path $vsPath "VC\Redist\MSVC"
+            if (Test-Path $redistBase) {
+                $crtDir = Get-ChildItem -Path (Get-ChildItem $redistBase -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName $CrtArch }) -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($crtDir) {
+                    $crtFiles = @(Get-ChildItem -Path $crtDir.FullName -Filter "*.dll")
+                }
+            }
+        }
+    }
+}
+if ($crtFiles.Count -eq 0) {
+    throw "Unable to locate the MSVC CRT redistributable DLLs; initialize the MSVC environment first"
+}
+foreach ($dll in $crtFiles) {
+    Copy-Item $dll.FullName $stage -Force
+}
+Write-Host "Copied MSVC runtime DLLs: $($crtFiles.Name -join ', ')"
+
+# Windows 7 SP1 needs the Universal CRT available app-locally (unless KB2999226
+# is installed). Copy the UCRT redistributable DLLs when present in the SDK.
+if ($Win7Compat -eq "1") {
+    $sdkRedistRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\Redist"
+    if (Test-Path $sdkRedistRoot) {
+        $ucrtDir = Get-ChildItem -Path $sdkRedistRoot -Directory |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName "ucrt\DLLs\$CrtArch" } |
+            Where-Object { Test-Path (Join-Path $_ "ucrtbase.dll") } |
+            Select-Object -First 1
+        if ($ucrtDir) {
+            $ucrtFiles = @(Get-ChildItem -Path $ucrtDir -Filter "*.dll")
+            foreach ($dll in $ucrtFiles) {
+                Copy-Item $dll.FullName $stage -Force
+            }
+            Write-Host "Copied $($ucrtFiles.Count) Universal CRT DLLs from $ucrtDir"
+        } else {
+            Write-Warning "Universal CRT redistributable DLLs not found; Windows 7 requires KB2999226"
+        }
+    }
+}
+
+# Make the offscreen platform plugin available for the headless smoke test.
+$offscreen = Join-Path $QtRoot "plugins\platforms\qoffscreen.dll"
+if (Test-Path $offscreen) {
+    $platforms = Join-Path $stage "platforms"
+    New-Item -ItemType Directory -Force $platforms | Out-Null
+    Copy-Item $offscreen $platforms -Force
+}
+
+Write-Host "== Smoke test =="
+if (Test-Path $offscreen) {
+    $env:QT_QPA_PLATFORM = "offscreen"
+} else {
+    Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+}
+$smokeOut = Join-Path $stage "smoke.out.log"
+$smokeErr = Join-Path $stage "smoke.err.log"
+$proc = Start-Process -FilePath (Join-Path $stage "demo-maplite-qt.exe") -PassThru -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr
+Start-Sleep -Seconds 5
+if ($proc.HasExited) {
+    $errText = if (Test-Path $smokeErr) { Get-Content $smokeErr -Raw } else { "" }
+    throw "Demo exited during smoke test with code $($proc.ExitCode): $errText"
+}
+Stop-Process -Id $proc.Id -Force
+Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+Remove-Item $smokeOut, $smokeErr -ErrorAction SilentlyContinue
+Write-Host "Smoke test OK"
+
+if (Test-Path $DistDir) { Remove-Item -Recurse -Force $DistDir }
+New-Item -ItemType Directory -Force $DistDir | Out-Null
+$zipName = "MapLiteQtDemo-${Version}-windows-${OutArch}.zip"
+$zipPath = Join-Path $DistDir $zipName
+Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
+$hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+"${hash}  ${zipName}" | Set-Content -Encoding ascii (Join-Path $DistDir "${zipName}.sha256")
+Write-Host "Created $zipPath"
+Get-ChildItem $DistDir | Format-Table Name, Length

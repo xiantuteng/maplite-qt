@@ -1,7 +1,9 @@
 #include "MainWindow.h"
+#include "maplite/MapLiteQtConfig.h"
 #include "maplite/qt/QtCompat.h"
 
 #include <QApplication>
+#include <QIcon>
 #include <QSurfaceFormat>
 
 int main(int argc, char* argv[])
@@ -15,6 +17,10 @@ int main(int argc, char* argv[])
     QSurfaceFormat::setDefaultFormat(fmt);
 
     QApplication app(argc, argv);
+    QCoreApplication::setOrganizationName(QStringLiteral("MapLiteQt"));
+    QCoreApplication::setApplicationName(QStringLiteral("MapLiteQt Demo"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(MLQT_VERSION_STRING));
+    app.setWindowIcon(QIcon(QStringLiteral(":/maplite-qt.png")));
     maplite::qt::registerMetaTypes();
 
     MainWindow w;
