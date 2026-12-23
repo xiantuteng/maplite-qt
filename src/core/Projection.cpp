@@ -46,6 +46,74 @@ TileGrid makeGeographicTileGrid(int maxZoom = 22)
     return TileGrid(e, origin, resolutions, 256);
 }
 
+constexpr double kEE_A1 = 1.340264;
+constexpr double kEE_A2 = -0.081106;
+constexpr double kEE_A3 = 0.000893;
+constexpr double kEE_A4 = 0.003796;
+constexpr double kEE_M = 0.86602540378443864676;
+
+Coordinate equalEarthForward(const Coordinate& lonLat, double R)
+{
+    const double lam = lonLat.x * kDeg2Rad;
+    const double phi = lonLat.y * kDeg2Rad;
+    const double theta = std::asin(std::clamp(kEE_M * std::sin(phi), -1.0, 1.0));
+    const double t2 = theta * theta;
+    const double t6 = t2 * t2 * t2;
+    const double denom = 3.0 * (kEE_A1 + 3.0 * kEE_A2 * t2 + t6 * (7.0 * kEE_A3 + 9.0 * kEE_A4 * t2));
+    return Coordinate(2.0 * std::sqrt(3.0) * lam * std::cos(theta) / denom * R,
+                      theta * (kEE_A1 + kEE_A2 * t2 + t6 * (kEE_A3 + kEE_A4 * t2)) * R);
+}
+
+Coordinate equalEarthInverse(const Coordinate& xy, double R)
+{
+    const double x = xy.x / R;
+    const double y = xy.y / R;
+    double theta = y / kEE_A1;
+    for (int i = 0; i < 16; ++i) {
+        const double t2 = theta * theta;
+        const double t6 = t2 * t2 * t2;
+        const double f = theta * (kEE_A1 + kEE_A2 * t2 + t6 * (kEE_A3 + kEE_A4 * t2)) - y;
+        const double fp = kEE_A1 + 3.0 * kEE_A2 * t2 + t6 * (7.0 * kEE_A3 + 9.0 * kEE_A4 * t2);
+        const double next = theta - f / fp;
+        if (std::abs(next - theta) < 1e-12) { theta = next; break; }
+        theta = next;
+    }
+    const double t2 = theta * theta;
+    const double t6 = t2 * t2 * t2;
+    const double denom = 3.0 * (kEE_A1 + 3.0 * kEE_A2 * t2 + t6 * (7.0 * kEE_A3 + 9.0 * kEE_A4 * t2));
+    const double lam = x * denom / (2.0 * std::sqrt(3.0) * std::max(1e-12, std::cos(theta)));
+    const double phi = std::asin(std::clamp(2.0 * std::sin(theta) / std::sqrt(3.0), -1.0, 1.0));
+    return Coordinate(lam * kRad2Deg, phi * kRad2Deg);
+}
+
+Coordinate mollweideForward(const Coordinate& lonLat, double R)
+{
+    const double lam = lonLat.x * kDeg2Rad;
+    const double phi = lonLat.y * kDeg2Rad;
+    double theta = phi;
+    if (std::abs(std::abs(phi) - kPi * 0.5) > 1e-12) {
+        for (int i = 0; i < 24; ++i) {
+            const double f = 2.0 * theta + std::sin(2.0 * theta) - kPi * std::sin(phi);
+            const double fp = 2.0 + 2.0 * std::cos(2.0 * theta);
+            const double next = theta - f / fp;
+            if (std::abs(next - theta) < 1e-13) { theta = next; break; }
+            theta = next;
+        }
+    }
+    return Coordinate(R * (2.0 * std::sqrt(2.0) / kPi) * lam * std::cos(theta),
+                      R * std::sqrt(2.0) * std::sin(theta));
+}
+
+Coordinate mollweideInverse(const Coordinate& xy, double R)
+{
+    const double x = xy.x / R;
+    const double y = xy.y / R;
+    const double theta = std::asin(std::clamp(y / std::sqrt(2.0), -1.0, 1.0));
+    const double lam = x * kPi / (2.0 * std::sqrt(2.0) * std::max(1e-15, std::cos(theta)));
+    const double phi = std::asin(std::clamp((2.0 * theta + std::sin(2.0 * theta)) / kPi, -1.0, 1.0));
+    return Coordinate(lam * kRad2Deg, phi * kRad2Deg);
+}
+
 double wrapLon(double lon)
 {
     while (lon < -180.0) {
@@ -255,6 +323,29 @@ void ProjectionRegistry::registerBuiltIns()
                          [z, n](const Coordinate& c) { return wgs84ToUtm(c, z, n); },
                          [z, n](const Coordinate& c) { return utmToWgs84(c, z, n); });
         }
+    }
+
+    // Equal Earth (EPSG:8857) and Mollweide (ESRI:54009) world projections.
+    {
+        const double R = kEarthRadius;
+        const Extent eeExtent(-R * 3.6, -R * 1.8, R * 3.6, R * 1.8);
+        registerProjection(Projection(QStringLiteral("EPSG:8857"), eeExtent,
+                                      QStringLiteral("m"), true,
+                                      TileGrid::createXYZ(eeExtent, 22, 256,
+                                                          Coordinate(eeExtent.minX, eeExtent.maxY))));
+        addTransform(QStringLiteral("EPSG:4326"), QStringLiteral("EPSG:8857"),
+                     [R](const Coordinate& c) { return equalEarthForward(c, R); },
+                     [R](const Coordinate& c) { return equalEarthInverse(c, R); });
+
+        const Extent mollExtent(-R * 2.0 * std::sqrt(2.0), -R * std::sqrt(2.0),
+                                R * 2.0 * std::sqrt(2.0), R * std::sqrt(2.0));
+        registerProjection(Projection(QStringLiteral("ESRI:54009"), mollExtent,
+                                      QStringLiteral("m"), true,
+                                      TileGrid::createXYZ(mollExtent, 22, 256,
+                                                          Coordinate(mollExtent.minX, mollExtent.maxY))));
+        addTransform(QStringLiteral("EPSG:4326"), QStringLiteral("ESRI:54009"),
+                     [R](const Coordinate& c) { return mollweideForward(c, R); },
+                     [R](const Coordinate& c) { return mollweideInverse(c, R); });
     }
 
 #if MLQT_HAVE_PROJ
@@ -501,6 +592,72 @@ bool parseUtmEpsg(const QString& code, int& zone, bool& north)
         return true;
     }
     return false;
+}
+
+QString equalEarthEpsgCode()
+{
+    return QStringLiteral("EPSG:8857");
+}
+
+QString mollweideCode()
+{
+    return QStringLiteral("ESRI:54009");
+}
+
+bool registerProjectionFromProj4(const QString& code, const QString& proj4, QString* error)
+{
+    auto fail = [&](const QString& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    const QString normalized = code.trimmed().toUpper();
+    if (normalized.isEmpty()) {
+        return fail(QStringLiteral("empty projection code"));
+    }
+    double radius = kEarthRadius;
+    QString projName;
+    const QStringList tokens = proj4.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    for (const QString& tok : tokens) {
+        if (tok.startsWith(QStringLiteral("+proj="))) {
+            projName = tok.mid(6).toLower();
+        } else if (tok.startsWith(QStringLiteral("+R=")) || tok.startsWith(QStringLiteral("+a="))) {
+            bool ok = false;
+            const double r = tok.mid(tok.indexOf(QLatin1Char('=')) + 1).toDouble(&ok);
+            if (ok && r > 0.0) radius = r;
+        }
+    }
+    ProjectionRegistry& reg = ProjectionRegistry::instance();
+    reg.ensureBuiltIns();
+    TransformFn fwd;
+    TransformFn inv;
+    Extent extent;
+    QString units = QStringLiteral("m");
+    if (projName == QLatin1String("eqearth") || projName == QLatin1String("equalearth")) {
+        fwd = [radius](const Coordinate& c) { return equalEarthForward(c, radius); };
+        inv = [radius](const Coordinate& c) { return equalEarthInverse(c, radius); };
+        extent = Extent(-radius * 3.6, -radius * 1.8, radius * 3.6, radius * 1.8);
+    } else if (projName == QLatin1String("moll")) {
+        fwd = [radius](const Coordinate& c) { return mollweideForward(c, radius); };
+        inv = [radius](const Coordinate& c) { return mollweideInverse(c, radius); };
+        extent = Extent(-radius * 2.0 * std::sqrt(2.0), -radius * std::sqrt(2.0),
+                        radius * 2.0 * std::sqrt(2.0), radius * std::sqrt(2.0));
+    } else if (projName == QLatin1String("merc")) {
+        fwd = [](const Coordinate& c) { return wgs84ToWebMercator(c); };
+        inv = [](const Coordinate& c) { return webMercatorToWgs84(c); };
+        extent = Extent::world3857();
+    } else if (projName == QLatin1String("longlat") || projName == QLatin1String("latlong")) {
+        fwd = [](const Coordinate& c) { return c; };
+        inv = [](const Coordinate& c) { return c; };
+        extent = Extent::world4326();
+        units = QStringLiteral("degrees");
+    } else {
+        return fail(QStringLiteral("unsupported +proj: %1").arg(projName));
+    }
+    TileGrid grid = TileGrid::createXYZ(extent, 22, 256, Coordinate(extent.minX, extent.maxY));
+    reg.registerProjection(Projection(normalized, extent, units, true, grid));
+    reg.addTransform(QStringLiteral("EPSG:4326"), normalized, fwd, inv);
+    if (error) error->clear();
+    return true;
 }
 
 // registerMetaTypes() is implemented in src/qt/QtCompat.cpp

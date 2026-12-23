@@ -6,6 +6,10 @@
 #include "maplite/geom/Geometry.h"
 #include "maplite/layer/BaseLayer.h"
 #include "maplite/source/VectorSource.h"
+#include "maplite/source/VectorTileSource.h"
+#include "maplite/style/MapboxStyle.h"
+#include "maplite/core/TileGrid.h"
+#include "maplite/source/TileCoord.h"
 
 #include <QBrush>
 #include <QByteArray>
@@ -17,6 +21,7 @@
 #include <QPainterPath>
 #include <QPen>
 #include <QUrl>
+#include <QTransform>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
@@ -53,6 +58,22 @@ QColor textGlyphColor(const style::TextStyle& t)
 
 QBrush fillBrush(const style::Fill& fill)
 {
+    if (fill.gradientStops.size() >= 2) {
+        QGradientStops stops;
+        for (const style::GradientStop& gs : fill.gradientStops) {
+            stops.append(qMakePair(std::clamp(gs.offset, 0.0, 1.0), gs.color));
+        }
+        if (fill.gradientType == style::Fill::GradientType::Radial) {
+            QRadialGradient g(fill.gradientStart, 0.5, fill.gradientStart);
+            g.setCoordinateMode(QGradient::ObjectBoundingMode);
+            g.setStops(stops);
+            return QBrush(g);
+        }
+        QLinearGradient g(fill.gradientStart, fill.gradientEnd);
+        g.setCoordinateMode(QGradient::ObjectBoundingMode);
+        g.setStops(stops);
+        return QBrush(g);
+    }
     if (!fill.pattern.isNull()) {
         return QBrush(fill.pattern);
     }
@@ -61,10 +82,77 @@ QBrush fillBrush(const style::Fill& fill)
 
 bool fillVisible(const style::Fill& fill)
 {
+    if (fill.gradientStops.size() >= 2) {
+        return true;
+    }
     if (!fill.pattern.isNull()) {
         return true;
     }
     return fill.color.isValid() && fill.color.alpha() > 0;
+}
+
+QImage tintImage(const QImage& source, const QColor& color);
+
+QImage applyIconEffects(const QImage& source, const style::IconStyle& icon)
+{
+    QImage img = source;
+    if (!icon.crop.isEmpty()) {
+        const QRectF c = icon.crop.normalized();
+        const QRect fullRect(0, 0, img.width(), img.height());
+        QRect cropRect(static_cast<int>(std::lround(c.x() * img.width())),
+                       static_cast<int>(std::lround(c.y() * img.height())),
+                       static_cast<int>(std::lround(c.width() * img.width())),
+                       static_cast<int>(std::lround(c.height() * img.height())));
+        cropRect = cropRect.intersected(fullRect);
+        if (!cropRect.isEmpty()) {
+            img = img.copy(cropRect);
+        }
+    }
+    const bool hasColor = icon.color.isValid();
+    const bool hasEffect = icon.invert || icon.grayscale
+        || std::abs(icon.brightness) > 1e-6f || std::abs(icon.contrast) > 1e-6f;
+    if (!hasColor && !hasEffect) {
+        return img;
+    }
+    if (hasColor) {
+        img = tintImage(img, icon.color);
+    }
+    if (!hasEffect) {
+        return img;
+    }
+    img = img.convertToFormat(QImage::Format_ARGB32);
+    const double contrast = 1.0 + static_cast<double>(icon.contrast);
+    const double brightness = static_cast<double>(icon.brightness) * 255.0;
+    for (int y = 0; y < img.height(); ++y) {
+        auto* line = reinterpret_cast<QRgb*>(img.scanLine(y));
+        for (int x = 0; x < img.width(); ++x) {
+            const QRgb p = line[x];
+            double r = qRed(p), g = qGreen(p), b = qBlue(p);
+            if (icon.grayscale) {
+                const double yv = 0.299 * r + 0.587 * g + 0.114 * b;
+                r = g = b = yv;
+            }
+            if (icon.invert) {
+                r = 255.0 - r;
+                g = 255.0 - g;
+                b = 255.0 - b;
+            }
+            if (std::abs(icon.contrast) > 1e-6f) {
+                r = (r - 128.0) * contrast + 128.0;
+                g = (g - 128.0) * contrast + 128.0;
+                b = (b - 128.0) * contrast + 128.0;
+            }
+            if (std::abs(icon.brightness) > 1e-6f) {
+                r += brightness;
+                g += brightness;
+                b += brightness;
+            }
+            line[x] = qRgba(static_cast<int>(std::clamp(r, 0.0, 255.0)),
+                            static_cast<int>(std::clamp(g, 0.0, 255.0)),
+                            static_cast<int>(std::clamp(b, 0.0, 255.0)), qAlpha(p));
+        }
+    }
+    return img;
 }
 
 bool makePen(const style::Stroke& stroke, QPen* out)
@@ -199,9 +287,7 @@ QImage resolveIconImage(const style::IconStyle& icon, const QImage& baseImage, c
     if (img.isNull()) {
         return QImage();
     }
-    if (icon.color.isValid()) {
-        img = tintImage(img, icon.color);
-    }
+    img = applyIconEffects(img, icon);
     if (cache.size() >= 256) {
         cache.clear();
     }
@@ -211,21 +297,34 @@ QImage resolveIconImage(const style::IconStyle& icon, const QImage& baseImage, c
 
 QImage iconImageForStyle(const style::IconStyle& icon)
 {
-    QString key;
-    if (icon.image.isNull()) {
-        if (icon.src.trimmed().isEmpty()) {
-            return QImage();
-        }
-        key = icon.src + QLatin1Char('|')
-            + (icon.color.isValid() ? QString::number(icon.color.rgba(), 16)
-                                    : QStringLiteral("-"));
-    } else if (icon.color.isValid()) {
-        // 内存图片着色结果按图片 cacheKey + 颜色缓存，避免逐帧重复着色。
-        key = QStringLiteral("mem:%1|%2")
-                  .arg(icon.image.cacheKey())
-                  .arg(icon.color.rgba(), 0, 16);
+    const bool hasEffect = icon.invert || icon.grayscale
+        || std::abs(icon.brightness) > 1e-6f || std::abs(icon.contrast) > 1e-6f
+        || !icon.crop.isEmpty();
+    if (icon.image.isNull() && icon.src.trimmed().isEmpty()) {
+        return QImage();
     }
-    return resolveIconImage(icon, icon.image, key);
+    if (icon.image.isNull() || icon.color.isValid() || hasEffect) {
+        QString key;
+        if (icon.image.isNull()) {
+            key = QStringLiteral("src:") + icon.src;
+        } else {
+            key = QStringLiteral("mem:%1").arg(icon.image.cacheKey());
+        }
+        key += QLatin1Char('|') + (icon.color.isValid() ? QString::number(icon.color.rgba(), 16)
+                                                        : QStringLiteral("-"));
+        if (hasEffect) {
+            key += QStringLiteral("|e:%1:%2:%3:%4:%5:%6:%7:%8:%9:%10")
+                       .arg(icon.invert ? 1 : 0).arg(icon.grayscale ? 1 : 0)
+                       .arg(static_cast<double>(icon.brightness), 0, 'f', 4)
+                       .arg(static_cast<double>(icon.contrast), 0, 'f', 4)
+                       .arg(icon.crop.x(), 0, 'f', 4).arg(icon.crop.y(), 0, 'f', 4)
+                       .arg(icon.crop.width(), 0, 'f', 4).arg(icon.crop.height(), 0, 'f', 4)
+                       .arg(icon.image.isNull() ? 1 : 0).arg(icon.image.cacheKey());
+        }
+        return resolveIconImage(icon, icon.image, key);
+    }
+    // Pass-through path for uncached direct QImage with no effects/color.
+    return icon.image;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +420,64 @@ QPainterPath buildPolygonPath(const QVector<QVector<Coordinate>>& rings,
         }
     }
     return path;
+}
+
+void applyLayerClip(QPainter& painter, const layer::BaseLayer* layer,
+                    const VectorStyleRenderContext& ctx)
+{
+    if (!layer) return;
+    const QRectF vc = layer->viewportClip();
+    if (!vc.isEmpty() && ctx.viewport.width() > 0 && ctx.viewport.height() > 0) {
+        const QRectF px(vc.x() * ctx.viewport.width(), vc.y() * ctx.viewport.height(),
+                        vc.width() * ctx.viewport.width(), vc.height() * ctx.viewport.height());
+        painter.setClipRect(px, Qt::IntersectClip);
+    }
+    if (layer->extentLimit().isValid()) {
+        const Extent lim = layer->extentLimit();
+        const Coordinate corners[4] = {
+            Coordinate(lim.minX, lim.maxY), Coordinate(lim.maxX, lim.maxY),
+            Coordinate(lim.maxX, lim.minY), Coordinate(lim.minX, lim.minY)};
+        QPolygonF poly;
+        bool ok = true;
+        for (const Coordinate& c : corners) {
+            QPointF pt;
+            if (!projectCoord(c, ctx, &pt)) { ok = false; break; }
+            poly.append(pt);
+        }
+        if (ok && poly.size() == 4) {
+            QPainterPath limitPath;
+            limitPath.addPolygon(poly);
+            limitPath.closeSubpath();
+            painter.setClipPath(limitPath, Qt::IntersectClip);
+        }
+    }
+    const std::shared_ptr<geom::Geometry>& clip = layer->clipGeometry();
+    if (!clip) return;
+    QPainterPath clipPath;
+    clipPath.setFillRule(Qt::OddEvenFill);
+    auto addRings = [&](const QVector<QVector<Coordinate>>& rings) {
+        for (const auto& ring : rings) {
+            QPolygonF poly;
+            for (const Coordinate& c : ring) {
+                QPointF pt;
+                if (projectCoord(c, ctx, &pt)) poly.append(pt);
+            }
+            if (poly.size() >= 3) {
+                clipPath.addPolygon(poly);
+                clipPath.closeSubpath();
+            }
+        }
+    };
+    if (const auto* poly = dynamic_cast<const geom::Polygon*>(clip.get())) {
+        addRings(poly->rings());
+    } else if (const auto* mp = dynamic_cast<const geom::MultiPolygon*>(clip.get())) {
+        for (const auto& p : mp->polygons()) addRings(p);
+    } else {
+        return;
+    }
+    if (!clipPath.isEmpty()) {
+        painter.setClipPath(clipPath, Qt::IntersectClip);
+    }
 }
 
 QPainterPath buildCirclePath(const geom::Circle& circle, const VectorStyleRenderContext& ctx)
@@ -972,7 +1129,9 @@ void VectorStyleRenderer::paintGeometry(QPainter& painter, const style::Style& s
 }
 
 struct VectorLayerEntry {
-    layer::VectorLayer* layer = nullptr;
+    layer::BaseLayer* layer = nullptr;
+    layer::VectorLayer* vector = nullptr;
+    layer::VectorTileLayer* vectorTile = nullptr;
     double opacity = 1.0;
 };
 
@@ -994,7 +1153,9 @@ QVector<VectorLayerEntry> collectVisibleVectorLayers(const Map& map)
                     collect(child.get(), opacity, true);
                 }
             } else if (auto* vl = dynamic_cast<layer::VectorLayer*>(l)) {
-                entries.append(VectorLayerEntry{vl, opacity});
+                entries.append(VectorLayerEntry{l, vl, nullptr, opacity});
+            } else if (auto* vtl = dynamic_cast<layer::VectorTileLayer*>(l)) {
+                entries.append(VectorLayerEntry{l, nullptr, vtl, opacity});
             }
         };
     for (const auto& layer : map.layers()) {
@@ -1088,15 +1249,203 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
     const double resolution = std::max(1e-12, view->resolution());
 
     for (const VectorLayerEntry& entry : entries) {
-        layer::VectorLayer* vl = entry.layer;
+        if (entry.vectorTile) {
+            layer::VectorTileLayer* vtl = entry.vectorTile;
+            source::VectorTileSource* src = vtl ? vtl->source() : nullptr;
+            if (!vtl || !src || entry.opacity <= 0.0
+                || zoom < vtl->minZoom() || zoom > vtl->maxZoom()) {
+                continue;
+            }
+            const QString srcProj = src->projectionCode().isEmpty()
+                ? QStringLiteral("EPSG:3857") : src->projectionCode();
+            const TileGrid grid = src->effectiveTileGrid();
+            int z = grid.zoomForResolution(resolution);
+            z = std::clamp(z, grid.minZoom(), std::min(grid.maxZoom(), 20));
+            Extent ext = view->calculateExtent(viewport.width(), viewport.height());
+            if (srcProj.compare(view->projectionCode(), Qt::CaseInsensitive) != 0) {
+                ext = proj::transformExtent(ext, view->projectionCode(), srcProj);
+            }
+            if (!ext.isValid()) {
+                continue;
+            }
+            // 增大可见范围以覆盖旋转/倾斜视图，同时限制最大瓦片数。
+            const double cx = ext.center().x;
+            const double cy = ext.center().y;
+            const double halfSpan = 1.6 * std::max(ext.width(), ext.height()) * 0.5;
+            ext = Extent(cx - halfSpan, cy - halfSpan, cx + halfSpan, cy + halfSpan);
+            const Extent gridExt = grid.extent().isValid() ? grid.extent() : Extent::world3857();
+            Extent clampedExt = ext;
+            if (srcProj.compare(QStringLiteral("EPSG:4326"), Qt::CaseInsensitive) == 0) {
+                clampedExt.minY = std::max(clampedExt.minY, -89.9);
+                clampedExt.maxY = std::min(clampedExt.maxY, 89.9);
+            }
+            int minX = 0, maxX = -1, minY = 0, maxY = -1;
+            grid.tileRangeForExtent(clampedExt, z, minX, maxX, minY, maxY);
+            const Coordinate srcCenter = proj::transform(view->center(), view->projectionCode(), srcProj);
+            const double tileSpan = static_cast<double>(grid.tileSize()) * grid.resolution(z);
+            const double centerTileX = tileSpan > 0.0 ? (srcCenter.x - grid.origin().x) / tileSpan : 0.0;
+            const double centerTileY = tileSpan > 0.0 ? (grid.origin().y - srcCenter.y) / tileSpan : 0.0;
+            const int cxTile = static_cast<int>(std::floor(centerTileX));
+            const int cyTile = static_cast<int>(std::floor(centerTileY));
+            const int maxHalf = 4;
+            minX = std::max(minX, cxTile - maxHalf);
+            maxX = std::min(maxX, cxTile + maxHalf);
+            minY = std::max(minY, cyTile - maxHalf);
+            maxY = std::min(maxY, cyTile + maxHalf);
+            const int maxIdx = (z >= 0 && z < 24) ? ((1 << z) - 1) : 0x7fffffff;
+            minX = std::max(0, minX);
+            maxX = std::min(maxIdx, maxX);
+            minY = std::max(0, minY);
+            maxY = std::min(maxIdx, maxY);
+            if (maxX < minX || maxY < minY || gridExt.isEmpty()) {
+                continue;
+            }
+            QVector<TileCoord> tiles;
+            QVector<double> dists;
+            for (int ty = minY; ty <= maxY; ++ty) {
+                for (int tx = minX; tx <= maxX; ++tx) {
+                    const double dx = (tx + 0.5) - centerTileX;
+                    const double dy = (ty + 0.5) - centerTileY;
+                    tiles.append(TileCoord{z, tx, ty});
+                    dists.append(dx * dx + dy * dy);
+                }
+            }
+            // 近中心优先请求
+            QVector<int> order(tiles.size());
+            for (int i = 0; i < order.size(); ++i) order[i] = i;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                return dists.at(a) < dists.at(b);
+            });
+            const std::shared_ptr<const style::MapboxStyle> mbStyle = vtl->mapboxStyle();
+            if (mbStyle && mbStyle->isValid()) {
+                const int renderTileSize = 512;
+                for (int oi : order) {
+                    const TileCoord tc = tiles.at(oi);
+                    src->requestTile(tc, dists.at(oi));
+                    const format::MvtTile mvt = src->getTile(tc);
+                    if (mvt.layers.isEmpty()) {
+                        continue;
+                    }
+                    const QImage tileImg = mbStyle->renderTile(mvt, tc.z, renderTileSize, 1.0, true);
+                    if (tileImg.isNull()) {
+                        continue;
+                    }
+                    const Extent te = grid.tileExtent(tc);
+                    Coordinate corners[4] = {
+                        Coordinate(te.minX, te.maxY), Coordinate(te.maxX, te.maxY),
+                        Coordinate(te.maxX, te.minY), Coordinate(te.minX, te.minY)};
+                    QPointF pts[4];
+                    bool ok = true;
+                    for (int ci = 0; ci < 4; ++ci) {
+                        if (srcProj.compare(view->projectionCode(), Qt::CaseInsensitive) != 0) {
+                            corners[ci] = proj::transform(corners[ci], srcProj, view->projectionCode());
+                        }
+                        if (!projectCoord(corners[ci], ctx, &pts[ci])) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    QPolygonF srcQuad;
+                    srcQuad << QPointF(0, 0) << QPointF(tileImg.width(), 0)
+                            << QPointF(tileImg.width(), tileImg.height())
+                            << QPointF(0, tileImg.height());
+                    QPolygonF dstQuad;
+                    dstQuad << pts[0] << pts[1] << pts[2] << pts[3];
+                    QTransform quad;
+                    if (!QTransform::quadToQuad(srcQuad, dstQuad, quad)) {
+                        continue;
+                    }
+                    painter.save();
+                    painter.setOpacity(painter.opacity() * entry.opacity);
+                    applyLayerClip(painter, vtl, ctx);
+                    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                    painter.setTransform(quad, true);
+                    painter.drawImage(0, 0, tileImg);
+                    painter.restore();
+                }
+                continue;
+            }
+            for (int oi : order) {
+                const TileCoord tc = tiles.at(oi);
+                src->requestTile(tc, dists.at(oi));
+                const auto features = src->featuresForTile(tc);
+                for (const auto& feature : features) {
+                    if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
+                        continue;
+                    }
+                    if (!vtl->acceptsFeature(*feature, resolution)) {
+                        continue;
+                    }
+                    if (vtl->extentLimit().isValid()
+                        && !feature->geometry()->intersectsExtent(vtl->extentLimit())) {
+                        continue;
+                    }
+                    if (srcProj.compare(view->projectionCode(), Qt::CaseInsensitive) != 0) {
+                        feature->geometry()->transform(srcProj, view->projectionCode());
+                    }
+                    style::StyleList styles = vtl->resolveStyles(*feature, resolution);
+                    if (styles.isEmpty()) {
+                        continue;
+                    }
+                    if (styles.size() > 1) {
+                        std::stable_sort(styles.begin(), styles.end(),
+                                         [](const style::Style& a, const style::Style& b) {
+                                             return a.zIndex < b.zIndex;
+                                         });
+                    }
+                    for (const style::Style& st : styles) {
+                        for (double offsetX : worldOffsets) {
+                            painter.save();
+                            painter.setOpacity(painter.opacity() * entry.opacity);
+                            ctx.worldOffsetX = offsetX;
+                            applyLayerClip(painter, vtl, ctx);
+                            paintGeometry(painter, st, *feature->geometry(), ctx, feature.get());
+                            painter.restore();
+                        }
+                    }
+                    ctx.worldOffsetX = 0.0;
+                }
+            }
+            continue;
+        }
+        layer::VectorLayer* vl = entry.vector;
         if (!vl || !vl->source() || entry.opacity <= 0.0) {
             continue;
         }
         if (zoom < vl->minZoom() || zoom > vl->maxZoom()) {
             continue;
         }
+        if (vl->customFeatureRenderer()) {
+            for (const auto& feature : vl->source()->features()) {
+                if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
+                    continue;
+                }
+                if (!vl->acceptsFeature(*feature, resolution)) {
+                    continue;
+                }
+                for (double offsetX : worldOffsets) {
+                    painter.save();
+                    painter.setOpacity(painter.opacity() * entry.opacity);
+                    ctx.worldOffsetX = offsetX;
+                    vl->customFeatureRenderer()(painter, *feature, ctx, entry.opacity);
+                    painter.restore();
+                }
+                ctx.worldOffsetX = 0.0;
+            }
+            continue;
+        }
         for (const auto& feature : vl->source()->features()) {
             if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
+                continue;
+            }
+            if (!vl->acceptsFeature(*feature, resolution)) {
+                continue;
+            }
+            if (vl->extentLimit().isValid()
+                && !feature->geometry()->intersectsExtent(vl->extentLimit())) {
                 continue;
             }
             style::StyleList styles = vl->resolveStyles(*feature, resolution);
@@ -1114,6 +1463,7 @@ void VectorStyleRenderer::paint(QPainter& painter, const Map& map, const MapCame
                     painter.save();
                     painter.setOpacity(painter.opacity() * entry.opacity);
                     ctx.worldOffsetX = offsetX;
+                    applyLayerClip(painter, vl, ctx);
                     paintGeometry(painter, st, *feature->geometry(), ctx, feature.get());
                     painter.restore();
                 }
@@ -1309,7 +1659,7 @@ void VectorStyleRenderer::paintSymbols(
     painter.setRenderHint(QPainter::TextAntialiasing, true);
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     for (const VectorLayerEntry& entry : entries) {
-        layer::VectorLayer* vl = entry.layer;
+        layer::VectorLayer* vl = entry.vector;
         if (!vl || !vl->source() || entry.opacity <= 0.0) {
             continue;
         }
@@ -1318,6 +1668,9 @@ void VectorStyleRenderer::paintSymbols(
         }
         for (const auto& feature : vl->source()->features()) {
             if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
+                continue;
+            }
+            if (!vl->acceptsFeature(*feature, resolution)) {
                 continue;
             }
             style::StyleList styles = vl->resolveStyles(*feature, resolution);
@@ -1335,6 +1688,7 @@ void VectorStyleRenderer::paintSymbols(
                     painter.save();
                     painter.setOpacity(painter.opacity() * entry.opacity);
                     ctx.worldOffsetX = offsetX;
+                    applyLayerClip(painter, vl, ctx);
                     paintSymbolGeometry(painter, st, *feature->geometry(), ctx);
                     painter.restore();
                 }

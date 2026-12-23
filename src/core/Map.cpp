@@ -1,4 +1,7 @@
 #include "maplite/core/Map.h"
+#include "maplite/source/VectorTileSource.h"
+#include "maplite/core/Projection.h"
+#include "maplite/core/TileGrid.h"
 
 #include <QSet>
 #include <algorithm>
@@ -147,6 +150,27 @@ std::shared_ptr<layer::Model3DLayer> Map::model3DLayer() const
         }
     }
     return nullptr;
+}
+
+std::shared_ptr<layer::Tile3DLayer> Map::tile3DLayer() const
+{
+    for (const auto& layer : layers_) {
+        if (auto t = std::dynamic_pointer_cast<layer::Tile3DLayer>(layer)) {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+QVector<std::shared_ptr<layer::Tile3DLayer>> Map::tile3DLayers() const
+{
+    QVector<std::shared_ptr<layer::Tile3DLayer>> out;
+    for (const auto& layer : layers_) {
+        if (auto t = std::dynamic_pointer_cast<layer::Tile3DLayer>(layer)) {
+            out.push_back(t);
+        }
+    }
+    return out;
 }
 
 void Map::setViewportSize(int widthPx, int heightPx)
@@ -309,8 +333,9 @@ Coordinate Map::getCoordinateFromPixel(const QPointF& pixel) const
     const double h = static_cast<double>(std::max(1, viewportHeight_));
     const double res = view_->resolution();
     const double rot = view_->rotation();
-    const double dx = pixel.x() - w * 0.5;
-    const double dy = h * 0.5 - pixel.y();
+    const QPointF cc = view_->contentCenter(static_cast<int>(w), static_cast<int>(h));
+    const double dx = pixel.x() - cc.x();
+    const double dy = cc.y() - pixel.y();
     const double cosR = std::cos(rot);
     const double sinR = std::sin(rot);
     // 与 MapCamera 的 viewMatrix 保持一致：视口坐标经过 R(-rot) 得到世界坐标，
@@ -334,7 +359,8 @@ QPointF Map::getPixelFromCoordinate(const Coordinate& coordinate) const
     const double sinR = std::sin(rot);
     const double dx = mx * cosR + my * sinR;
     const double dy = -mx * sinR + my * cosR;
-    return QPointF(w * 0.5 + dx, h * 0.5 - dy);
+    const QPointF cc = view_->contentCenter(static_cast<int>(w), static_cast<int>(h));
+    return QPointF(cc.x() + dx, cc.y() - dy);
 }
 
 void Map::collectVectorLayers(const std::shared_ptr<layer::BaseLayer>& layer,
@@ -390,8 +416,23 @@ QVector<std::shared_ptr<Feature>> Map::getFeaturesAtPixel(const QPointF& pixel, 
         if (!vl || !vl->visible() || !vl->source()) {
             continue;
         }
+        if (!vl->allowsCoordinate(coord)) {
+            continue;
+        }
         for (const auto& f : vl->source()->features()) {
             if (!f || !f->geometry() || f->geometry()->isEmpty()) {
+                continue;
+            }
+            if (!vl->acceptsFeature(*f, view_->resolution())) {
+                continue;
+            }
+            if (vl->extentLimit().isValid() && !f->geometry()->intersectsExtent(vl->extentLimit())) {
+                continue;
+            }
+            if (vl->customHitTest()) {
+                if (vl->customHitTest()(*f, coord, tol)) {
+                    hits.push_back(f);
+                }
                 continue;
             }
             const Coordinate closest = f->geometry()->closestPoint(coord);
@@ -439,12 +480,228 @@ QVector<std::shared_ptr<Feature>> Map::getFeaturesAtPixel(const QPointF& pixel, 
             }
         }
     }
+    // 矢量瓦片图层命中：收集可见瓦片内的要素并转换到视图投影。
+    QVector<layer::VectorTileLayer*> vectorTileLayers;
+    {
+        QSet<const layer::BaseLayer*> visited;
+        std::function<void(const std::shared_ptr<layer::BaseLayer>&)> walk =
+            [&](const std::shared_ptr<layer::BaseLayer>& node) {
+                if (!node || visited.contains(node.get())) {
+                    return;
+                }
+                visited.insert(node.get());
+                if (auto* vtl = dynamic_cast<layer::VectorTileLayer*>(node.get())) {
+                    vectorTileLayers.push_back(vtl);
+                    return;
+                }
+                if (auto* group = dynamic_cast<layer::LayerGroup*>(node.get())) {
+                    if (!group->visible()) {
+                        return;
+                    }
+                    for (const auto& child : group->layers()) {
+                        walk(child);
+                    }
+                }
+            };
+        for (int i = ordered.size() - 1; i >= 0; --i) {
+            walk(ordered.at(i));
+        }
+    }
+    for (layer::VectorTileLayer* vtl : vectorTileLayers) {
+        if (!vtl || !vtl->visible() || !vtl->source()) {
+            continue;
+        }
+        if (view_->zoom() < vtl->minZoom() || view_->zoom() > vtl->maxZoom()) {
+            continue;
+        }
+        source::VectorTileSource* src = vtl->source();
+        const QString srcProj = src->projectionCode().isEmpty()
+            ? QStringLiteral("EPSG:3857") : src->projectionCode();
+        const TileGrid grid = src->effectiveTileGrid();
+        int z = std::clamp(grid.zoomForResolution(view_->resolution()),
+                           grid.minZoom(), std::min(grid.maxZoom(), 20));
+        int vpW = std::max(1, viewportWidth_);
+        int vpH = std::max(1, viewportHeight_);
+        Extent ext = view_->calculateExtent(vpW, vpH);
+        if (srcProj.compare(view_->projectionCode(), Qt::CaseInsensitive) != 0) {
+            ext = proj::transformExtent(ext, view_->projectionCode(), srcProj);
+        }
+        if (!ext.isValid()) {
+            continue;
+        }
+        const double cx = ext.center().x;
+        const double cy = ext.center().y;
+        const double halfSpan = 1.6 * std::max(ext.width(), ext.height()) * 0.5;
+        ext = Extent(cx - halfSpan, cy - halfSpan, cx + halfSpan, cy + halfSpan);
+        if (srcProj.compare(QStringLiteral("EPSG:4326"), Qt::CaseInsensitive) == 0) {
+            ext.minY = std::max(ext.minY, -89.9);
+            ext.maxY = std::min(ext.maxY, 89.9);
+        }
+        int minX = 0, maxX = -1, minY = 0, maxY = -1;
+        grid.tileRangeForExtent(ext, z, minX, maxX, minY, maxY);
+        const Coordinate srcCenter = proj::transform(view_->center(), view_->projectionCode(), srcProj);
+        const double tileSpan = static_cast<double>(grid.tileSize()) * grid.resolution(z);
+        const int cxTile = tileSpan > 0.0
+            ? static_cast<int>(std::floor((srcCenter.x - grid.origin().x) / tileSpan)) : 0;
+        const int cyTile = tileSpan > 0.0
+            ? static_cast<int>(std::floor((grid.origin().y - srcCenter.y) / tileSpan)) : 0;
+        minX = std::max(minX, cxTile - 3);
+        maxX = std::min(maxX, cxTile + 3);
+        minY = std::max(minY, cyTile - 3);
+        maxY = std::min(maxY, cyTile + 3);
+        const int maxIdx = (z >= 0 && z < 24) ? ((1 << z) - 1) : 0x7fffffff;
+        minX = std::max(0, minX);
+        maxX = std::min(maxIdx, maxX);
+        minY = std::max(0, minY);
+        maxY = std::min(maxIdx, maxY);
+        for (int ty = minY; ty <= maxY; ++ty) {
+            for (int tx = minX; tx <= maxX; ++tx) {
+                const TileCoord tc{z, tx, ty};
+                src->requestTile(tc, 2.0);
+                auto features = src->featuresForTile(tc);
+                for (const auto& f : features) {
+                    if (!f || !f->geometry() || f->geometry()->isEmpty()) {
+                        continue;
+                    }
+                    if (!vtl->acceptsFeature(*f, view_->resolution())) {
+                        continue;
+                    }
+                    if (srcProj.compare(view_->projectionCode(), Qt::CaseInsensitive) != 0) {
+                        f->geometry()->transform(srcProj, view_->projectionCode());
+                    }
+                    const Coordinate closest = f->geometry()->closestPoint(coord);
+                    if (!closest.isValid()) {
+                        continue;
+                    }
+                    if (coord.distance2D(closest) <= tol + 1e-9) {
+                        hits.push_back(f);
+                    }
+                }
+            }
+        }
+    }
     return hits;
 }
 
 bool Map::hasFeatureAtPixel(const QPointF& pixel, double tolerancePx) const
 {
     return !getFeaturesAtPixel(pixel, tolerancePx).isEmpty();
+}
+
+QVector<std::shared_ptr<Feature>> Map::getFeaturesInExtent(const Extent& extent) const
+{
+    QVector<std::shared_ptr<Feature>> hits;
+    if (!extent.isValid()) {
+        return hits;
+    }
+    const auto ordered = layersByZIndex();
+    QVector<layer::VectorLayer*> vectorLayers;
+    for (int i = ordered.size() - 1; i >= 0; --i) {
+        collectVectorLayers(ordered.at(i), vectorLayers);
+    }
+    for (layer::VectorLayer* vl : vectorLayers) {
+        if (!vl || !vl->visible() || !vl->source()) {
+            continue;
+        }
+        if (view_->zoom() < vl->minZoom() || view_->zoom() > vl->maxZoom()) {
+            continue;
+        }
+        for (const auto& f : vl->source()->features()) {
+            if (!f || !f->geometry() || f->geometry()->isEmpty()) {
+                continue;
+            }
+            if (!vl->acceptsFeature(*f, view_->resolution())) {
+                continue;
+            }
+            if (vl->extentLimit().isValid() && !f->geometry()->intersectsExtent(vl->extentLimit())) {
+                continue;
+            }
+            if (vl->customHitTest()) {
+                const Coordinate c = extent.center();
+                if (vl->customHitTest()(*f, c, std::max(extent.width(), extent.height()) * 0.5)) {
+                    hits.push_back(f);
+                }
+                continue;
+            }
+            if (f->geometry()->intersectsExtent(extent)) {
+                hits.push_back(f);
+            }
+        }
+    }
+    // 矢量瓦片图层：按可见瓦片收集要素。
+    QVector<layer::VectorTileLayer*> vtLayers;
+    {
+        QSet<const layer::BaseLayer*> visited;
+        std::function<void(const std::shared_ptr<layer::BaseLayer>&)> walk =
+            [&](const std::shared_ptr<layer::BaseLayer>& node) {
+                if (!node || visited.contains(node.get())) {
+                    return;
+                }
+                visited.insert(node.get());
+                if (auto* vtl = dynamic_cast<layer::VectorTileLayer*>(node.get())) {
+                    vtLayers.push_back(vtl);
+                    return;
+                }
+                if (auto* group = dynamic_cast<layer::LayerGroup*>(node.get())) {
+                    if (!group->visible()) {
+                        return;
+                    }
+                    for (const auto& child : group->layers()) {
+                        walk(child);
+                    }
+                }
+            };
+        for (int i = ordered.size() - 1; i >= 0; --i) {
+            walk(ordered.at(i));
+        }
+    }
+    for (layer::VectorTileLayer* vtl : vtLayers) {
+        if (!vtl || !vtl->visible() || !vtl->source()) {
+            continue;
+        }
+        if (view_->zoom() < vtl->minZoom() || view_->zoom() > vtl->maxZoom()) {
+            continue;
+        }
+        source::VectorTileSource* src = vtl->source();
+        const QString srcProj = src->projectionCode().isEmpty()
+            ? QStringLiteral("EPSG:3857") : src->projectionCode();
+        const TileGrid grid = src->effectiveTileGrid();
+        const int z = std::clamp(grid.zoomForResolution(view_->resolution()),
+                                 grid.minZoom(), std::min(grid.maxZoom(), 20));
+        Extent e = extent;
+        if (srcProj.compare(view_->projectionCode(), Qt::CaseInsensitive) != 0) {
+            e = proj::transformExtent(extent, view_->projectionCode(), srcProj);
+        }
+        int minX = 0, maxX = -1, minY = 0, maxY = -1;
+        grid.tileRangeForExtent(e, z, minX, maxX, minY, maxY);
+        const int maxIdx = (z >= 0 && z < 24) ? ((1 << z) - 1) : 0x7fffffff;
+        minX = std::clamp(minX, 0, maxIdx);
+        maxX = std::clamp(maxX, 0, maxIdx);
+        minY = std::clamp(minY, 0, maxIdx);
+        maxY = std::clamp(maxY, 0, maxIdx);
+        for (int ty = minY; ty <= maxY; ++ty) {
+            for (int tx = minX; tx <= maxX; ++tx) {
+                const TileCoord tc{z, tx, ty};
+                src->requestTile(tc, 2.0);
+                auto features = src->featuresForTile(tc);
+                for (const auto& f : features) {
+                    if (!f || !f->geometry() || f->geometry()->isEmpty()) {
+                        continue;
+                    }
+                    if (!vtl->acceptsFeature(*f, view_->resolution())) {
+                        continue;
+                    }
+                    if (srcProj.compare(view_->projectionCode(), Qt::CaseInsensitive) != 0) {
+                        f->geometry()->transform(srcProj, view_->projectionCode());
+                    }
+                    if (f->geometry()->intersectsExtent(extent)) {
+                        hits.push_back(f);
+                    }
+                }
+            }
+        }
+    }
+    return hits;
 }
 
 } // namespace maplite

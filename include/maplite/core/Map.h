@@ -36,6 +36,8 @@ public:
 
     std::shared_ptr<layer::TerrainLayer> terrainLayer() const;
     std::shared_ptr<layer::Model3DLayer> model3DLayer() const;
+    std::shared_ptr<layer::Tile3DLayer> tile3DLayer() const;
+    QVector<std::shared_ptr<layer::Tile3DLayer>> tile3DLayers() const;
 
     void setViewportSize(int widthPx, int heightPx);
     int viewportWidth() const { return viewportWidth_; }
@@ -64,6 +66,8 @@ public:
     QVector<std::shared_ptr<Feature>> getFeaturesAtPixel(const QPointF& pixel,
                                                          double tolerancePx = 6.0) const;
     bool hasFeatureAtPixel(const QPointF& pixel, double tolerancePx = 6.0) const;
+    /** 查询与地图范围相交的可见矢量要素（含矢量瓦片；尊重过滤与缩放范围）。 */
+    QVector<std::shared_ptr<Feature>> getFeaturesInExtent(const Extent& extent) const;
 
 signals:
     void layerAdded(const QString& id);

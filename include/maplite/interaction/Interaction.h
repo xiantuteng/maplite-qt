@@ -164,4 +164,205 @@ private:
     std::optional<style::StyleList> featureStyles_;
 };
 
+/** 悬停交互（REQ-INT-01）：跟踪指针下要素变化并发出进入/离开信号（节流由调用方控制频率）。 */
+class HoverInteraction : public Interaction {
+    Q_OBJECT
+public:
+    explicit HoverInteraction(QObject* parent = nullptr);
+    double tolerancePx() const { return tolerancePx_; }
+    void setTolerancePx(double px) { tolerancePx_ = std::max(0.0, px); }
+    QVector<std::shared_ptr<Feature>> hoveredFeatures() const { return hovered_; }
+    void clearHover();
+    bool handlePointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
+                           Qt::KeyboardModifiers modifiers) override;
+signals:
+    void hoverChanged();
+    void featureHovered(const QString& featureId);
+    void featureUnhovered(const QString& featureId);
+
+private:
+    double tolerancePx_ = 6.0;
+    QVector<std::shared_ptr<Feature>> hovered_;
+};
+
+/** 框选交互（REQ-INT-01）：左键拖拽矩形选择要素；Ctrl 切换、Shift 追加。 */
+class BoxSelectInteraction : public Interaction {
+    Q_OBJECT
+public:
+    explicit BoxSelectInteraction(QObject* parent = nullptr);
+    QVector<std::shared_ptr<Feature>> selectedFeatures() const { return selected_; }
+    void setSelectedFeatures(const QVector<std::shared_ptr<Feature>>& features);
+    void clearSelection();
+    bool isDragging() const { return dragging_; }
+    bool hasBox() const { return dragging_ || boxVisible_; }
+    QRectF boxRect() const; // 像素矩形
+    const style::Style& boxStyle() const { return boxStyle_; }
+    void setBoxStyle(const style::Style& style) { boxStyle_ = style; }
+    double minDragPx() const { return minDragPx_; }
+    void setMinDragPx(double px) { minDragPx_ = std::max(0.0, px); }
+
+    bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
+                           Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerUp(const QPointF& pixel, Qt::MouseButton button,
+                         Qt::KeyboardModifiers modifiers) override;
+
+signals:
+    void selectionChanged();
+    void boxChanged();
+
+private:
+    double tolerancePx_ = 0.0;
+    double minDragPx_ = 3.0;
+    bool dragging_ = false;
+    bool boxVisible_ = false;
+    QPointF startPixel_;
+    QPointF currentPixel_;
+    QVector<std::shared_ptr<Feature>> selected_;
+    style::Style boxStyle_;
+};
+
+/** 顶点修改交互（REQ-INT-02 基础版）：拖拽点/线/面顶点，支持像素容差与吸附到另一要素源。 */
+class ModifyInteraction : public Interaction {
+    Q_OBJECT
+public:
+    explicit ModifyInteraction(source::VectorSource* target = nullptr, QObject* parent = nullptr);
+    void setSource(source::VectorSource* source);
+    source::VectorSource* source() const;
+    void setTolerancePx(double px) { tolerancePx_ = std::max(0.0, px); }
+    double tolerancePx() const { return tolerancePx_; }
+    void setSnapSource(source::VectorSource* source) { snapSource_ = source; }
+    source::VectorSource* snapSource() const { return snapSource_.data(); }
+    void setSnapTolerancePx(double px) { snapTolerancePx_ = std::max(0.0, px); }
+    double snapTolerancePx() const { return snapTolerancePx_; }
+    bool isDragging() const { return dragging_; }
+    QString activeFeatureId() const { return activeId_; }
+
+    bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
+                           Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerUp(const QPointF& pixel, Qt::MouseButton button,
+                         Qt::KeyboardModifiers modifiers) override;
+
+signals:
+    void modifyStart(const QString& featureId);
+    void modifyChanged(const QString& featureId);
+    void modifyEnd(const QString& featureId);
+
+private:
+    bool findVertex(const QPointF& pixel, QString* featureId, int* ringIndex, int* pointIndex) const;
+    QPointer<source::VectorSource> target_;
+    QPointer<source::VectorSource> snapSource_;
+    double tolerancePx_ = 6.0;
+    double snapTolerancePx_ = 8.0;
+    bool dragging_ = false;
+    QString activeId_;
+    int activeRing_ = -1;
+    int activePoint_ = -1;
+};
+
+/** 要素平移交互（REQ-INT-02 基础版）：拖动要素整体平移。 */
+class TranslateInteraction : public Interaction {
+    Q_OBJECT
+public:
+    explicit TranslateInteraction(source::VectorSource* target = nullptr, QObject* parent = nullptr);
+    void setSource(source::VectorSource* source);
+    source::VectorSource* source() const;
+    void setTolerancePx(double px) { tolerancePx_ = std::max(0.0, px); }
+    double tolerancePx() const { return tolerancePx_; }
+    bool isDragging() const { return dragging_; }
+    QString activeFeatureId() const { return activeId_; }
+
+    bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
+                           Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerUp(const QPointF& pixel, Qt::MouseButton button,
+                         Qt::KeyboardModifiers modifiers) override;
+
+signals:
+    void translateStart(const QString& featureId);
+    void translateChanged(const QString& featureId);
+    void translateEnd(const QString& featureId);
+
+private:
+    QPointer<source::VectorSource> target_;
+    double tolerancePx_ = 6.0;
+    bool dragging_ = false;
+    QString activeId_;
+    Coordinate startGround_;
+    std::shared_ptr<geom::Geometry> originalGeometry_;
+};
+
+enum class MeasureMode {
+    Distance = 0,
+    Area
+};
+
+/**
+ * 测量交互（REQ-INT-05）：距离/面积测量，支持平面与大地（球面）计算。
+ * 单击加点、移动预览、双击或回车完成、Escape 取消、Backspace 撤销上一点。
+ */
+class MeasureInteraction : public Interaction {
+    Q_OBJECT
+public:
+    explicit MeasureInteraction(QObject* parent = nullptr);
+
+    MeasureMode mode() const { return mode_; }
+    void setMode(MeasureMode mode);
+    bool geodesic() const { return geodesic_; }
+    void setGeodesic(bool enabled);
+    /** 测量完成后写入的要素数据源（可选）。 */
+    source::VectorSource* targetSource() const { return target_; }
+    void setTargetSource(source::VectorSource* target);
+
+    bool isMeasuring() const { return active_; }
+    const QVector<Coordinate>& vertices() const { return vertices_; }
+    Coordinate cursor() const { return cursor_; }
+    double value() const { return value_; }
+    bool hasResult() const { return hasResult_; }
+    QString unit() const { return unit_; }
+    QString resultText() const { return resultText_; }
+    std::shared_ptr<geom::Geometry> sketch() const;
+
+    const style::Style& sketchStyle() const { return sketchStyle_; }
+    void setSketchStyle(const style::Style& style) { sketchStyle_ = style; }
+
+    void reset();
+    void finish();
+
+    bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
+                           Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers) override;
+    bool handlePointerUp(const QPointF& pixel, Qt::MouseButton button,
+                         Qt::KeyboardModifiers modifiers) override;
+    bool handleDoubleClick(const QPointF& pixel, Qt::MouseButton button,
+                           Qt::KeyboardModifiers modifiers) override;
+    bool handleKey(int key, Qt::KeyboardModifiers modifiers) override;
+
+signals:
+    void measureStarted();
+    void measureChanged();
+    void measureFinished(double value, const QString& unit, const QString& text);
+    void measureAborted();
+
+private:
+    void recompute();
+    bool canFinish() const;
+    QString projectionCode() const;
+
+    MeasureMode mode_ = MeasureMode::Distance;
+    bool geodesic_ = true;
+    QPointer<source::VectorSource> target_;
+    bool active_ = false;
+    QVector<Coordinate> vertices_;
+    Coordinate cursor_;
+    std::shared_ptr<geom::Geometry> sketch_;
+    style::Style sketchStyle_;
+    double value_ = 0.0;
+    bool hasResult_ = false;
+    QString unit_;
+    QString resultText_;
+};
+
 } // namespace maplite

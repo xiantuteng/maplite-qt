@@ -1,5 +1,9 @@
 #include "maplite/layer/BaseLayer.h"
 
+#include "maplite/source/Tiles3D/Tile3DSource.h"
+#include "maplite/source/VectorTileSource.h"
+#include "maplite/style/MapboxStyle.h"
+
 #include <QSet>
 #include <algorithm>
 
@@ -59,6 +63,93 @@ void BaseLayer::setZIndex(int zIndex)
     }
     zIndex_ = zIndex;
     emit zIndexChanged(zIndex_);
+    emit changed();
+}
+
+void BaseLayer::setClipGeometry(std::shared_ptr<geom::Geometry> clip)
+{
+    clipGeometry_ = std::move(clip);
+    emit changed();
+}
+
+void BaseLayer::setExtentLimit(const Extent& extent)
+{
+    extentLimit_ = extent;
+    emit changed();
+}
+
+void BaseLayer::clearExtentLimit()
+{
+    if (!extentLimit_.isValid()) return;
+    extentLimit_ = Extent::empty();
+    emit changed();
+}
+
+void BaseLayer::setViewportClip(const QRectF& normalizedClip)
+{
+    const QRectF clamped = normalizedClip.intersected(QRectF(0.0, 0.0, 1.0, 1.0));
+    if (clamped == viewportClip_) return;
+    viewportClip_ = clamped;
+    emit changed();
+}
+
+bool BaseLayer::allowsCoordinate(const Coordinate& coordinate) const
+{
+    if (extentLimit_.isValid() && !extentLimit_.contains(coordinate)) {
+        return false;
+    }
+    if (clipGeometry_) {
+        if (const auto* poly = dynamic_cast<const geom::Polygon*>(clipGeometry_.get())) {
+            if (!poly->contains(coordinate)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool BaseLayer::allowsExtent(const Extent& extent) const
+{
+    if (!extent.isValid()) return false;
+    if (extentLimit_.isValid() && !extentLimit_.intersects(extent)) {
+        return false;
+    }
+    if (clipGeometry_) {
+        if (clipGeometry_->type() == GeometryType::Polygon) {
+            return clipGeometry_->intersectsExtent(extent);
+        }
+    }
+    return true;
+}
+
+void Tile3DLayer::setSource(source::Tile3DSource* source)
+{
+    if (source_ == source) {
+        return;
+    }
+    if (source_) {
+        disconnect(source_, nullptr, this, nullptr);
+    }
+    source_ = source;
+    if (source_) {
+        connect(source_, &source::Tile3DSource::tilesetLoaded, this,
+                [this](int) { emit changed(); });
+        connect(source_, &source::Tile3DSource::tileContentReady, this,
+                [this](const QString&) { emit changed(); });
+        connect(source_, &source::Tile3DSource::tileContentFailed, this,
+                [this](const QString&, const QString&) { emit changed(); });
+        connect(source_, &source::Tile3DSource::tileRetryRequested, this,
+                [this]() { emit changed(); });
+    }
+    emit changed();
+}
+
+void Tile3DLayer::setAnchor(double lonDeg, double latDeg, double heightM)
+{
+    anchorSet_ = true;
+    anchorLon_ = lonDeg;
+    anchorLat_ = latDeg;
+    anchorHeight_ = heightM;
     emit changed();
 }
 
@@ -140,10 +231,141 @@ style::StyleList VectorLayer::resolveStyles(const Feature& feature, double resol
     return style::StyleList{style_};
 }
 
+void VectorLayer::setFilter(FeatureFilter filter)
+{
+    filter_ = std::move(filter);
+    ++styleRevision_;
+    emit changed();
+}
+
+bool VectorLayer::acceptsFeature(const Feature& feature, double resolution) const
+{
+    return !filter_ || filter_(feature, resolution);
+}
+
+void VectorLayer::setCustomHitTest(CustomHitTest fn)
+{
+    customHitTest_ = std::move(fn);
+}
+
+void VectorLayer::setCustomFeatureRenderer(CustomFeatureRenderer fn)
+{
+    customRenderer_ = std::move(fn);
+    ++styleRevision_;
+    emit changed();
+}
+
 void VectorTileLayer::setSource(source::VectorTileSource* source)
 {
+    if (source_ == source) {
+        return;
+    }
+    if (source_) {
+        disconnect(source_, nullptr, this, nullptr);
+    }
     source_ = source;
+    if (source_) {
+        connect(source_, &source::VectorTileSource::changed, this, [this]() { emit changed(); });
+        connect(source_, &source::VectorTileSource::tileReady, this,
+                [this](TileCoord) { emit changed(); });
+        connect(source_, &source::VectorTileSource::tileFailed, this,
+                [this](TileCoord, const QString&) { emit changed(); });
+        connect(source_, &source::VectorTileSource::tileRetryRequested, this,
+                [this]() { emit changed(); });
+    }
+    ++styleRevision_;
     emit changed();
+}
+
+void VectorTileLayer::setStyle(const style::Style& style)
+{
+    style_ = style;
+    ++styleRevision_;
+    emit changed();
+}
+
+void VectorTileLayer::setStyles(const style::StyleList& styles)
+{
+    styles_ = styles;
+    ++styleRevision_;
+    emit changed();
+}
+
+void VectorTileLayer::setStyleFunction(style::StyleFunction fn)
+{
+    styleFunction_ = std::move(fn);
+    ++styleRevision_;
+    emit changed();
+}
+
+void VectorTileLayer::setMultiStyleFunction(style::MultiStyleFunction fn)
+{
+    multiStyleFunction_ = std::move(fn);
+    ++styleRevision_;
+    emit changed();
+}
+
+style::Style VectorTileLayer::resolveStyle(const Feature& feature, double resolution) const
+{
+    if (feature.style()) {
+        return *feature.style();
+    }
+    if (styleFunction_) {
+        return styleFunction_(feature, resolution);
+    }
+    if (!styles_.isEmpty()) {
+        return styles_.first();
+    }
+    return style_;
+}
+
+style::StyleList VectorTileLayer::resolveStyles(const Feature& feature, double resolution) const
+{
+    if (feature.styles()) {
+        return *feature.styles();
+    }
+    if (feature.style()) {
+        return style::StyleList{*feature.style()};
+    }
+    if (multiStyleFunction_) {
+        return multiStyleFunction_(feature, resolution);
+    }
+    if (styleFunction_) {
+        return style::StyleList{styleFunction_(feature, resolution)};
+    }
+    if (!styles_.isEmpty()) {
+        return styles_;
+    }
+    return style::StyleList{style_};
+}
+
+void VectorTileLayer::setFilter(FeatureFilter filter)
+{
+    filter_ = std::move(filter);
+    ++styleRevision_;
+    emit changed();
+}
+
+bool VectorTileLayer::acceptsFeature(const Feature& feature, double resolution) const
+{
+    return !filter_ || filter_(feature, resolution);
+}
+
+void VectorTileLayer::setMapboxStyle(std::shared_ptr<const style::MapboxStyle> mapStyle)
+{
+    mapboxStyle_ = std::move(mapStyle);
+    ++styleRevision_;
+    emit changed();
+}
+
+bool VectorTileLayer::setMapboxStyleJson(const QByteArray& json, QString* error)
+{
+    auto parsed = style::MapboxStyle::fromJson(json, error);
+    if (!parsed) {
+        return false;
+    }
+    setMapboxStyle(parsed);
+    return true;
 }
 
 LayerGroup::LayerGroup(QObject* parent)

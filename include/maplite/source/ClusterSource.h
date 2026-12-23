@@ -5,6 +5,7 @@
 #include <QPointer>
 
 namespace maplite {
+class View;
 namespace source {
 
 /**
@@ -40,10 +41,24 @@ public:
     /** 返回最近一次聚合所使用的分辨率。 */
     double lastResolution() const { return lastResolution_; }
 
+    /** 与 View 联动：视图缩放/分辨率变化时自动重算聚合（REQ-DATA-04）。 */
+    void attachToView(View* view);
+    View* attachedView() const;
+
+    /** 聚合要素是否为多成员聚合。 */
+    static bool isClusterFeature(const Feature& feature);
+    /** 返回聚合要素的成员原始要素（按 featureIds 查找，找不到的忽略）。 */
+    QVector<std::shared_ptr<Feature>> memberFeatures(const QString& clusterId) const;
+
+signals:
+    /** 聚合结果重建完成后发出。 */
+    void clustersChanged();
+
 private:
     void rebuild();
 
     QPointer<VectorSource> source_;
+    QPointer<View> view_;
     double distancePx_ = 20.0;
     double minDistancePx_ = 0.0;
     double lastResolution_ = 1.0;

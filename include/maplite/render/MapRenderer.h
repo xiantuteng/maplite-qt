@@ -2,10 +2,13 @@
 
 #include "maplite/core/Map.h"
 #include "maplite/core/Types.h"
+#include "maplite/render/GlobeCamera.h"
 #include "maplite/render/MapCamera.h"
+#include "maplite/render/Tile3DRenderer.h"
 #include "maplite/render/VectorGlRenderer.h"
 #include "maplite/source/ModelAsset.h"
 #include "maplite/source/TerrainSource.h"
+#include "maplite/source/TileSource.h"
 #include "maplite/source/XYZTileSource.h"
 
 #include <QElapsedTimer>
@@ -38,7 +41,24 @@ public:
     void release();
     bool isReady() const { return ready_; }
 
-    void setBaseMapSource(source::XYZTileSource* source) { baseMap_ = source; }
+    /** 一个可渲染的瓦片图层配置（由 MapWidget 按 Map 图层栈编译）。 */
+    struct TileLayerConfig {
+        QString id;
+        source::TileSource* source = nullptr;
+        double opacity = 1.0;
+        double minZoom = 0.0;
+        double maxZoom = 22.0;
+        int zIndex = 0;
+        QRectF viewportClip; // 归一化视口裁剪矩形（0..1），用于图层裁剪/卷帘
+        Extent extentLimit;  // 地图范围限制
+        TileGrid tileGrid;   // 自定义瓦片网格（可选）
+        QString projectionCode; // 数据源投影（默认 EPSG:3857）
+    };
+    /** 设置参与渲染的瓦片图层栈（按 zIndex 稳定排序合成，后面的覆盖前面的）。 */
+    void setTileLayers(const QVector<TileLayerConfig>& layers);
+    const QVector<TileLayerConfig>& tileLayers() const { return tileLayers_; }
+    /** 兼容旧接口：单底图源（等价于仅含一个瓦片图层的栈）。 */
+    void setBaseMapSource(source::XYZTileSource* source);
     void setTerrainSource(std::shared_ptr<source::TerrainSource> terrain)
     {
         // MapWidget calls this every frame; only bump epoch when the source actually changes.
@@ -72,6 +92,8 @@ public:
 
     /** Replace or insert the cached GPU texture for a tile (must be called with GL context current). */
     void updateTileTexture(const TileCoord& coord, const QImage& image);
+    /** 按图层 id 更新瓦片纹理（多瓦片图层栈使用）。 */
+    void updateTileTexture(const QString& layerId, const TileCoord& coord, const QImage& image);
     /** Remove all cached base map tile textures (must be called with GL context current). */
     void clearTileTextures();
 
@@ -100,6 +122,9 @@ public:
     int cachedVectorGlMeshCount() const { return vectorGl_.cachedMeshCount(); }
     /** 清空 GPU 贴地矢量网格/纹理缓存（需在 GL 上下文当前时调用）。 */
     void clearVectorGlCaches() { vectorGl_.clearCaches(); }
+    /** 3D Tiles renderer (layers, picking, GPU cache). */
+    Tile3DRenderer& tile3DRenderer() { return tile3d_; }
+    const Tile3DRenderer& tile3DRenderer() const { return tile3d_; }
 
     /** 每帧地形网格构建时间预算（毫秒，<=0 不限制）；用于避免缩放时集中重建卡顿。 */
     void setTerrainMeshBuildBudgetMs(double ms) { terrainMeshBuildBudgetMs_ = ms; }
@@ -149,6 +174,12 @@ public:
     QString hoveredCelestialId() const { return hoveredCelestialId_; }
     QString pickCelestialObject(double sx, double sy, const QSize& viewport,
                                 QString* outName = nullptr, QString* outInfo = nullptr) const;
+
+    /** Last globe 3D camera projection/view-projection and a screen ray in globe scene coords. */
+    QMatrix4x4 globeRenderViewProjection() const { return globeCamera_.viewProjection; }
+    const GlobeCamera& globeCamera() const { return globeCamera_; }
+    bool screenToGlobeRay(double sx, double sy, const QSize& viewport,
+                          QVector3D& origin, QVector3D& direction) const;
 
     /** Ray-AABB pick against loaded model instances (local RTE space). */
     QString pickModel(const Ray& ray) const;
@@ -203,9 +234,13 @@ private:
     void drawSky(const MapCamera& camera, bool spaceBackdrop = false, double pitchDeg = 0.0);
     void drawStarField(const QMatrix4x4& vp);
     void drawTiles2D(const Map& map, const MapCamera& camera);
+    void drawTiles2DForLayer(const Map& map, const MapCamera& camera);
     void drawGlobe3D(const Map& map, const MapCamera& camera);
+    void drawGlobe3DForLayer(const Map& map, const MapCamera& camera);
     void drawTerrain3D(const Map& map, const MapCamera& camera);
+    QString textureKeyFor(const TileCoord& coord, const QString& layerKey) const;
     void drawModels(const Map& map, const MapCamera& camera);
+    void drawGpuPointLayers(const Map& map, const MapCamera& camera);
     void initCelestialCatalog();
     GpuMesh buildGlobeTileMesh(const TileCoord& coord, int segments, bool applyTerrain = true) const;
     GpuMesh buildPolarCapMesh(bool north, int lonSegs) const;
@@ -229,6 +264,9 @@ private:
     GLuint progAtmo_ = 0;
     GLuint progStars_ = 0;
     GLuint progModel_ = 0;
+    GLuint progGpuPoints_ = 0;
+    GLuint gpuPointVao_ = 0;
+    GLuint gpuPointVbo_ = 0;
 
     GLuint quadVao_ = 0;
     GLuint quadVbo_ = 0;
@@ -251,7 +289,12 @@ private:
     QVector3D lastGlobeEye_;
     bool hasLastGlobeVP_ = false;
 
-    source::XYZTileSource* baseMap_ = nullptr;
+    QVector<TileLayerConfig> tileLayers_;
+    source::TileSource* activeSource_ = nullptr;
+    QString activeLayerKey_;
+    double activeLayerOpacity_ = 1.0;
+    TileGrid activeLayerGrid_;
+    QString activeLayerProjection_;
     std::shared_ptr<source::TerrainSource> terrain_;
     uint64_t terrainSourceEpoch_ = 1;
     double verticalExaggeration_ = 1.5;
@@ -271,6 +314,11 @@ private:
     QHash<QString, GpuTexture> textureCache_;
     QHash<QString, GpuTexture> terrainOverlayCache_;
     VectorGlRenderer vectorGl_;
+    Tile3DRenderer tile3d_;
+    GlobeCamera globeCamera_;
+    QMatrix4x4 lastGlobeRenderVP_;
+    Vec3d lastGlobeEyeScene_;
+    double lastGlobeAltitude_ = 0.0;
     double terrainMeshBuildBudgetMs_ = 4.0;
     QHash<QString, CachedMesh> terrainMeshCache_;
     QHash<QString, CachedMesh> terrain2DMeshCache_;

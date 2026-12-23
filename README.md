@@ -42,6 +42,9 @@ ctest --test-dir build-qt5 --output-on-failure
 | `demo-maplite-qt` | 交互式桌面 Demo：2D/3D、底图、投影、地形、模型、图层列表、显示倍率 |
 | `test_functional_verification` | 离屏端到端功能验收（资产 / 离线瓦片 / MBTiles / MapWidget 工作流 / 重投影） |
 | `test_hidpi_display` | HiDPI 验证（程序化/矢量瓦片分辨率、@2x 缓存隔离、显示倍率与屏幕空间标签） |
+| `test_3dtiles` | 3D Tiles 解析/遍历/本地与在线服务验证（`MLQT_TEST_ONLINE=1` 启用在线用例） |
+| `manual_3dtiles_render` | 3D Tiles 手动渲染/截图验证工具（支持本地与在线服务、2D 倾斜/3D 球面） |
+| `benchmark_3dtiles` | 3D Tiles 性能基准（在线/本地加载耗时、渲染帧耗时/FPS、瓦片树遍历耗时） |
 | Steps 1–9 单元测试 | 各模块配套 QtTest，经 CTest 汇总 |
 
 ### HiDPI / Retina 显示
@@ -51,6 +54,21 @@ ctest --test-dir build-qt5 --output-on-failure
 - 栅格底图按显示倍率的 `log2` 层级请求更低层级瓦片并放大，使底图注记更大；纹理开启 Mipmap 与各向异性过滤。
 - “清晰文字”开启后，MVT 文字从位图剥离，改由 `QPainter` 在屏幕空间绘制（带避让与白色光晕，3D 模式同样可见）。
 - 矢量瓦片磁盘缓存保存原始 PBF，切换像素比时按新倍率重新光栅化。
+
+### 3D Tiles（3D Tiles 1.0/1.1 常用子集）
+
+- 支持 `tileset.json`（显式树、`box`/`sphere`/`region` 包围体、tile `transform`、`refine` ADD/REPLACE、外部 tileset）以及 `b3dm` / `i3dm` / `pnts` / `cmpt` / GLB/glTF 内容；
+- 支持本地 `tileset.json` 与在线 HTTP(S) 服务（可配置 token/headers/磁盘缓存/失败退避重试），内置轻量 GLB/glTF 解析器（baseColor、纹理、alphaMode、doubleSided、顶点色、节点变换），不要求 Assimp；
+- 基于几何误差的屏幕空间误差（SSE）LOD 遍历、父瓦片占位、视锥裁剪、异步解析与每帧上传预算、GPU/CPU 缓存 LRU 淘汰；
+- **局部 ENU 模式**（2D 倾斜视图，EPSG:3857，复用现有 `MapCamera` RTE 与地形深度）与 **球面 3D 模式**（WGS84 椭球地球 + `GlobeCamera`，ECEF/a 场景坐标），切换 2D/3D 时自动切换放置模式；
+- 支持图层显隐/透明度、3D 拾取（`tiles3DClicked`）与 3D 模式下光标/点击经纬度修正；
+- 免费在线示例服务（无需 token）：
+  `https://sandcastle.cesium.com/SampleData/Cesium3DTiles/Tilesets/Tileset/tileset.json`；
+- 本地演示数据：`assets/tiles3d/demo/tileset.json`（带纹理的建筑盒体）；
+- Demo 工具栏“加载3D Tiles”（本地）与“在线3D Tiles”（加载上述 Cesium 示例并定位）；
+- 测试：`test_3dtiles`（Ecef/ENU、tileset/b3dm/i3dm/pnts/cmpt/GLB 解析、外部 tileset、SSE 遍历、本地加载；设置 `MLQT_TEST_ONLINE=1` 可运行在线服务用例）；
+- 手动渲染验证：`./build-qt6/manual_3dtiles_render <url或本地路径> <输出png> [3d]`；
+- 性能基准：`./build-qt6/benchmark_3dtiles [url或本地路径] [3d]`（输出加载耗时、平均帧耗时/FPS、遍历耗时、GPU 缓存占用）。
 
 ### 帧率显示
 
@@ -77,5 +95,6 @@ ctest --test-dir build-qt5 --output-on-failure
 | 8 | 3D 模型 / RayPicker | 完成 |
 | 9 | MapCamera / MapRenderer / MapWidget | 完成 |
 | 10 | Demo + Qt5/Qt6 双版本全量验证 | 完成 |
+| 11 | 3D Tiles（解析/异步加载/LOD/渲染/图层/拾取/在线服务） | 完成 |
 
 详细方案见 `docs/TECHNICAL_DESIGN.md`。

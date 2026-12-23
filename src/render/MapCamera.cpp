@@ -22,11 +22,16 @@ void MapCamera::updateFromView(const View& view, double centerElevationLocal)
     viewMatrix_.setToIdentity();
     projectionMatrix_.setToIdentity();
 
+    const QPointF cc = view.contentCenter(static_cast<int>(w), static_cast<int>(h));
+    const double cx = cc.x();
+    const double cy = cc.y();
+
     if (view.pitch() < 1e-3) {
         isOrtho_ = true;
-        const double halfW = 0.5 * w * res;
-        const double halfH = 0.5 * h * res;
-        projectionMatrix_.ortho(-halfW, halfW, -halfH, halfH, -1e7, 1e7);
+        // 内边距：视图中心对齐内容区域中心（而非满视口中心）。
+        projectionMatrix_.ortho(static_cast<float>(-cx * res), static_cast<float>((w - cx) * res),
+                                static_cast<float>(-(h - cy) * res), static_cast<float>(cy * res),
+                                -1e7f, 1e7f);
         viewMatrix_.rotate(static_cast<float>(-view.rotation() * 180.0 / proj::kPi), 0, 0, 1);
     } else {
         isOrtho_ = false;
@@ -48,6 +53,13 @@ void MapCamera::updateFromView(const View& view, double centerElevationLocal)
                             static_cast<float>(-distance_ * sp * cb),
                             static_cast<float>(centerElevationLocal + distance_ * cp));
         viewMatrix_.lookAt(eye, target, QVector3D(0, 0, 1));
+        // 内边距：在投影空间中平移主点，使视图中心落到内容区域中心。
+        const float ndcShiftX = static_cast<float>((cx - w * 0.5) / (w * 0.5));
+        const float ndcShiftY = static_cast<float>(1.0 - (cy / h) * 2.0);
+        for (int col = 0; col < 4; ++col) {
+            projectionMatrix_(0, col) += ndcShiftX * projectionMatrix_(3, col);
+            projectionMatrix_(1, col) += ndcShiftY * projectionMatrix_(3, col);
+        }
     }
 }
 

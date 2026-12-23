@@ -16,11 +16,23 @@ class Feature;
 
 namespace style {
 
-/** 填充样式：纯色或纹理图案（pattern 非空时优先使用纹理画刷）。 */
+/** 渐变填充色标。 */
+struct GradientStop {
+    double offset = 0.0;
+    QColor color;
+};
+
+/** 填充样式：纯色、纹理图案或线性/径向渐变（REQ-STYLE-02）。 */
 struct Fill {
     QColor color = QColor(0, 0, 255, 64);
     /** 可选的图案图片（纹理填充，类似 OpenLayers CanvasPattern）。 */
     QImage pattern;
+    /** 渐变停止点（非空时优先于 pattern/color）；坐标使用 objectBoundingMode 归一化 0..1。 */
+    QVector<GradientStop> gradientStops;
+    enum class GradientType { Linear = 0, Radial };
+    GradientType gradientType = GradientType::Linear;
+    QPointF gradientStart{0.0, 0.0};
+    QPointF gradientEnd{1.0, 1.0};
 };
 
 /** 描边样式：线宽、虚线（像素长度）、端点/连接样式。 */
@@ -98,6 +110,17 @@ struct IconStyle {
     QPointF displacement;
     /** 可选的逻辑尺寸覆盖（未设置时使用图片像素尺寸 / devicePixelRatio）。 */
     QSizeF imgSize;
+    // ---- 图标增强（REQ-STYLE-02）------------------------------------------
+    /** 归一化裁切区域（0..1，基于原图宽高；空矩形表示整图），用于精灵表/图标裁切。 */
+    QRectF crop;
+    /** 反色滤镜。 */
+    bool invert = false;
+    /** 灰度滤镜。 */
+    bool grayscale = false;
+    /** 亮度调整（-1..1，正值变亮）。 */
+    float brightness = 0.0f;
+    /** 对比度调整（-1..1，正值增强）。 */
+    float contrast = 0.0f;
 };
 
 /** 文字对齐方式（水平）。 */

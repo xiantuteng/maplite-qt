@@ -1,0 +1,23 @@
+{
+  "asset": {
+    "version": "1.0"
+  },
+  "geometricError": 0,
+  "root": {
+    "boundingVolume": {
+      "region": [
+        2.0314969268098237,
+        0.6965277432151491,
+        2.0315388147118716,
+        0.6965696311171968,
+        -10,
+        100
+      ]
+    },
+    "geometricError": 0,
+    "refine": "ADD",
+    "content": {
+      "uri": "tile.b3dm"
+    }
+  }
+}

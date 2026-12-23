@@ -200,7 +200,19 @@ maplite::proj::ProjectionRegistry  注册表 + 变换对 + 经 WGS84 中转
 - 变换：局部偏移 × HPR × 纬度米制校正（`/cosφ`）；Y-up → Z-up；
 - Blinn-Phong 光照；Ray-AABB 拾取；2D 锚点屏幕命中。
 
-### 3.9 统一渲染与 `MapWidget`（`maplite::render` / `maplite::qt`）
+### 3.9 3D Tiles（`maplite::source::Tiles3D` / `render::Tile3DRenderer`）
+
+- **坐标基础**：`core/Ecef.h` 提供 WGS84 椭球、ECEF↔大地坐标、ENU 基；`core/Mat4d.h` 提供列主序双精度 4×4 矩阵。所有瓦片变换在 CPU 双精度合成，GPU 只接收瓦片局部 `float` 顶点与相机相对矩阵（RTE）。
+- **解析**：`TilesetParser` 解析 `tileset.json`（box/sphere/region、transform、refine、1.1 `contents`、外部 tileset、节点索引）；`TileContentParser` 解析 `b3dm`/`i3dm`/`pnts`/`cmpt` 及原始 GLB/glTF；内置 `GltfLoader` 支持节点变换、POSITION/NORMAL/TEXCOORD_0/COLOR_0、baseColor 因子/纹理、alphaMode、doubleSided、`CESIUM_RTC`，对不支持的 `extensionsRequired` 明确报错。
+- **加载**：`Tile3DSource` 使用 `QNetworkAccessManager` + 自有 `QThreadPool` 异步解析、磁盘缓存（按 URL 哈希）、请求优先级队列、并发上限、失败指数退避重试、内存 LRU 预算；支持本地文件/目录与在线服务（token/headers 可配）。
+- **LOD**：`Tile3DTraversal` 按 `geometricError` 与包围体到相机距离计算 SSE，支持 `ADD`/`REPLACE`、父瓦片占位、视锥裁剪、最大可见瓦片/深度限制，输出渲染列表与请求优先级列表。
+- **渲染**：`Tile3DRenderer` 管理 GPU VAO/VBO/EBO/纹理缓存与每帧上传预算；网格/实例化/点云着色器支持纹理、alpha mask/blend、双面、顶点色、简化光照；不透明/透明分通道并按距离排序；`MapRenderer` 在 2D 倾斜路径调用 `draw2D`，在 3D 球面路径调用 `drawGlobe`。
+- **放置模式**：`LocalEnu` 将 ECEF 转为锚点 ENU 并按 `1/cos(lat)` 映射到现有 Web Mercator 局部场景；`Globe` 使用 WGS84 椭球地球（`ellipsoidPointFromLonLat`，半径 1 对应 ECEF/a）与 `GlobeCamera`，2D/3D 切换自动切换放置模式并失效场景包围体缓存。
+- **图层与 API**：`LayerType::Tile3D`、`Tile3DLayer`；`MapWidget::load3DTiles(urlOrPath, anchorLon, anchorLat)`、`clear3DTiles()`、`tile3DSource()`；信号 `tiles3DLoaded`、`tiles3DLoadFailed`、`tiles3DClicked`；支持 2D/3D 拾取与 3D 球面点击/光标经纬度修正。
+- **在线示例**：`https://sandcastle.cesium.com/SampleData/Cesium3DTiles/Tilesets/Tileset/tileset.json`（免费公开示例，无需 token）；本地演示 `assets/tiles3d/demo/tileset.json`。
+- **测试**：`test_3dtiles` 覆盖 Ecef/ENU、局部放置、tileset/b3dm/i3dm/pnts/cmpt/GLB、外部 tileset、遍历与本地/在线加载；`manual_3dtiles_render` 用于渲染截图验证。
+
+### 3.10 统一渲染与 `MapWidget`（`maplite::render` / `maplite::qt`）
 
 #### 大坐标防抖动（RTE）
 

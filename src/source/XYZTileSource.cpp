@@ -1,4 +1,5 @@
 #include "maplite/source/XYZTileSource.h"
+#include "maplite/core/TileGrid.h"
 #include "maplite/format/MvtFormat.h"
 #include "maplite/geom/Geometry.h"
 #include "maplite/source/TileCoord.h"
@@ -357,7 +358,7 @@ QImage renderMvtTileToImage(const format::MvtTile& tile, int tileSize, double la
 } // namespace
 
 XYZTileSource::XYZTileSource(QObject* parent)
-    : QObject(parent)
+    : TileSource(parent)
     , memoryCache_(256)
     , nam_(new QNetworkAccessManager(this))
 {
@@ -587,6 +588,13 @@ void XYZTileSource::setPreset(BaseMapPreset preset)
     emit sourceChanged();
 }
 
+void XYZTileSource::setTileGrid(const TileGrid& grid)
+{
+    customTileGrid_ = grid;
+    resetCacheForSourceChange();
+    emit sourceChanged();
+}
+
 void XYZTileSource::setPixelRatio(double ratio)
 {
     ratio = std::clamp(ratio, 1.0, 4.0);
@@ -675,8 +683,18 @@ bool XYZTileSource::isVectorTileSource() const
         || path.contains(QStringLiteral("/tiles/v4/"), Qt::CaseInsensitive);
 }
 
+void XYZTileSource::setTileUrlBuilder(std::function<QString(const maplite::TileCoord&)> builder)
+{
+    urlBuilder_ = std::move(builder);
+    resetCacheForSourceChange();
+    emit sourceChanged();
+}
+
 QString XYZTileSource::urlForCoord(const TileCoord& coord) const
 {
+    if (urlBuilder_) {
+        return urlBuilder_(coord);
+    }
     QString url = urlTemplate_;
     if (usesHiDpiTiles()) {
         if (preset_ == BaseMapPreset::CartoVoyager) {
@@ -712,6 +730,7 @@ void XYZTileSource::storeLabels(const TileCoord& coord, const format::MvtTile& t
 
 void XYZTileSource::resetCacheForSourceChange()
 {
+    notifyLoadsCleared();
     ++generation_;
     memoryCache_.clear();
     tileLabels_.clear();
@@ -1095,6 +1114,7 @@ void XYZTileSource::dispatchVectorDecode(const TileCoord& coord, const QString& 
                 if (!ok) {
                     self->noteTileFailure(key);
                     emit self->tileFailed(coord, QStringLiteral("mvt decode failed"));
+                    self->notifyLoadCompleted(key, coord);
                     self->drainPendingQueue();
                     return;
                 }
@@ -1112,6 +1132,7 @@ void XYZTileSource::dispatchVectorDecode(const TileCoord& coord, const QString& 
                 }
                 self->memoryCache_.insert(key, new QImage(image));
                 emit self->tileReady(coord, image);
+                self->notifyLoadCompleted(key, coord);
                 self->drainPendingQueue();
             },
             Qt::QueuedConnection);
@@ -1125,6 +1146,7 @@ void XYZTileSource::processNextDiskTile()
         const PendingRequest req = pendingDiskQueue_.takeFirst();
         pendingDiskKeys_.remove(req.key);
         if (memoryCache_.contains(req.key) || decoding_.contains(req.key)) {
+            notifyLoadDropped(req.key);
             continue;
         }
         if (isVectorTileSource() && screenSpaceLabelsEnabled_ && ensureCacheOpen()) {
@@ -1142,6 +1164,7 @@ void XYZTileSource::processNextDiskTile()
             failedRequests_.remove(req.key);
             memoryCache_.insert(req.key, new QImage(disk));
             emit tileReady(req.coord, disk);
+            notifyLoadCompleted(req.key, req.coord);
             // Yield back to the event loop so each loaded tile paints individually.
             if (!pendingDiskQueue_.isEmpty()) {
                 scheduleDiskLoad();
@@ -1155,6 +1178,8 @@ void XYZTileSource::processNextDiskTile()
             pendingKeys_.insert(req.key);
             reprioritizePending();
             drainPendingQueue();
+        } else {
+            notifyLoadDropped(req.key);
         }
     }
 }
@@ -1215,6 +1240,7 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
         constexpr int kMaxPendingDiskQueue = 160;
         pendingDiskQueue_.append(PendingRequest{coord, key, effectivePriority});
         pendingDiskKeys_.insert(key);
+        notifyLoadQueued(key, coord);
         std::sort(pendingDiskQueue_.begin(), pendingDiskQueue_.end(),
                   [](const PendingRequest& a, const PendingRequest& b) {
                       return a.priority < b.priority;
@@ -1222,6 +1248,7 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
         while (pendingDiskQueue_.size() > kMaxPendingDiskQueue) {
             const PendingRequest dropped = pendingDiskQueue_.takeLast();
             pendingDiskKeys_.remove(dropped.key);
+            notifyLoadDropped(dropped.key);
         }
         scheduleDiskLoad();
         return;
@@ -1229,11 +1256,45 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
 
     pendingQueue_.append(PendingRequest{coord, key, effectivePriority});
     pendingKeys_.insert(key);
+    notifyLoadQueued(key, coord);
     std::sort(pendingQueue_.begin(), pendingQueue_.end(),
               [](const PendingRequest& a, const PendingRequest& b) {
                   return a.priority < b.priority;
               });
     drainPendingQueue();
+}
+
+void XYZTileSource::preloadExtent(const Extent& extent, int minZoom, int maxZoom, double priority)
+{
+    if (!extent.isValid() || maxZoom < minZoom || minZoom < 0) {
+        return;
+    }
+    const TileGrid grid = TileGrid::createForProjection(projectionCode_, std::max(0, maxZoom), 256);
+    const int lo = std::clamp(minZoom, 0, grid.maxZoom());
+    const int hi = std::clamp(maxZoom, lo, grid.maxZoom());
+    for (int z = lo; z <= hi; ++z) {
+        int minX = 0, maxX = -1, minY = 0, maxY = -1;
+        grid.tileRangeForExtent(extent, z, minX, maxX, minY, maxY);
+        for (int y = minY; y <= maxY; ++y) {
+            for (int x = minX; x <= maxX; ++x) {
+                requestTile(TileCoord{z, x, y}, priority);
+            }
+        }
+    }
+}
+
+void XYZTileSource::cancelPendingLoads()
+{
+    // 使在途网络响应与后台解码结果失效；已缓存数据保留。
+    ++generation_;
+    pendingQueue_.clear();
+    pendingKeys_.clear();
+    pendingDiskQueue_.clear();
+    pendingDiskKeys_.clear();
+    inflight_.clear();
+    decoding_.clear();
+    diskTimerScheduled_ = false;
+    notifyLoadsCleared();
 }
 
 void XYZTileSource::drainPendingQueue()
@@ -1243,10 +1304,14 @@ void XYZTileSource::drainPendingQueue()
         while (pendingQueue_.size() > kMaxPendingQueue) {
             const PendingRequest dropped = pendingQueue_.takeLast();
             pendingKeys_.remove(dropped.key);
+            notifyLoadDropped(dropped.key);
         }
     }
     while (inflight_.size() < maxConcurrent_ && !pendingQueue_.isEmpty()) {
         if (offlineMode_ || urlTemplate_.isEmpty()) {
+            for (const PendingRequest& dropped : pendingQueue_) {
+                notifyLoadDropped(dropped.key);
+            }
             pendingQueue_.clear();
             pendingKeys_.clear();
             return;
@@ -1254,6 +1319,7 @@ void XYZTileSource::drainPendingQueue()
         const PendingRequest next = pendingQueue_.takeFirst();
         pendingKeys_.remove(next.key);
         if (memoryCache_.contains(next.key) || inflight_.contains(next.key)) {
+            notifyLoadDropped(next.key);
             continue;
         }
         fetchNetwork(next.coord);
@@ -1264,17 +1330,52 @@ void XYZTileSource::fetchNetwork(const TileCoord& coord)
 {
     const QString key = cacheKey(coord);
     const QString url = urlForCoord(coord);
+    inflight_.insert(key, coord);
+
+    if (hasCustomTileLoadFunction()) {
+        QPointer<XYZTileSource> self(this);
+        const uint64_t gen = generation_;
+        auto once = std::make_shared<bool>(false);
+        TileLoadFunction loader = tileLoadFunction();
+        loader(coord, url,
+               [self, coord, key, gen, once](const QByteArray& data, const QString& error) {
+                   if (*once) {
+                       return;
+                   }
+                   *once = true;
+                   if (!self) {
+                       return;
+                   }
+                   QMetaObject::invokeMethod(
+                       self.data(),
+                       [self, coord, key, gen, data, error]() {
+                           if (!self || self->generation_ != gen) {
+                               return;
+                           }
+                           if (!self->inflight_.contains(key)) {
+                               return;
+                           }
+                           self->inflight_.take(key);
+                           self->completeTileLoad(coord, key, data, error);
+                       },
+                       Qt::QueuedConnection);
+               });
+        return;
+    }
+
     QNetworkRequest req{QUrl(url)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("MapLiteQt/0.1"));
+    for (const auto& header : requestHeaders()) {
+        req.setRawHeader(header.first, header.second);
+    }
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                      QNetworkRequest::NoLessSafeRedirectPolicy);
 #if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
-    req.setTransferTimeout(15000);
+    req.setTransferTimeout(requestTimeoutMs());
 #endif
     QNetworkReply* reply = nam_->get(req);
     reply->setProperty("tileKey", key);
     reply->setProperty("tileGen", QVariant::fromValue<qulonglong>(generation_));
-    inflight_.insert(key, coord);
     connect(reply, &QNetworkReply::finished, this, &XYZTileSource::onNetworkFinished);
 }
 
@@ -1292,17 +1393,28 @@ void XYZTileSource::onNetworkFinished()
     }
 
     const QString key = reply->property("tileKey").toString();
+    if (!inflight_.contains(key)) {
+        return;
+    }
     const TileCoord coord = inflight_.take(key);
+    const QString networkError =
+        reply->error() == QNetworkReply::NoError ? QString() : reply->errorString();
+    completeTileLoad(coord, key, networkError.isEmpty() ? reply->readAll() : QByteArray(),
+                     networkError);
+}
 
-    if (reply->error() != QNetworkReply::NoError) {
+void XYZTileSource::completeTileLoad(const TileCoord& coord, const QString& key,
+                                     const QByteArray& rawData, const QString& networkError)
+{
+    if (!networkError.isEmpty()) {
         // 临时性失败（超时 / 限流 / 网络抖动）按退避重试，而不是永久拉黑该瓦片。
         noteTileFailure(key);
-        emit tileFailed(coord, reply->errorString());
+        emit tileFailed(coord, networkError);
+        notifyLoadCompleted(key, coord);
         drainPendingQueue();
         return;
     }
 
-    const QByteArray rawData = reply->readAll();
     const bool isVectorTile = isVectorTileSource();
 
     QImage image;
@@ -1317,6 +1429,7 @@ void XYZTileSource::onNetworkFinished()
         if (tile.layers.isEmpty()) {
             noteTileFailure(key);
             emit tileFailed(coord, QStringLiteral("mvt decode failed"));
+            notifyLoadCompleted(key, coord);
             drainPendingQueue();
             return;
         }
@@ -1328,9 +1441,10 @@ void XYZTileSource::onNetworkFinished()
         // 磁盘缓存保存原始 PBF，切换 DPR 时可重新光栅化。
         saveToDisk(coord, rawData);
     } else {
-        if (!image.loadFromData(rawData)) {
+        if (rawData.isEmpty() || !image.loadFromData(rawData)) {
             noteTileFailure(key);
             emit tileFailed(coord, QStringLiteral("decode failed"));
+            notifyLoadCompleted(key, coord);
             drainPendingQueue();
             return;
         }
@@ -1340,6 +1454,7 @@ void XYZTileSource::onNetworkFinished()
     failedRequests_.remove(key);
     memoryCache_.insert(key, new QImage(image));
     emit tileReady(coord, image);
+    notifyLoadCompleted(key, coord);
     drainPendingQueue();
 }
 

@@ -99,6 +99,13 @@ bool VectorSource::setFeatureStyles(const QString& id, const style::StyleList& s
     return true;
 }
 
+void VectorSource::notifyFeatureChanged(const QString& id)
+{
+    bumpRevision();
+    emit featureChanged(id);
+    emit changed();
+}
+
 bool VectorSource::clearFeatureStyle(const QString& id)
 {
     const auto feature = featureById(id);

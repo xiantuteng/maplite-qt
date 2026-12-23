@@ -1,5 +1,7 @@
 #include "maplite/render/MapRenderer.h"
+#include "maplite/layer/GpuPointLayer.h"
 
+#include "maplite/core/Ecef.h"
 #include "maplite/core/Projection.h"
 #include "maplite/core/TileGrid.h"
 #include "maplite/core/View.h"
@@ -280,6 +282,20 @@ QVector3D spherePointFromLonLat(double lonDeg, double latDeg, double radius = 1.
                      static_cast<float>(radius * std::sin(lat)));
 }
 
+QVector3D ellipsoidPointFromLonLat(double lonDeg, double latDeg, double heightMeters = 0.0)
+{
+    const proj::Vec3d e = proj::ecefFromGeodetic(lonDeg, latDeg, heightMeters);
+    const double invA = 1.0 / proj::kWgs84A;
+    return QVector3D(static_cast<float>(e.x * invA), static_cast<float>(e.y * invA),
+                     static_cast<float>(e.z * invA));
+}
+
+QVector3D geodeticUpVector(double lonDeg, double latDeg)
+{
+    const proj::Vec3d u = proj::geodeticUp(lonDeg, latDeg);
+    return QVector3D(static_cast<float>(u.x), static_cast<float>(u.y), static_cast<float>(u.z));
+}
+
 double mercatorYToLatDeg(double yMerc)
 {
     const double rad = yMerc / proj::kEarthRadius;
@@ -370,7 +386,43 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
         release();
         return false;
     }
+    {
+        static const char* kGpuPointVS =
+            "#version 330 core\n"
+            "layout(location=0) in vec3 aPos;\n"
+            "layout(location=1) in vec4 aColor;\n"
+            "layout(location=2) in float aSize;\n"
+            "uniform mat4 uVP;\n"
+            "out vec4 vColor;\n"
+            "void main(){ gl_Position = uVP * vec4(aPos, 1.0); gl_PointSize = aSize; vColor = aColor; }\n";
+        static const char* kGpuPointFS =
+            "#version 330 core\n"
+            "in vec4 vColor;\n"
+            "out vec4 fragColor;\n"
+            "void main(){ vec2 d = gl_PointCoord - vec2(0.5); if (dot(d,d) > 0.25) discard; fragColor = vColor; }\n";
+        if (!compileProgram(kGpuPointVS, kGpuPointFS, progGpuPoints_)) {
+            release();
+            return false;
+        }
+        gl_->glGenVertexArrays(1, &gpuPointVao_);
+        gl_->glGenBuffers(1, &gpuPointVbo_);
+        gl_->glBindVertexArray(gpuPointVao_);
+        gl_->glBindBuffer(GL_ARRAY_BUFFER, gpuPointVbo_);
+        gl_->glEnableVertexAttribArray(0);
+        gl_->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 8 * sizeof(float), nullptr);
+        gl_->glEnableVertexAttribArray(1);
+        gl_->glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                                   reinterpret_cast<void*>(3 * sizeof(float)));
+        gl_->glEnableVertexAttribArray(2);
+        gl_->glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 8 * sizeof(float),
+                                   reinterpret_cast<void*>(7 * sizeof(float)));
+        gl_->glBindVertexArray(0);
+    }
     if (!vectorGl_.initialize(gl_)) {
+        release();
+        return false;
+    }
+    if (!tile3d_.initialize(gl_)) {
         release();
         return false;
     }
@@ -424,6 +476,9 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
 
 void MapRenderer::release()
 {
+    if (tile3d_.isReady()) {
+        tile3d_.release();
+    }
     if (vectorGl_.isReady()) {
         vectorGl_.release();
     }
@@ -490,6 +545,9 @@ void MapRenderer::release()
     delProg(progAtmo_);
     delProg(progStars_);
     delProg(progModel_);
+    delProg(progGpuPoints_);
+    if (gpuPointVbo_) { gl_->glDeleteBuffers(1, &gpuPointVbo_); gpuPointVbo_ = 0; }
+    if (gpuPointVao_) { gl_->glDeleteVertexArrays(1, &gpuPointVao_); gpuPointVao_ = 0; }
 
     auto delBuf = [&](GLuint& vao, GLuint& vbo) {
         if (vbo) {
@@ -519,7 +577,47 @@ void MapRenderer::destroyTexture(GpuTexture& tex)
     tex = {};
 }
 
+QString MapRenderer::textureKeyFor(const TileCoord& coord, const QString& layerKey) const
+{
+    if (layerKey.isEmpty()) {
+        return QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
+    }
+    return QStringLiteral("%1/%2/%3/%4").arg(layerKey).arg(coord.z).arg(coord.x).arg(coord.y);
+}
+
+void MapRenderer::setTileLayers(const QVector<TileLayerConfig>& layers)
+{
+    tileLayers_ = layers;
+    std::stable_sort(tileLayers_.begin(), tileLayers_.end(),
+                     [](const TileLayerConfig& a, const TileLayerConfig& b) {
+                         return a.zIndex < b.zIndex;
+                     });
+}
+
+void MapRenderer::setBaseMapSource(source::XYZTileSource* source)
+{
+    if (!source) {
+        tileLayers_.clear();
+        return;
+    }
+    TileLayerConfig cfg;
+    cfg.id = QString();
+    cfg.source = source;
+    cfg.opacity = 1.0;
+    cfg.minZoom = 0.0;
+    cfg.maxZoom = 22.0;
+    cfg.zIndex = 0;
+    tileLayers_ = {cfg};
+}
+
 void MapRenderer::updateTileTexture(const TileCoord& coord, const QImage& image)
+{
+    const QString layerId = tileLayers_.isEmpty() ? QString() : tileLayers_.first().id;
+    updateTileTexture(layerId, coord, image);
+}
+
+void MapRenderer::updateTileTexture(const QString& layerId, const TileCoord& coord,
+                                    const QImage& image)
 {
     if (!gl_ || image.isNull()) {
         return;
@@ -527,7 +625,7 @@ void MapRenderer::updateTileTexture(const TileCoord& coord, const QImage& image)
     if (!fadeTimer_.isValid()) {
         fadeTimer_.start();
     }
-    const QString key = QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
+    const QString key = textureKeyFor(coord, layerId);
     GpuTexture next = uploadTexture(image);
     next.isPlaceholder = false;
     next.lastUsed = ++useClock_;
@@ -588,10 +686,10 @@ void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, con
                                       const QSize& vp, const Coordinate& origin, double priority,
                                       const QString& dstProjection)
 {
-    if (!baseMap_ || !screenLabelsEnabled_) {
+    if (!activeSource_ || !screenLabelsEnabled_) {
         return;
     }
-    const QVector<source::TileLabel> labels = baseMap_->labelsForTile(tc);
+    const QVector<source::TileLabel> labels = activeSource_->labelsForTile(tc);
     if (labels.isEmpty()) {
         return;
     }
@@ -644,10 +742,10 @@ void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, con
 void MapRenderer::collectTileLabels3D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
                                       const QSize& vp, const QVector3D& eye, double priority)
 {
-    if (!baseMap_ || !screenLabelsEnabled_) {
+    if (!activeSource_ || !screenLabelsEnabled_) {
         return;
     }
-    const QVector<source::TileLabel> labels = baseMap_->labelsForTile(tc);
+    const QVector<source::TileLabel> labels = activeSource_->labelsForTile(tc);
     if (labels.isEmpty()) {
         return;
     }
@@ -659,7 +757,7 @@ void MapRenderer::collectTileLabels3D(const TileCoord& tc, const Extent& te, con
         const double wx = te.minX + u * spanX;
         const double wy = te.maxY - v * spanY;
         const Coordinate ll = proj::toLonLat(Coordinate(wx, wy));
-        const QVector3D normal = spherePointFromLonLat(ll.x, ll.y, 1.0);
+        const QVector3D normal = ellipsoidPointFromLonLat(ll.x, ll.y, 0.0);
         // 背面剔除：只保留朝向相机的半球上的注记。
         if (QVector3D::dotProduct(normal, eye - normal) <= 0.05f) {
             continue;
@@ -868,6 +966,29 @@ void MapRenderer::addModel(const source::ModelInstance& instance,
     models_.push_back(std::move(gpu));
 }
 
+bool MapRenderer::screenToGlobeRay(double sx, double sy, const QSize& viewport,
+                                   QVector3D& origin, QVector3D& direction) const
+{
+    if (globeCamera_.valid && globeCamera_.viewport == viewport) {
+        return globeCamera_.screenToRay(sx, sy, origin, direction);
+    }
+    if (!hasLastGlobeVP_ || viewport.width() <= 0 || viewport.height() <= 0) {
+        return false;
+    }
+    bool ok = false;
+    const QMatrix4x4 inv = lastGlobeRenderVP_.inverted(&ok);
+    if (!ok) {
+        return false;
+    }
+    const float ndcX = static_cast<float>((sx / viewport.width()) * 2.0 - 1.0);
+    const float ndcY = static_cast<float>(1.0 - (sy / viewport.height()) * 2.0);
+    const QVector3D nearP = inv.map(QVector3D(ndcX, ndcY, -1.f));
+    const QVector3D farP = inv.map(QVector3D(ndcX, ndcY, 1.f));
+    origin = nearP;
+    direction = (farP - nearP).normalized();
+    return direction.lengthSquared() > 1e-12f;
+}
+
 QString MapRenderer::pickModel(const Ray& ray) const
 {
     QString hitId;
@@ -981,7 +1102,7 @@ MapRenderer::GpuMesh MapRenderer::buildPolarCapMesh(bool north, int lonSegs) con
     }
     const double edgeLat = north ? 85.05112878 : -85.05112878;
     const double poleLat = north ? 90.0 : -90.0;
-    const QVector3D poleN = spherePointFromLonLat(0.0, poleLat, 1.0);
+    const QVector3D poleN = ellipsoidPointFromLonLat(0.0, poleLat, 0.0);
 
     QVector<float> verts;
     QVector<uint32_t> indices;
@@ -992,9 +1113,10 @@ MapRenderer::GpuMesh MapRenderer::buildPolarCapMesh(bool north, int lonSegs) con
           << 0.5f << (north ? 1.f : 0.f);
     for (int i = 0; i <= lonSegs; ++i) {
         const double lonDeg = -180.0 + 360.0 * static_cast<double>(i) / lonSegs;
-        const QVector3D p = spherePointFromLonLat(lonDeg, edgeLat, 1.0);
+        const QVector3D p = ellipsoidPointFromLonLat(lonDeg, edgeLat, 0.0);
+        const QVector3D n = geodeticUpVector(lonDeg, edgeLat);
         verts << p.x() << p.y() << p.z()
-              << p.x() << p.y() << p.z()
+              << n.x() << n.y() << n.z()
               << static_cast<float>(i) / lonSegs << (north ? 0.99f : 0.01f);
     }
     for (int i = 1; i <= lonSegs; ++i) {
@@ -1336,22 +1458,20 @@ MapRenderer::GpuMesh MapRenderer::buildGlobeTileMesh(const TileCoord& coord, int
             const double xMerc = te.minX + (te.maxX - te.minX) * tx;
             const double lonDeg = (xMerc / proj::kHalfWorld3857) * 180.0;
 
-            double radius = 1.0;
+            double elevMeters = 0.0;
             if (sampleTerrain) {
                 const int idxSample = iy * stride + ix;
                 if (gridValid[idxSample]) {
-                    const double disp = (static_cast<double>(gridElev[idxSample]) * verticalExaggeration_)
-                        / proj::kEarthRadius;
-                    radius += disp;
-                    if (std::abs(disp) > 1e-8) {
+                    elevMeters = static_cast<double>(gridElev[idxSample]) * verticalExaggeration_;
+                    if (std::abs(elevMeters) > 1e-4) {
                         anyElevation = true;
                     }
                 }
             }
-            const QVector3D rNormal = spherePointFromLonLat(lonDeg, latDeg, 1.0);
+            const QVector3D rNormal = geodeticUpVector(lonDeg, latDeg);
             const int idx = iy * stride + ix;
             radialNormals[idx] = rNormal;
-            positions[idx] = rNormal * static_cast<float>(radius);
+            positions[idx] = ellipsoidPointFromLonLat(lonDeg, latDeg, elevMeters);
         }
     }
 
@@ -1422,6 +1542,34 @@ MapRenderer::GpuMesh MapRenderer::buildGlobeTileMesh(const TileCoord& coord, int
 void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
 {
     activeTileFades_ = false;
+    const TileLayerConfig* chosen = nullptr;
+    for (const TileLayerConfig& cfg : tileLayers_) {
+        if (!cfg.source || cfg.opacity <= 0.0 || cfg.minZoom > cfg.maxZoom) {
+            continue;
+        }
+        const double layerZoom = map.view() ? map.view()->zoom() : 0.0;
+        if (layerZoom < cfg.minZoom || layerZoom > cfg.maxZoom) {
+            continue;
+        }
+        chosen = &cfg;
+    }
+    if (chosen) {
+        activeSource_ = chosen->source;
+        activeLayerKey_ = chosen->id;
+        activeLayerOpacity_ = std::clamp(chosen->opacity, 0.0, 1.0);
+    } else {
+        activeSource_ = nullptr;
+        activeLayerKey_.clear();
+        activeLayerOpacity_ = 1.0;
+    }
+    drawGlobe3DForLayer(map, camera);
+    activeSource_ = nullptr;
+    activeLayerKey_.clear();
+    activeLayerOpacity_ = 1.0;
+}
+
+void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
+{
     if (!fadeTimer_.isValid()) {
         fadeTimer_.start();
     }
@@ -1430,57 +1578,25 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
     const View* view = map.view();
     const Coordinate ll = proj::transform(view->center(), view->projectionCode(),
                                           QStringLiteral("EPSG:4326"));
-    const double lonRad = ll.x * proj::kPi / 180.0;
-    const QVector3D surface = spherePointFromLonLat(ll.x, ll.y, 1.0);
-    const QVector3D up = surface.normalized();
-    const QVector3D east = QVector3D(static_cast<float>(-std::sin(lonRad)),
-                                     static_cast<float>(std::cos(lonRad)), 0.f).normalized();
-    const QVector3D north = QVector3D::crossProduct(up, east).normalized();
-
-    const double pitchRad = std::clamp(view->pitch(), 0.0, 75.0) * proj::kPi / 180.0;
-    const double bearing = view->rotation();
-
-    // Compute exact altitude from Web Mercator resolution so 3D tile scale matches 2D 1:1 at every zoom level.
-    const QSize vp = camera.viewportSize();
-    const double vpH = std::max(1, vp.height());
-    const double cosLat = std::max(0.15, std::cos(ll.y * proj::kPi / 180.0));
-    const double resMeters = (proj::kInitialResolution3857 * cosLat) / std::pow(2.0, view->zoom());
-    const double distMeters = (vpH * resMeters) / (2.0 * std::tan(22.5 * proj::kPi / 180.0));
-    const double altitude = std::clamp(distMeters / proj::kEarthRadius, 1e-6, 3.8);
-
-    const QVector3D horizDir =
-        (-north * static_cast<float>(std::cos(bearing))
-         + east * static_cast<float>(std::sin(bearing))).normalized();
-    const QVector3D eye = surface
-        + up * static_cast<float>(altitude * std::cos(pitchRad))
-        + horizDir * static_cast<float>(altitude * std::sin(pitchRad));
-
-    QVector3D camUp = (north * static_cast<float>(std::cos(pitchRad * 0.85))
-                       + up * static_cast<float>(std::sin(pitchRad * 0.85))).normalized();
-    if (std::abs(QVector3D::dotProduct((surface - eye).normalized(), camUp)) > 0.98f) {
-        camUp = north;
-    }
-
-    const float aspect = static_cast<float>(std::max(1, vp.width()))
-        / static_cast<float>(std::max(1, vp.height()));
-    const float nearPlane = std::max(1e-6f, static_cast<float>(altitude * 0.12));
-    // Tighten far plane for globe depth precision; starfield draws with depth test disabled.
-    const float starFarPlane = 40.0f;
-    const float globeFarPlane = static_cast<float>(altitude + 2.5);
-    QMatrix4x4 starProjMat;
-    starProjMat.perspective(45.0f, aspect, nearPlane, starFarPlane);
-    QMatrix4x4 projMat;
-    projMat.perspective(45.0f, aspect, nearPlane, globeFarPlane);
-
-    // Blend look-at target toward Earth center (0,0,0) when zoomed out so the globe stays dead-center.
-    const float centerBlend = static_cast<float>(std::clamp((altitude - 0.35) / 0.9, 0.0, 1.0));
-    const QVector3D target = surface * (1.f - centerBlend);
-    QMatrix4x4 viewMat;
-    viewMat.lookAt(eye, target, camUp);
-    const QMatrix4x4 starMvp = starProjMat * viewMat;
-    const QMatrix4x4 mvp = projMat * viewMat;
+    globeCamera_.updateFromView(*view, camera.viewportSize());
+    const QVector3D surface = globeCamera_.surface;
+    const QVector3D up = globeCamera_.up;
+    const QVector3D east = globeCamera_.east;
+    const QVector3D north = globeCamera_.north;
+    const QVector3D eye = globeCamera_.eye;
+    const QVector3D camUp = globeCamera_.camUp;
+    const QSize vp = globeCamera_.viewport;
+    const double altitude = globeCamera_.altitude;
+    const QMatrix4x4 starProjMat = globeCamera_.starProjection;
+    const QMatrix4x4 projMat = globeCamera_.projectionMatrix;
+    const QMatrix4x4 viewMat = globeCamera_.viewMatrix;
+    const QMatrix4x4 starMvp = globeCamera_.starViewProjection;
+    const QMatrix4x4 mvp = globeCamera_.viewProjection;
     lastGlobeVP_ = starMvp;
     lastGlobeEye_ = eye;
+    lastGlobeRenderVP_ = mvp;
+    lastGlobeEyeScene_ = {eye.x(), eye.y(), eye.z()};
+    lastGlobeAltitude_ = altitude;
     hasLastGlobeVP_ = true;
 
     // 0. Deep-space starfield & real galaxy catalog behind the globe
@@ -1511,8 +1627,8 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
     const double centerTileX = (merc.x - grid.origin().x) / tileSpan;
     const double centerTileY = (grid.origin().y - merc.y) / tileSpan;
 
-    if (baseMap_) {
-        baseMap_->setFocusTile(z, centerTileX, centerTileY);
+    if (activeSource_) {
+        activeSource_->setFocusTile(z, centerTileX, centerTileY);
     }
 
     const bool hasTerrain = terrain_ && terrain_->isValid() && view->pitch() > 10.0;
@@ -1585,7 +1701,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                              float u0, float v0, float uScale, float vScale,
                              float opacity) {
         gl_->glUniform4f(locUvRect, u0, v0, uScale, vScale);
-        gl_->glUniform1f(locOpacity, opacity);
+        gl_->glUniform1f(locOpacity, opacity * static_cast<float>(activeLayerOpacity_));
         gl_->glActiveTexture(GL_TEXTURE0);
         gl_->glBindTexture(GL_TEXTURE_2D, texId);
         gl_->glBindVertexArray(mesh.vao);
@@ -1600,8 +1716,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         bool drewAncestor = false;
         for (int up = 1; up <= tc.z; ++up) {
             const source::ParentTileFallback fb = source::parentFallback(tc, up);
-            const QString pKey =
-                QStringLiteral("%1/%2/%3").arg(fb.parent.z).arg(fb.parent.x).arg(fb.parent.y);
+            const QString pKey = textureKeyFor(fb.parent, activeLayerKey_);
             auto pit = textureCache_.find(pKey);
             if (pit != textureCache_.end() && !pit->isPlaceholder) {
                 pit->lastUsed = ++useClock_;
@@ -1629,8 +1744,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
             for (int dx = 0; dx < span; ++dx) {
                 for (int dy = 0; dy < span; ++dy) {
                     const TileCoord cc{cz, startX + dx, startY + dy};
-                    const QString cKey =
-                        QStringLiteral("%1/%2/%3").arg(cc.z).arg(cc.x).arg(cc.y);
+                    const QString cKey = textureKeyFor(cc, activeLayerKey_);
                     auto cit = textureCache_.find(cKey);
                     if (cit != textureCache_.end() && !cit->isPlaceholder) {
                         if (const GpuMesh* childMesh = getGlobeMesh(cc, childSegs, true)) {
@@ -1652,11 +1766,11 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
     // Draw full sphere at z <= 3; at higher zoom draw a solid global z=2 shell underneath
     // plus detailed patches around the camera center.
     auto ensureTileTexture = [&](const TileCoord& tc, double dist2) -> GpuTexture* {
-        const QString tKey = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
-        if (baseMap_) {
+        const QString tKey = textureKeyFor(tc, activeLayerKey_);
+        if (activeSource_) {
             auto it = textureCache_.find(tKey);
             if (it == textureCache_.end()) {
-                QImage img = baseMap_->getMemoryCachedTile(tc);
+                QImage img = activeSource_->getMemoryCachedTile(tc);
                 if (!img.isNull()) {
                     GpuTexture tex = uploadTexture(img);
                     tex.isPlaceholder = false;
@@ -1672,11 +1786,11 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                     tex.isPlaceholder = true;
                     tex.lastUsed = ++useClock_;
                     textureCache_.insert(tKey, tex);
-                    baseMap_->requestTile(tc, dist2);
+                    activeSource_->requestTile(tc, dist2);
                 }
             } else if (it->isPlaceholder) {
                 it->lastUsed = ++useClock_;
-                QImage img = baseMap_->getMemoryCachedTile(tc);
+                QImage img = activeSource_->getMemoryCachedTile(tc);
                 if (!img.isNull()) {
                     GpuTexture& cur = it.value();
                     GpuTexture next = uploadTexture(img);
@@ -1695,7 +1809,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
                         cur = next;
                     }
                 } else {
-                    baseMap_->requestTile(tc, dist2);
+                    activeSource_->requestTile(tc, dist2);
                 }
             } else {
                 it->lastUsed = ++useClock_;
@@ -1715,7 +1829,7 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
         if (!tex) {
             return;
         }
-        if (screenLabelsEnabled_ && baseMap_) {
+        if (screenLabelsEnabled_ && activeSource_) {
             collectTileLabels3D(tc, grid.tileExtent(tc), mvp, vp, eye, dist2);
         }
 
@@ -1851,7 +1965,48 @@ void MapRenderer::drawGlobe3D(const Map& map, const MapCamera& camera)
 void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
 {
     activeTileFades_ = false;
-    if (!baseMap_) {
+    if (tileLayers_.isEmpty()) {
+        return;
+    }
+    for (const TileLayerConfig& cfg : tileLayers_) {
+        if (!cfg.source || cfg.opacity <= 0.0 || cfg.minZoom > cfg.maxZoom) {
+            continue;
+        }
+        const double layerZoom = map.view() ? map.view()->zoom() : 0.0;
+        if (layerZoom < cfg.minZoom || layerZoom > cfg.maxZoom) {
+            continue;
+        }
+        activeSource_ = cfg.source;
+        activeLayerKey_ = cfg.id;
+        activeLayerOpacity_ = std::clamp(cfg.opacity, 0.0, 1.0);
+        activeLayerGrid_ = cfg.tileGrid;
+        activeLayerProjection_ = cfg.projectionCode;
+        const bool useScissor = gl_ && !cfg.viewportClip.isEmpty();
+        if (useScissor) {
+            GLint vp[4] = {0, 0, 1, 1};
+            gl_->glGetIntegerv(0x0BA2 /*GL_VIEWPORT*/, vp);
+            const int x = static_cast<int>(std::lround(cfg.viewportClip.x() * vp[2]));
+            const int y = static_cast<int>(std::lround((1.0 - cfg.viewportClip.bottom()) * vp[3]));
+            const int w = std::max(0, static_cast<int>(std::lround(cfg.viewportClip.width() * vp[2])));
+            const int h = std::max(0, static_cast<int>(std::lround(cfg.viewportClip.height() * vp[3])));
+            gl_->glEnable(0x0C11 /*GL_SCISSOR_TEST*/);
+            gl_->glScissor(x, y, w, h);
+        }
+        drawTiles2DForLayer(map, camera);
+        if (useScissor) {
+            gl_->glDisable(0x0C11 /*GL_SCISSOR_TEST*/);
+        }
+    }
+    activeSource_ = nullptr;
+    activeLayerKey_.clear();
+    activeLayerOpacity_ = 1.0;
+    activeLayerGrid_ = TileGrid();
+    activeLayerProjection_.clear();
+}
+
+void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
+{
+    if (!activeSource_) {
         return;
     }
     if (!fadeTimer_.isValid()) {
@@ -1860,15 +2015,16 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     const qint64 nowMs = fadeTimer_.elapsed();
     const View* view = map.view();
     const QString viewProj = view->projectionCode();
-    const QString mercProj = QStringLiteral("EPSG:3857");
+    const QString mercProj = activeLayerProjection_.trimmed().isEmpty()
+        ? QStringLiteral("EPSG:3857") : activeLayerProjection_.trimmed();
     const bool isReprojected = viewProj.compare(mercProj, Qt::CaseInsensitive) != 0;
     const proj::Projection viewProjInfo = proj::ProjectionRegistry::instance().get(viewProj);
     const bool isViewGeographic =
         viewProjInfo.units().compare(QStringLiteral("degrees"), Qt::CaseInsensitive) == 0;
 
-    // 栅格底图始终使用 EPSG:3857 瓦片金字塔进行请求与纹理缓存，
-    // 当视图处于其他投影时，在 GPU 绘制阶段将瓦片网格重投影到视图投影坐标。
-    const TileGrid grid = TileGrid::createForProjection(mercProj);
+    // 使用数据源自定义瓦片网格（如 512px/度制/自定义网格）；否则按投影默认网格。
+    const TileGrid grid = activeLayerGrid_.resolutions().isEmpty()
+        ? TileGrid::createForProjection(mercProj) : activeLayerGrid_;
     const QSize vp = camera.viewportSize();
     const double res = view->resolution();
     const double pitchDeg = view->pitch();
@@ -1927,8 +2083,9 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     Extent srcExt = viewExt;
     int z = 0;
     if (!isReprojected) {
-        z = std::max(0, visibleZoom(map)
-                            - static_cast<int>(std::lround(tileZoomBias_)));
+        const double desiredRes = res * std::pow(2.0, static_cast<double>(std::lround(tileZoomBias_)));
+        z = std::clamp(grid.zoomForResolution(desiredRes), grid.minZoom(),
+                       std::min(grid.maxZoom(), 22));
     } else {
         mercCenter = proj::transform(c, viewProj, mercProj);
         if (!mercCenter.isFinite()) {
@@ -1953,11 +2110,11 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             desiredMercRes = std::hypot(dx, dy);
         }
         if (!(desiredMercRes > 0.0) || !std::isfinite(desiredMercRes)) {
-            desiredMercRes = grid.resolution(std::clamp(visibleZoom(map), 0, 22));
+            desiredMercRes = grid.resolution(std::clamp(z, grid.minZoom(), grid.maxZoom()));
         }
-        z = std::clamp(grid.zoomForResolution(desiredMercRes)
-                           - static_cast<int>(std::lround(tileZoomBias_)),
-                       0, 22);
+        z = std::clamp(grid.zoomForResolution(
+                           desiredMercRes * std::pow(2.0, static_cast<double>(std::lround(tileZoomBias_)))),
+                       grid.minZoom(), std::min(grid.maxZoom(), 22));
 
         Extent clampedViewExt = viewExt;
         if (isViewGeographic) {
@@ -1994,7 +2151,16 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     // tiles are drawn directly in the view projection. Virtual tile X indices outside
     // [0, 2^z) are mapped back to canonical tiles for fetching/caching while being
     // drawn at their shifted world-copy extents.
-    const int tileCount = (z >= 0 && z < 30) ? (1 << z) : 0;
+    const double curGridRes = grid.resolution(z);
+    int tilesX = (z >= 0 && z < 30) ? (1 << z) : 0;
+    int tilesY = tilesX;
+    if (grid.tileSize() > 0 && curGridRes > 0.0 && grid.extent().isValid()) {
+        tilesX = std::max(1, static_cast<int>(std::llround(
+            grid.extent().width() / (static_cast<double>(grid.tileSize()) * curGridRes))));
+        tilesY = std::max(1, static_cast<int>(std::llround(
+            grid.extent().height() / (static_cast<double>(grid.tileSize()) * curGridRes))));
+    }
+    const int tileCount = tilesX;
     const bool wrapX = !isReprojected && tileCount > 0 && viewProjInfo.canWrapX();
 
     // Cap tile count symmetrically around the center tile (wider when rotated/tilted).
@@ -2011,13 +2177,14 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     maxY = std::min(maxY, centerYi + maxHalfSpan);
 
     if (tileCount > 0) {
-        const int maxIdx = tileCount - 1;
+        const int maxXIdx = tilesX - 1;
+        const int maxYIdx = std::max(0, tilesY - 1);
         if (!wrapX) {
-            minX = std::clamp(minX, 0, maxIdx);
-            maxX = std::clamp(maxX, 0, maxIdx);
+            minX = std::clamp(minX, 0, maxXIdx);
+            maxX = std::clamp(maxX, 0, maxXIdx);
         }
-        minY = std::clamp(minY, 0, maxIdx);
-        maxY = std::clamp(maxY, 0, maxIdx);
+        minY = std::clamp(minY, 0, maxYIdx);
+        maxY = std::clamp(maxY, 0, maxYIdx);
     }
 
     double focusTileX = centerTileX;
@@ -2027,7 +2194,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             focusTileX += static_cast<double>(tileCount);
         }
     }
-    baseMap_->setFocusTile(z, focusTileX, centerTileY);
+    activeSource_->setFocusTile(z, focusTileX, centerTileY);
 
     struct PrioritizedTile {
         TileCoord coord; // canonical tile coord for fetching / cache keys
@@ -2542,7 +2709,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
     auto drawQuad = [&](const Extent& te, GLuint texId,
                         float u0, float v0, float u1, float v1,
                         float opacity = 1.f) {
-        gl_->glUniform1f(locOpacity, opacity);
+        gl_->glUniform1f(locOpacity, opacity * static_cast<float>(activeLayerOpacity_));
         gl_->glActiveTexture(GL_TEXTURE0);
         gl_->glBindTexture(GL_TEXTURE_2D, texId);
         if (useTerrainRelief && currentTileCoord.z >= 0) {
@@ -2663,8 +2830,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         bool drewAncestor = false;
         for (int up = 1; up <= tc.z; ++up) {
             const source::ParentTileFallback fb = source::parentFallback(tc, up);
-            const QString pKey =
-                QStringLiteral("%1/%2/%3").arg(fb.parent.z).arg(fb.parent.x).arg(fb.parent.y);
+            const QString pKey = textureKeyFor(fb.parent, activeLayerKey_);
             auto pit = textureCache_.find(pKey);
             if (pit != textureCache_.end() && !pit->isPlaceholder) {
                 pit->lastUsed = ++useClock_;
@@ -2693,8 +2859,7 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
             for (int dx = 0; dx < span; ++dx) {
                 for (int dy = 0; dy < span; ++dy) {
                     const TileCoord cc{cz, startX + dx, startY + dy};
-                    const QString cKey =
-                        QStringLiteral("%1/%2/%3").arg(cc.z).arg(cc.x).arg(cc.y);
+                    const QString cKey = textureKeyFor(cc, activeLayerKey_);
                     auto cit = textureCache_.find(cKey);
                     if (cit != textureCache_.end() && !cit->isPlaceholder) {
                         cit->lastUsed = ++useClock_;
@@ -2730,10 +2895,10 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
         if (useTerrainRelief) {
             terrain_->prefetchTile(tc);
         }
-        const QString key = QStringLiteral("%1/%2/%3").arg(tc.z).arg(tc.x).arg(tc.y);
+        const QString key = textureKeyFor(tc, activeLayerKey_);
         auto texIt = textureCache_.find(key);
         if (texIt == textureCache_.end()) {
-            QImage img = baseMap_->getMemoryCachedTile(tc);
+            QImage img = activeSource_->getMemoryCachedTile(tc);
             if (!img.isNull()) {
                 GpuTexture tex = uploadTexture(img);
                 tex.isPlaceholder = false;
@@ -2749,11 +2914,11 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                 tex.isPlaceholder = true;
                 tex.lastUsed = ++useClock_;
                 texIt = textureCache_.insert(key, tex);
-                baseMap_->requestTile(tc, item.dist2);
+                activeSource_->requestTile(tc, item.dist2);
             }
         } else if (texIt->isPlaceholder) {
             texIt->lastUsed = ++useClock_;
-            QImage img = baseMap_->getMemoryCachedTile(tc);
+            QImage img = activeSource_->getMemoryCachedTile(tc);
             if (!img.isNull()) {
                 GpuTexture& cur = texIt.value();
                 GpuTexture next = uploadTexture(img);
@@ -2773,12 +2938,12 @@ void MapRenderer::drawTiles2D(const Map& map, const MapCamera& camera)
                 }
             } else {
                 // Re-prioritize still-loading tiles toward the current map center.
-                baseMap_->requestTile(tc, item.dist2);
+                activeSource_->requestTile(tc, item.dist2);
             }
         } else {
             texIt->lastUsed = ++useClock_;
         }
-        if (screenLabelsEnabled_ && baseMap_) {
+        if (screenLabelsEnabled_ && activeSource_) {
             collectTileLabels2D(tc, te, mvp, vp, c, item.dist2, viewProj);
         }
         GpuTexture& curTex = texIt.value();
@@ -2838,7 +3003,8 @@ void MapRenderer::drawTerrain3D(const Map& map, const MapCamera& camera)
     }
 
     // Base imagery draped when available; otherwise hypsometric.
-    if (baseMap_ && terrainMode_ == TerrainRenderMode::ImageryDrape) {
+    source::TileSource* firstTileSource = tileLayers_.isEmpty() ? nullptr : tileLayers_.first().source;
+    if (firstTileSource && terrainMode_ == TerrainRenderMode::ImageryDrape) {
         // Draw draped tile meshes.
     }
 
@@ -3014,6 +3180,54 @@ void MapRenderer::drawModels(const Map& map, const MapCamera& camera)
     }
 }
 
+void MapRenderer::drawGpuPointLayers(const Map& map, const MapCamera& camera)
+{
+    if (!gl_ || !progGpuPoints_ || !gpuPointVao_ || !gpuPointVbo_) return;
+    const double zoom = map.view() ? map.view()->zoom() : 0.0;
+    QVector<float> verts;
+    std::function<void(const std::shared_ptr<layer::BaseLayer>&, double)> walk =
+        [&](const std::shared_ptr<layer::BaseLayer>& l, double op) {
+            if (!l || !l->visible()) return;
+            const double opacity = op * std::clamp(l->opacity(), 0.0, 1.0);
+            if (l->layerType() == LayerType::LayerGroup) {
+                if (auto g = std::dynamic_pointer_cast<layer::LayerGroup>(l)) {
+                    for (const auto& c : g->layers()) walk(c, opacity);
+                }
+            } else if (auto* pl = dynamic_cast<layer::GpuPointLayer*>(l.get())) {
+                if (zoom < pl->minZoom() || zoom > pl->maxZoom() || opacity <= 0.0) return;
+                for (const GpuPoint& pt : pl->points()) {
+                    if (!pt.coord.isFinite()) continue;
+                    const QColor c = pl->effectiveColor(pt);
+                    verts.append(static_cast<float>(pt.coord.x - camera.origin().x));
+                    verts.append(static_cast<float>(pt.coord.y - camera.origin().y));
+                    verts.append(0.0f);
+                    verts.append(static_cast<float>(c.redF()));
+                    verts.append(static_cast<float>(c.greenF()));
+                    verts.append(static_cast<float>(c.blueF()));
+                    verts.append(static_cast<float>(c.alphaF() * opacity));
+                    verts.append(pl->effectiveSize(pt));
+                }
+            }
+        };
+    for (const auto& l : map.layers()) walk(l, 1.0);
+    if (verts.isEmpty()) return;
+    const int count = verts.size() / 8;
+    gl_->glDisable(GL_DEPTH_TEST);
+    gl_->glEnable(GL_BLEND);
+    gl_->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    gl_->glEnable(GL_PROGRAM_POINT_SIZE);
+    gl_->glUseProgram(progGpuPoints_);
+    gl_->glUniformMatrix4fv(gl_->glGetUniformLocation(progGpuPoints_, "uVP"), 1, GL_FALSE,
+                            camera.viewProjection().constData());
+    gl_->glBindVertexArray(gpuPointVao_);
+    gl_->glBindBuffer(GL_ARRAY_BUFFER, gpuPointVbo_);
+    gl_->glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(verts.size() * sizeof(float)),
+                      verts.constData(), GL_STREAM_DRAW);
+    gl_->glDrawArrays(GL_POINTS, 0, count);
+    gl_->glBindVertexArray(0);
+    gl_->glEnable(GL_DEPTH_TEST);
+}
+
 void MapRenderer::render(const Map& map, const MapCamera& camera)
 {
     if (!ready_ || !gl_) {
@@ -3033,9 +3247,14 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
 
     if (mode3d) {
         drawGlobe3D(map, camera);
+        tile3d_.drawGlobe(map, globeCamera_.viewProjection,
+                          {globeCamera_.eye.x(), globeCamera_.eye.y(), globeCamera_.eye.z()},
+                          globeCamera_.altitude, proj::kWgs84A);
     } else {
         drawTiles2D(map, camera);
+        tile3d_.draw2D(map, camera);
         vectorGl_.draw(map, camera);
+        drawGpuPointLayers(map, camera);
         drawModels(map, camera);
     }
     trimGpuCaches();

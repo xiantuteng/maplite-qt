@@ -10,18 +10,35 @@
 #include <QCache>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QImage>
+#include <QJsonObject>
+#include <QPainter>
+#include <QStringList>
 #include <QOpenGLWidget>
 #include <QOpenGLFunctions_3_3_Core>
 #include <QTimer>
+#include <QVector>
 #include <memory>
 
 namespace maplite {
+namespace geom { class Geometry; }
 namespace source {
 class OnlineTerrainSource;
 class VectorSource;
+class Tile3DSource;
+class TileSource;
 }
 namespace qt {
+
+class ControlHost;
+class ScaleLineWidget;
+class ZoomSliderWidget;
+class RotateControlWidget;
+class MousePositionWidget;
+class AttributionWidget;
+class LegendWidget;
+class OverviewMapWidget;
 
 class MapWidget : public QOpenGLWidget {
     Q_OBJECT
@@ -54,6 +71,146 @@ public:
     Map* map() const { return map_; }
     render::MapCamera* camera() { return &camera_; }
     render::MapRenderer* renderer() { return &renderer_; }
+    /** 按 Map 图层栈（含 LayerGroup 递归）编译出的瓦片图层渲染配置。 */
+    QVector<render::MapRenderer::TileLayerConfig> tileLayerConfigs() const;
+    /** 请求下一帧重绘（多次调用由 Qt 合并到一次 paintGL）。 */
+    void requestRender() { update(); }
+
+    // ---- 无障碍辅助（REQ-UI-05）------------------------------------------
+    /** 可在状态栏/屏幕阅读器播报的地图摘要（视图、图层数、要素数）。 */
+    QString accessibleSummary() const;
+    /** 键盘平移/缩放交互开关（等价于 setKeyboardPanZoomEnabled）。 */
+    void setKeyboardNavigationEnabled(bool enabled) { setKeyboardPanZoomEnabled(enabled); }
+
+    // ---- Canvas / 数据瓦片 / 自定义图层 / 网格调试（REQ-LAYER-03）--------
+    using CanvasTileFunction = std::function<QImage(const TileCoord&, int pixelSize)>;
+    QString addCanvasTileLayer(const QString& layerId, CanvasTileFunction fn,
+                               double opacity = 1.0, int zIndex = 2);
+    using CustomLayerRenderer = std::function<void(QPainter&, const QSize&, const render::MapCamera&)>;
+    bool setCustomLayerRenderer(const QString& id, CustomLayerRenderer renderer);
+    bool removeCustomLayerRenderer(const QString& id);
+    void setTileGridDebugEnabled(bool enabled);
+    bool tileGridDebugEnabled() const { return gridDebugEnabled_; }
+
+    // ---- 图层裁剪 / 卷帘 / 放大镜（REQ-LAYER-02）--------------------------
+    bool setLayerViewportClip(const QString& layerId, const QRectF& normalizedClip);
+    /** 卷帘：layerId 仅显示在分隔线左侧（vertical）或上方（horizontal）的比例 fraction∈[0,1]。 */
+    bool setLayerSwipe(const QString& layerId, double fraction,
+                       Qt::Orientation orientation = Qt::Vertical);
+    bool setLayerClipGeometry(const QString& layerId, std::shared_ptr<geom::Geometry> clip);
+    bool setLayerExtentLimit(const QString& layerId, const Extent& extent);
+    bool clearLayerClipping(const QString& layerId);
+    bool setMagnifierEnabled(bool enabled);
+    bool magnifierEnabled() const { return magnifierEnabled_; }
+    void setMagnifierCenter(const QPointF& pixel);
+    QPointF magnifierCenter() const { return magnifierCenter_; }
+    void setMagnifierOptions(double radiusPx, double zoomFactor);
+    QWidget* magnifierWidget() const { return magnifierWidget_; }
+    void refreshMagnifier();
+
+    // ---- 单幅/整幅影像图层（REQ-RAS-01）----------------------------------
+    /** 添加已配准影像图层（来源投影 sourceProjection，范围 extent），返回图层 id。 */
+    QString addImageLayer(const QImage& image, const Extent& extent,
+                          const QString& sourceProjection = QStringLiteral("EPSG:3857"),
+                          double opacity = 1.0, const QString& layerId = QString());
+    /** 从文件加载整幅影像并添加到地图。 */
+    QString addImageFileLayer(const QString& path, const Extent& extent,
+                              const QString& sourceProjection = QStringLiteral("EPSG:3857"),
+                              double opacity = 1.0, const QString& layerId = QString());
+    /** 添加 WMS 瓦片图层（REQ-SRC-02；参数同 TileWMSSource，例如 LAYERS/STYLES/VERSION/TIME）。 */
+    QString addWmsLayer(const QString& url, const QVariantMap& params, double opacity = 1.0,
+                        const QString& layerId = QString());
+
+    // ---- Overlay 浮层宿主（REQ-UI-03）------------------------------------
+    /** 将 QWidget 作为地图 Overlay 挂载到地理坐标（MapWidget 接管所有权）。 */
+    bool addOverlayWidget(const QString& id, QWidget* widget, const Coordinate& position,
+                          maplite::OverlayPositioning positioning =
+                              maplite::OverlayPositioning::TopLeft,
+                          const QPointF& offset = QPointF(0.0, 0.0));
+    bool setOverlayPosition(const QString& id, const Coordinate& position);
+    bool setOverlayOffset(const QString& id, const QPointF& offset);
+    bool setOverlayPositioning(const QString& id, maplite::OverlayPositioning positioning);
+    bool removeOverlayWidget(const QString& id);
+    void hideOverlay(const QString& id);
+    QWidget* overlayWidget(const QString& id) const;
+    QStringList overlayWidgetIds() const;
+    /** 便捷弹窗：挂载内容控件并自动关闭旧同名弹窗。 */
+    QWidget* showOverlayPopup(const QString& id, QWidget* content, const Coordinate& position,
+                              maplite::OverlayPositioning positioning =
+                                  maplite::OverlayPositioning::BottomCenter,
+                              const QPointF& offset = QPointF(0.0, -12.0));
+    /** 便捷悬停气泡提示（超时自动隐藏）。 */
+    QWidget* showOverlayTooltip(const QString& id, const QString& text,
+                                const Coordinate& position, int timeoutMs = 3000);
+
+    // ---- 导出（REQ-EXP-01）-----------------------------------------------
+    /** 离屏渲染当前地图为图片（含底图、矢量、地形/模型[GL 可用时]；可选控件）。 */
+    QImage renderToImage(const QSize& logicalSize = QSize(), double pixelRatio = 1.0,
+                         bool includeControls = false);
+    bool exportImage(const QString& path, const QSize& logicalSize = QSize(),
+                     double pixelRatio = 1.0, bool includeControls = false);
+    /** 将当前地图导出为 PDF 文件（按页面尺寸与 150 DPI 渲染后写入）。 */
+    bool exportPdf(const QString& path, const QSizeF& pageSizeMm = QSizeF(210.0, 297.0));
+    /** 按地图比例尺与 DPI 出图；extent 为空时使用当前视图范围。 */
+    bool exportImageAtScale(const QString& path, double scaleDenominator, double dpi,
+                            const Extent& extent = Extent::empty(),
+                            bool includeControls = false);
+    /** 地面分辨率（米/像素） = 比例尺分母 × 0.0254 / DPI。 */
+    static double groundResolutionForScale(double scaleDenominator, double dpi);
+
+    // ---- 状态持久化、链接与视角书签（REQ-EXP-02）-------------------------
+    QJsonObject saveState() const;
+    bool restoreState(const QJsonObject& state, QString* error = nullptr);
+    QString stateToUrlQuery() const;
+    bool restoreFromUrlQuery(const QString& query, QString* error = nullptr);
+    bool addBookmark(const QString& name);
+    bool removeBookmark(const QString& name);
+    QStringList bookmarks() const;
+    bool gotoBookmark(const QString& name);
+    bool saveBookmarks(const QString& path) const;
+    bool loadBookmarks(const QString& path, QString* error = nullptr);
+
+    // ---- 控件宿主（REQ-UI-01）--------------------------------------------
+    /** 添加任意 QWidget 控件到指定角落（MapWidget 接管所有权，移除时删除）。 */
+    bool addControlWidget(QWidget* widget,
+                          maplite::ControlPosition position = maplite::ControlPosition::TopLeft,
+                          const QString& id = QString());
+    bool removeControlWidget(QWidget* widget);
+    QWidget* controlWidget(const QString& id) const;
+    QVector<QWidget*> controlWidgets() const;
+    int controlMargin() const;
+    void setControlMargin(int px);
+    /** 添加/移除内置比例尺控件（BottomLeft）。 */
+    ScaleLineWidget* addScaleLineControl(
+        maplite::ControlPosition position = maplite::ControlPosition::BottomLeft);
+    void removeScaleLineControl();
+    ScaleLineWidget* scaleLineWidget() const { return scaleLineWidget_; }
+    /** 添加缩放滑块控件并自动与 View 缩放联动。 */
+    ZoomSliderWidget* addZoomSliderControl(
+        maplite::ControlPosition position = maplite::ControlPosition::BottomRight,
+        Qt::Orientation orientation = Qt::Horizontal, bool showButtons = true);
+    void removeZoomSliderControl();
+    ZoomSliderWidget* zoomSliderWidget() const { return zoomSliderWidget_; }
+    // ---- 内置控件（REQ-UI-02）--------------------------------------------
+    RotateControlWidget* addRotateControl(
+        maplite::ControlPosition position = maplite::ControlPosition::TopRight);
+    MousePositionWidget* addMousePositionControl(
+        maplite::ControlPosition position = maplite::ControlPosition::BottomLeft);
+    AttributionWidget* addAttributionControl(
+        maplite::ControlPosition position = maplite::ControlPosition::BottomRight);
+    LegendWidget* addLegendControl(
+        maplite::ControlPosition position = maplite::ControlPosition::TopLeft);
+    OverviewMapWidget* addOverviewMapControl(
+        maplite::ControlPosition position = maplite::ControlPosition::TopLeft);
+    QWidget* addFullscreenControl(
+        maplite::ControlPosition position = maplite::ControlPosition::TopRight);
+    void toggleFullScreen();
+    bool isMapFullScreen() const;
+    /** 更新定位标记（REQ-UI-02/INT-04 无 Qt Positioning 依赖的注入接口）。 */
+    void updateGeolocation(double lonDeg, double latDeg, double accuracyMeters = 0.0,
+                           double headingDeg = 0.0, bool visible = true);
+    /** 设备朝向（度）驱动地图旋转（REQ-INT-04，可注入传感器读数）。 */
+    void setDeviceOrientation(double headingDeg);
     source::XYZTileSource* baseMapSource() const { return baseMap_; }
     source::VectorSource* demoVectorSource() const { return vectorSource_; }
     source::OnlineTerrainSource* onlineTerrainSource() const { return onlineTerrain_.get(); }
@@ -86,6 +243,19 @@ public:
 
     bool inertiaEnabled() const { return inertiaEnabled_; }
     void setInertiaEnabled(bool enabled);
+    // ---- 导航交互配置（REQ-INT-03）--------------------------------------
+    bool dragPanEnabled() const { return dragPanEnabled_; }
+    void setDragPanEnabled(bool enabled) { dragPanEnabled_ = enabled; }
+    bool dragRotateEnabled() const { return dragRotateEnabled_; }
+    void setDragRotateEnabled(bool enabled) { dragRotateEnabled_ = enabled; }
+    bool wheelZoomEnabled() const { return wheelZoomEnabled_; }
+    void setWheelZoomEnabled(bool enabled) { wheelZoomEnabled_ = enabled; }
+    bool doubleClickZoomEnabled() const { return doubleClickZoomEnabled_; }
+    void setDoubleClickZoomEnabled(bool enabled) { doubleClickZoomEnabled_ = enabled; }
+    bool keyboardPanZoomEnabled() const { return keyboardPanZoomEnabled_; }
+    void setKeyboardPanZoomEnabled(bool enabled) { keyboardPanZoomEnabled_ = enabled; }
+    /** 以指定像素为锚点缩放（保持该像素下地理坐标不动）。 */
+    void zoomAroundPixel(const QPointF& pixel, double zoom);
     bool isAnimating() const { return inertiaActive_ || flyActive_; }
 
     /** 显示倍率（0=Auto，或 100/125/150/200 百分比）。 */
@@ -138,6 +308,10 @@ public slots:
     bool loadTerrainFile(const QString& path);
     bool loadModelFile(const QString& path, double lon, double lat);
     bool loadGeoJsonFile(const QString& path);
+    bool load3DTiles(const QString& urlOrLocalPath,
+                     double anchorLon = qQNaN(), double anchorLat = qQNaN());
+    void clear3DTiles();
+    source::Tile3DSource* tile3DSource() const;
     void setProjectionCode(const QString& code);
 
 signals:
@@ -150,7 +324,16 @@ signals:
     void terrainLoaded(const QString& path);
     void onlineTerrainChanged(bool enabled);
     void modelLoaded(const QString& id, const QString& path);
+    void tiles3DLoaded(const QString& sourceUrl, int tileCount);
+    void tiles3DLoadFailed(const QString& error);
+    void tiles3DClicked(const QString& layerId, const QString& tileId,
+                        double lon, double lat, double elevation);
     void flyFinished();
+    /** 一帧渲染提交完成后触发（REQ-VIEW-05）。 */
+    void renderComplete();
+    /** 拖放文件加载结果（REQ-INT-04）。 */
+    void fileDropped(const QString& path);
+    void fileDropFailed(const QString& path, const QString& error);
     void celestialHovered(const QString& id, const QString& name, const QString& info);
     void celestialClicked(const QString& id, const QString& name, const QString& info);
 
@@ -164,10 +347,18 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private:
     void syncCamera();
     void syncRendererSources();
+    void updateOverlayWidgets();
+    void watchTileSource(source::TileSource* source);
+    QString tileLayerIdForSource(const source::TileSource* source) const;
+    void enqueueTileTexture(source::TileSource* source, const TileCoord& coord,
+                            const QImage& image);
     void applyDisplayOptions(bool force = false);
     void updateTileTextureBudget();
     double tileZoomBiasForSource() const;
@@ -194,6 +385,8 @@ private:
     source::VectorSource* vectorSource_ = nullptr;
     std::shared_ptr<source::TerrainSource> terrain_;
     std::shared_ptr<source::OnlineTerrainSource> onlineTerrain_;
+    QVector<source::Tile3DSource*> retiredTile3DSources_;
+    int tile3DLayerCounter_ = 0;
     bool onlineTerrainEnabled_ = false;
     QTimer terrainRepaintTimer_;
     double verticalExaggeration_ = 1.5;
@@ -203,10 +396,25 @@ private:
     bool tileTexturesDirty_ = false;
     bool fadeRepaintScheduled_ = false;
     struct PendingTile {
+        QString layerId;
         TileCoord coord;
         QImage image;
     };
     QHash<QString, PendingTile> pendingTileTextures_;
+    QSet<const source::TileSource*> watchedTileSources_;
+    ControlHost* controlHost_ = nullptr;
+    ScaleLineWidget* scaleLineWidget_ = nullptr;
+    ZoomSliderWidget* zoomSliderWidget_ = nullptr;
+    QHash<QString, QJsonObject> bookmarks_;
+    QHash<QString, QWidget*> overlayWidgets_;
+    QHash<QString, CustomLayerRenderer> customLayerRenderers_;
+    bool gridDebugEnabled_ = false;
+    bool magnifierEnabled_ = false;
+    QWidget* magnifierWidget_ = nullptr;
+    QTimer* magnifierTimer_ = nullptr;
+    QPointF magnifierCenter_{0.0, 0.0};
+    double magnifierRadius_ = 90.0;
+    double magnifierZoom_ = 2.5;
     QCache<QString, QImage> labelImageCache_;
     int labelCacheFontPixels_ = 0;
     qreal labelCacheDpr_ = 0.0;
@@ -214,6 +422,11 @@ private:
     bool dragging_ = false;
     bool rotating_ = false;
     bool inertiaEnabled_ = true;
+    bool dragPanEnabled_ = true;
+    bool dragRotateEnabled_ = true;
+    bool wheelZoomEnabled_ = true;
+    bool doubleClickZoomEnabled_ = true;
+    bool keyboardPanZoomEnabled_ = true;
     bool inertiaActive_ = false;
     double cameraElevation_ = 0.0; // 倾斜 2D 相机离地高度；拖拽/惯性期间冻结，空闲时平滑逼近
     double dragGroundZ_ = 0.0;     // 本次拖拽锁定的地面拾取高度，避免拖动中平面抖动

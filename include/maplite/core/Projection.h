@@ -123,6 +123,12 @@ Coordinate utmToWgs84(const Coordinate& en, int zone, bool north);
 QString utmEpsgCode(int zone, bool north);
 bool parseUtmEpsg(const QString& code, int& zone, bool& north);
 
+/** 内置世界投影：Equal Earth（EPSG:8857）与 Mollweide（ESRI:54009）。 */
+QString equalEarthEpsgCode();
+QString mollweideCode();
+/** 从 proj4 字符串注册自定义投影（支持 +proj=eqearth|moll|merc|longlat、+R）。 */
+bool registerProjectionFromProj4(const QString& code, const QString& proj4, QString* error = nullptr);
+
 void registerMetaTypes();
 
 } // namespace proj

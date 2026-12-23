@@ -34,6 +34,8 @@ public:
     bool setFeatureStyles(const QString& id, const style::StyleList& styles);
     /** 清除指定要素的自定义样式，恢复使用图层样式。 */
     bool clearFeatureStyle(const QString& id);
+    /** 要素几何/属性被外部修改后通知视图刷新（编辑交互使用）。 */
+    void notifyFeatureChanged(const QString& id);
 
     QVector<std::shared_ptr<Feature>> getFeaturesInExtent(const Extent& extent) const;
     Extent extent() const;

@@ -1,9 +1,11 @@
 #pragma once
 
+#include "maplite/core/Extent.h"
 #include "maplite/core/Types.h"
 #include "maplite/format/MvtFormat.h"
 #include "maplite/source/MBTilesTileSource.h"
 #include "maplite/source/ProceduralTileGenerator.h"
+#include "maplite/source/TileSource.h"
 #include "maplite/style/MapboxStyle.h"
 
 #include <QCache>
@@ -25,22 +27,6 @@
 namespace maplite {
 namespace source {
 
-/** 矢量瓦片中的文字锚点（瓦片局部坐标，单位为 layer.extent）。 */
-struct TileLabel {
-    double x = 0.0;
-    double y = 0.0;
-    double extent = 4096.0;
-    QString text;
-    double fontSize = 13.0;
-    int fontWeight = 500;
-    QColor textColor = QColor(26, 36, 52);
-    QColor haloColor = QColor(255, 255, 255, 245);
-    double haloWidth = 1.5;
-    int layerOrder = 0;
-    double sortKey = 0.0;
-    bool hasCustomStyle = false;
-};
-
 enum class BaseMapPreset {
     OpenStreetMap = 0,
     EsriWorldImagery,
@@ -53,13 +39,16 @@ enum class BaseMapPreset {
     MapTilerV4Vector
 };
 
-class XYZTileSource : public QObject {
+class XYZTileSource : public TileSource {
     Q_OBJECT
 public:
     explicit XYZTileSource(QObject* parent = nullptr);
 
     void setUrlTemplate(const QString& urlTemplate);
     QString urlTemplate() const { return urlTemplate_; }
+    /** 自定义瓦片 URL 构建函数（如 WMS/WMTS 参数化 URL，REQ-SRC-02）。 */
+    void setTileUrlBuilder(std::function<QString(const maplite::TileCoord&)> builder);
+    bool hasTileUrlBuilder() const { return static_cast<bool>(urlBuilder_); }
 
     /** Optional API key substituted into `{key}` placeholders in tile URLs (e.g., MapTiler). */
     void setApiKey(const QString& apiKey);
@@ -96,19 +85,22 @@ public:
     /** Full path of the MBTiles cache file for the current layer/preset. */
     QString cacheFilePath() const;
 
-    QString projectionCode() const { return projectionCode_; }
-    void setProjectionCode(const QString& code) { projectionCode_ = code; }
+    QString projectionCode() const override { return projectionCode_; }
+    void setProjectionCode(const QString& code) { projectionCode_ = code; resetCacheForSourceChange(); }
+    /** 自定义瓦片网格（如 512px、度制/自定义 origin/resolutions）。 */
+    void setTileGrid(const TileGrid& grid);
+    TileGrid tileGrid() const override { return customTileGrid_; }
 
     /**
      * 内容像素比（通常为 devicePixelRatio × 用户显示倍率）。
      * 用于 MVT / 占位瓦片的光栅化分辨率与 @2x 瓦片选择，范围 [1, 4]。
      */
-    void setPixelRatio(double ratio);
-    double pixelRatio() const { return pixelRatio_; }
+    void setPixelRatio(double ratio) override;
+    double pixelRatio() const override { return pixelRatio_; }
 
     /** 用户文字倍率（1.0/1.25/1.5/2.0），用于 MVT 与占位瓦片字号。 */
-    void setLabelScale(double scale);
-    double labelScale() const { return labelScale_; }
+    void setLabelScale(double scale) override;
+    double labelScale() const override { return labelScale_; }
 
     /** 是否允许对支持的服务（当前为 CARTO）请求 @2x 高分瓦片。 */
     void setHiDpiTilesEnabled(bool enabled);
@@ -116,44 +108,38 @@ public:
     bool usesHiDpiTiles() const;
 
     /** 当前瓦片实际光栅化尺寸（256 × pixelRatio，限制在 256..1024）。 */
-    int tilePixelSize() const;
+    int tilePixelSize() const override;
 
     /**
      * 是否把 MVT 文字从瓦片位图中剥离，交由 MapRenderer 在屏幕空间绘制。
      * 开启后矢量瓦片不再烘焙文字，避免高分屏下文字发虚。
      */
     void setScreenSpaceLabelsEnabled(bool enabled);
-    bool screenSpaceLabelsEnabled() const { return screenSpaceLabelsEnabled_; }
+    bool screenSpaceLabelsEnabled() const override { return screenSpaceLabelsEnabled_; }
 
     /** 已解析的 MVT 文字锚点；未加载或非矢量瓦片时返回空。 */
-    QVector<TileLabel> labelsForTile(const TileCoord& coord) const;
+    QVector<TileLabel> labelsForTile(const TileCoord& coord) const override;
+
+    bool isVectorTileSource() const override;
 
     /** Synchronously resolve a tile (memory/disk/procedural). May trigger network fetch. */
-    QImage getTile(const TileCoord& coord);
+    QImage getTile(const TileCoord& coord) override;
 
     /** Return tile image only if already present in memory cache (never touches disk or network). */
-    QImage getMemoryCachedTile(const TileCoord& coord) const;
+    QImage getMemoryCachedTile(const TileCoord& coord) const override;
 
     /** Update the current viewport center tile used to prioritize pending requests. */
-    void setFocusTile(int z, double centerTileX, double centerTileY);
+    void setFocusTile(int z, double centerTileX, double centerTileY) override;
 
     /** Request async load; emits tileReady when available. Lower priority loads first. */
-    void requestTile(const TileCoord& coord, double priority = 0.0);
+    void requestTile(const TileCoord& coord, double priority = 0.0) override;
+
+    /** 按范围与层级预加载瓦片（使用当前投影的瓦片网格）。 */
+    void preloadExtent(const Extent& extent, int minZoom, int maxZoom, double priority = 0.0);
+    /** 取消排队/在途请求（重试冷却记录保留策略由来源决定）。 */
+    void cancelPendingLoads() override;
 
     static QString presetUrl(BaseMapPreset preset);
-
-signals:
-    void tileReady(maplite::TileCoord coord, QImage image);
-    void tileFailed(maplite::TileCoord coord, QString error);
-    void offlineModeChanged(bool offline);
-    void sourceChanged();
-    /** 像素比 / 文字倍率 / 标签模式变化，调用方应丢弃 GPU 纹理与位图缓存。 */
-    void renderOptionsChanged();
-    /**
-     * 失败瓦片的退避冷却结束，调用方应重绘/重新调用 requestTile，
-     * 让仍处于视野中的占位瓦片重新发起网络请求。
-     */
-    void tileRetryRequested();
 
 private slots:
     void onNetworkFinished();
@@ -176,13 +162,14 @@ private:
     void saveToDisk(const TileCoord& coord, const QByteArray& rawData) const;
     void saveToDisk(const TileCoord& coord, const QImage& image) const;
     void fetchNetwork(const TileCoord& coord);
+    void completeTileLoad(const TileCoord& coord, const QString& key,
+                          const QByteArray& rawData, const QString& networkError);
     void scheduleDiskLoad();
     void reprioritizePending();
     double computePriority(const TileCoord& coord) const;
     void drainPendingQueue();
     void resetCacheForSourceChange();
     QImage makeFallback(const TileCoord& coord) const;
-    bool isVectorTileSource() const;
     QString urlForCoord(const TileCoord& coord) const;
     void storeLabels(const TileCoord& coord, const format::MvtTile& tile);
     void dispatchVectorDecode(const TileCoord& coord, const QString& key,
@@ -194,6 +181,7 @@ private:
     void scheduleRetryWake(qint64 delayMs);
 
     QString urlTemplate_;
+    std::function<QString(const maplite::TileCoord&)> urlBuilder_;
     QString apiKey_;
     QString styleUrlTemplate_;
     QString loadedStyleUrl_;
@@ -211,6 +199,7 @@ private:
     mutable MBTilesTileSource mbtilesCache_;
     mutable QString openCachePath_;
     QString projectionCode_ = QStringLiteral("EPSG:3857");
+    TileGrid customTileGrid_;
     QCache<QString, QImage> memoryCache_;
     QHash<QString, QVector<TileLabel>> tileLabels_;
     QNetworkAccessManager* nam_ = nullptr;

@@ -1,27 +1,59 @@
 #include "maplite/qt/MapWidget.h"
+#include "maplite/qt/MapControls.h"
 
 #include "maplite/control/Control.h"
+#include "maplite/core/Ecef.h"
 #include "maplite/core/Projection.h"
 #include "maplite/feature/GeoJsonFormat.h"
+#include "maplite/format/VectorFormats.h"
+#include "maplite/format/WktFormat.h"
 #include "maplite/interaction/Interaction.h"
 #include "maplite/layer/BaseLayer.h"
 #include "maplite/render/VectorStyleRenderer.h"
+#include "maplite/render/HeatmapRenderer.h"
+#include "maplite/render/WindFieldRenderer.h"
+#include "maplite/render/GpuPointRenderer.h"
+#include "maplite/style/LabelDeclutter.h"
 #include "maplite/qt/QtCompat.h"
 #include "maplite/source/ModelLoader.h"
 #include "maplite/source/TerrainSource.h"
+#include "maplite/source/Tiles3D/Tile3DSource.h"
+#include "maplite/source/Tiles3D/Tileset.h"
 #include "maplite/source/VectorSource.h"
+#include "maplite/source/ImageTileSource.h"
+#include "maplite/source/CanvasTileSource.h"
+#include "maplite/source/TileWMSSource.h"
 
 #include <QBrush>
+#include <QDir>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonParseError>
+#include <QJsonValue>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QMouseEvent>
+#include <QPageSize>
+#include <QPdfWriter>
+#include <QOpenGLFramebufferObject>
 #include <QPainter>
 #include <QPainterPath>
+#include <QToolButton>
+#include <QGridLayout>
+#include <QResizeEvent>
 #include <QPen>
+#include <QSaveFile>
+#include <QSignalBlocker>
 #include <QSurfaceFormat>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QWheelEvent>
 #include <algorithm>
 #include <functional>
@@ -31,6 +63,38 @@ namespace maplite {
 namespace qt {
 
 namespace {
+
+bool intersectGlobeEllipsoid(const QVector3D& origin, const QVector3D& dir,
+                             double& lonDeg, double& latDeg)
+{
+    // Globe scene coordinates are ECEF / kWgs84A. Solve the ellipsoid quadratic:
+    // x^2 + y^2 + z^2 / (1-f)^2 = 1.
+    const double f = proj::kWgs84F;
+    const double b = 1.0 - f;
+    const double ox = origin.x(), oy = origin.y(), oz = origin.z();
+    const double dx = dir.x(), dy = dir.y(), dz = dir.z();
+    const double aq = dx * dx + dy * dy + (dz * dz) / (b * b);
+    const double bq = 2.0 * (ox * dx + oy * dy + (oz * dz) / (b * b));
+    const double cq = ox * ox + oy * oy + (oz * oz) / (b * b) - 1.0;
+    const double disc = bq * bq - 4.0 * aq * cq;
+    if (disc < 0.0 || std::abs(aq) < 1e-18) {
+        return false;
+    }
+    const double sq = std::sqrt(disc);
+    double t = (-bq - sq) / (2.0 * aq);
+    if (t <= 0.0) {
+        t = (-bq + sq) / (2.0 * aq);
+    }
+    if (t <= 0.0) {
+        return false;
+    }
+    const proj::Vec3d ecef{(ox + dx * t) * proj::kWgs84A,
+                           (oy + dy * t) * proj::kWgs84A,
+                           (oz + dz * t) * proj::kWgs84A};
+    double h = 0.0;
+    proj::geodeticFromEcef(ecef, lonDeg, latDeg, h);
+    return true;
+}
 
 void paintRubberHandle(QPainter& p, const QPointF& pos, const style::CircleStyle& handle)
 {
@@ -77,7 +141,199 @@ QPen rubberBandPen(const style::Style& sketchStyle)
     return pen;
 }
 
+
+void collectTileLayerConfigs(const std::shared_ptr<layer::BaseLayer>& base,
+                             bool parentVisible, double parentOpacity,
+                             QVector<render::MapRenderer::TileLayerConfig>& out)
+{
+    if (!base) {
+        return;
+    }
+    const bool visible = parentVisible && base->visible();
+    const double opacity = parentOpacity * std::clamp(base->opacity(), 0.0, 1.0);
+    if (auto group = std::dynamic_pointer_cast<layer::LayerGroup>(base)) {
+        for (const auto& child : group->layers()) {
+            collectTileLayerConfigs(child, visible, opacity, out);
+        }
+        return;
+    }
+    if (auto tile = std::dynamic_pointer_cast<layer::TileLayer>(base)) {
+        if (!visible || !tile->tileSource() || opacity <= 0.0) {
+            return;
+        }
+        render::MapRenderer::TileLayerConfig cfg;
+        cfg.id = tile->id();
+        cfg.source = tile->tileSource();
+        cfg.opacity = opacity;
+        cfg.minZoom = tile->minZoom();
+        cfg.maxZoom = tile->maxZoom();
+        cfg.zIndex = tile->zIndex();
+        cfg.viewportClip = tile->viewportClip();
+        cfg.extentLimit = tile->extentLimit();
+        cfg.tileGrid = tile->tileSource()->tileGrid();
+        cfg.projectionCode = tile->tileSource()->projectionCode();
+        out.push_back(cfg);
+    }
+}
+
 } // namespace
+
+class ControlHost {
+public:
+    explicit ControlHost(MapWidget* owner)
+        : owner_(owner)
+    {
+        for (int i = 0; i < 4; ++i) {
+            auto* dock = new QWidget(owner_);
+            dock->setObjectName(QStringLiteral("mlqt-control-dock-%1").arg(i));
+            dock->setAttribute(Qt::WA_TranslucentBackground, true);
+            dock->setAutoFillBackground(false);
+            auto* layout = new QGridLayout(dock);
+            layout->setContentsMargins(0, 0, 0, 0);
+            layout->setSpacing(6);
+            layout->setSizeConstraint(QLayout::SetFixedSize);
+            dock->hide();
+            docks_.append(dock);
+        }
+    }
+    ~ControlHost() = default;
+
+    int margin() const { return margin_; }
+    void setMargin(int px)
+    {
+        margin_ = std::max(0, px);
+        layout();
+    }
+
+    bool contains(QWidget* w) const { return widgetPos_.contains(w); }
+
+    bool add(QWidget* widget, ControlPosition position, const QString& id)
+    {
+        if (!widget || widgetPos_.contains(widget)) {
+            return false;
+        }
+        if (!id.isEmpty() && ids_.contains(id)) {
+            return false;
+        }
+        const int idx = dockIndex(position);
+        QWidget* dock = docks_.at(idx);
+        widget->setParent(dock);
+        if (widget->accessibleName().isEmpty()) {
+            if (!widget->toolTip().isEmpty()) {
+                widget->setAccessibleName(widget->toolTip());
+            } else if (!id.isEmpty()) {
+                widget->setAccessibleName(id);
+            }
+        }
+        if (auto* grid = qobject_cast<QGridLayout*>(dock->layout())) {
+            grid->addWidget(widget, 0, 0);
+        }
+        widgetPos_.insert(widget, idx);
+        if (!id.isEmpty()) {
+            ids_.insert(id, widget);
+        }
+        widgets_.append(widget);
+        widget->show();
+        dock->show();
+        layout();
+        return true;
+    }
+
+    bool remove(QWidget* widget)
+    {
+        if (!widget || !widgetPos_.contains(widget)) {
+            return false;
+        }
+        const int idx = widgetPos_.take(widget);
+        widgets_.removeAll(widget);
+        for (auto it = ids_.begin(); it != ids_.end();) {
+            if (it.value() == widget) {
+                it = ids_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        QWidget* dock = docks_.at(idx);
+        if (dock && dock->layout()) {
+            dock->layout()->removeWidget(widget);
+        }
+        widget->hide();
+        widget->setParent(nullptr);
+        updateDock(idx);
+        layout();
+        return true;
+    }
+
+    QWidget* byId(const QString& id) const { return ids_.value(id, nullptr); }
+    QVector<QWidget*> widgets() const { return widgets_; }
+
+    void layout()
+    {
+        if (!owner_) {
+            return;
+        }
+        const int w = owner_->width();
+        const int h = owner_->height();
+        for (int i = 0; i < docks_.size(); ++i) {
+            updateDock(i);
+            QWidget* dock = docks_.at(i);
+            if (!dock || dock->isHidden()) {
+                continue;
+            }
+            const QSize s = dock->sizeHint().expandedTo(dock->minimumSizeHint());
+            dock->resize(s);
+            int x = margin_;
+            int y = margin_;
+            if (i == 1 || i == 3) { // right
+                x = std::max(margin_, w - margin_ - s.width());
+            }
+            if (i == 2 || i == 3) { // bottom
+                y = std::max(margin_, h - margin_ - s.height());
+            }
+            dock->move(x, y);
+            dock->raise();
+        }
+    }
+
+private:
+    static int dockIndex(ControlPosition pos)
+    {
+        switch (pos) {
+        case ControlPosition::TopLeft: return 0;
+        case ControlPosition::TopRight: return 1;
+        case ControlPosition::BottomLeft: return 2;
+        case ControlPosition::BottomRight: return 3;
+        }
+        return 0;
+    }
+
+    void updateDock(int idx)
+    {
+        QWidget* dock = docks_.at(idx);
+        if (!dock) {
+            return;
+        }
+        bool hasWidget = false;
+        for (QWidget* w : widgets_) {
+            if (widgetPos_.value(w, -1) == idx) {
+                hasWidget = true;
+                break;
+            }
+        }
+        if (!hasWidget) {
+            dock->hide();
+        } else {
+            dock->show();
+        }
+    }
+
+    MapWidget* owner_ = nullptr;
+    int margin_ = 12;
+    QVector<QWidget*> docks_;
+    QVector<QWidget*> widgets_;
+    QHash<QWidget*, int> widgetPos_;
+    QHash<QString, QWidget*> ids_;
+};
 
 MapWidget::MapWidget(QWidget* parent)
     : QOpenGLWidget(parent)
@@ -90,8 +346,12 @@ MapWidget::MapWidget(QWidget* parent)
     setContextMenuPolicy(Qt::PreventContextMenu);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
+    setAcceptDrops(true);
+    setAccessibleName(QStringLiteral("MapLiteQt 地图视图"));
+    setAccessibleDescription(QStringLiteral("使用方向键平移、加减键缩放；Tab 可切换至地图控件"));
 
     map_ = new Map(this);
+    controlHost_ = new ControlHost(this);
     auto scaleLine = std::make_shared<ScaleLineControl>();
     scaleLine->setId(QStringLiteral("scale-line"));
     map_->addControl(scaleLine);
@@ -125,28 +385,14 @@ MapWidget::MapWidget(QWidget* parent)
     map_->addLayer(vectorLayer);
 
     connect(map_->view(), &View::viewChanged, this, QOverload<>::of(&MapWidget::update));
+    connect(map_->view(), &View::viewChanged, this, &MapWidget::updateOverlayWidgets);
     connect(map_->view(), &View::viewChanged, this, &MapWidget::viewChanged);
     connect(map_->view(), &View::modeChanged, this, &MapWidget::modeChanged);
     connect(map_, &Map::renderRequest, this, QOverload<>::of(&MapWidget::update));
-    connect(baseMap_, &source::XYZTileSource::sourceChanged, this, [this]() {
-        tileTexturesDirty_ = true;
-        pendingTileTextures_.clear();
-        update();
-    });
-    connect(baseMap_, &source::XYZTileSource::renderOptionsChanged, this, [this]() {
-        // 像素比/字号变化后旧纹理与位图缓存全部失效。
-        tileTexturesDirty_ = true;
-        pendingTileTextures_.clear();
-        update();
-    });
-    connect(baseMap_, &source::XYZTileSource::tileReady, this, [this](TileCoord coord, QImage img) {
-        const QString key = QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
-        pendingTileTextures_.insert(key, PendingTile{coord, img});
-        update();
-    });
-    // 失败瓦片退避冷却结束后重绘，让渲染器对仍在视野内的占位瓦片重新发起请求。
-    connect(baseMap_, &source::XYZTileSource::tileRetryRequested, this,
-            QOverload<>::of(&MapWidget::update));
+    connect(map_, &Map::overlaysChanged, this, &MapWidget::updateOverlayWidgets);
+    connect(map_, &Map::overlayAdded, this, [this](const QString&) { updateOverlayWidgets(); });
+    connect(map_, &Map::overlayRemoved, this, [this](const QString&) { updateOverlayWidgets(); });
+    watchTileSource(baseMap_);
 
     animTimer_.setInterval(16);
     connect(&animTimer_, &QTimer::timeout, this, &MapWidget::onAnimationTick);
@@ -160,6 +406,21 @@ MapWidget::MapWidget(QWidget* parent)
 
 MapWidget::~MapWidget()
 {
+    if (magnifierTimer_) {
+        magnifierTimer_->stop();
+    }
+    overlayWidgets_.clear();
+    if (controlHost_) {
+        delete controlHost_;
+        controlHost_ = nullptr;
+    }
+    // 先断开所有瓦片源信号：QObject 子对象在基类析构阶段销毁，届时派生成员已不可用。
+    for (const source::TileSource* raw : watchedTileSources_) {
+        if (auto* src = const_cast<source::TileSource*>(raw)) {
+            QObject::disconnect(src, nullptr, this, nullptr);
+        }
+    }
+    watchedTileSources_.clear();
     makeCurrent();
     renderer_.release();
     doneCurrent();
@@ -409,9 +670,18 @@ void MapWidget::applyDisplayOptions(bool force)
     Q_UNUSED(force);
     const double user = userDisplayScale();
     const double pr = effectivePixelRatio();
+    QSet<source::TileSource*> sources;
     if (baseMap_) {
-        baseMap_->setPixelRatio(pr);
-        baseMap_->setLabelScale(user);
+        sources.insert(baseMap_);
+    }
+    for (const auto& cfg : tileLayerConfigs()) {
+        if (cfg.source) {
+            sources.insert(cfg.source);
+        }
+    }
+    for (source::TileSource* src : sources) {
+        src->setPixelRatio(pr);
+        src->setLabelScale(user);
     }
     renderer_.setPixelRatio(pr);
     renderer_.setLabelScale(user);
@@ -463,6 +733,8 @@ void MapWidget::drawVectorFeatures()
     } else {
         render::VectorStyleRenderer::paint(p, *map_, camera_);
     }
+    render::HeatmapRenderer::paintLayers(p, *map_, camera_, size());
+    render::WindFieldRenderer::paintLayers(p, *map_, camera_, size());
 
     // 绘制中橡皮筋：草图几何 + 已落顶点句柄 + 跟随光标的弹性预览段。
     render::VectorStyleRenderContext ctx;
@@ -553,6 +825,140 @@ void MapWidget::drawVectorFeatures()
             }
         }
     }
+
+    // 测量交互预览（REQ-INT-05）：草图 + 顶点句柄 + 结果文本。
+    for (const auto& interaction : map_->interactions()) {
+        auto* measure = dynamic_cast<MeasureInteraction*>(interaction.get());
+        if (!measure || !measure->active() || !measure->isMeasuring()) {
+            continue;
+        }
+        const style::Style& sketchStyle = measure->sketchStyle();
+        if (measure->sketch()) {
+            render::VectorStyleRenderer::paintGeometry(p, sketchStyle, *measure->sketch(), ctx);
+        }
+        style::CircleStyle handle;
+        if (sketchStyle.circle) {
+            handle = *sketchStyle.circle;
+        } else {
+            handle.radius = 4.5f;
+            handle.fill = style::Fill{QColor(255, 255, 255, 245)};
+            handle.stroke = style::Stroke{QColor(245, 124, 0, 255), 2.0f};
+        }
+        QPointF labelAnchor;
+        bool hasAnchor = false;
+        for (const Coordinate& v : measure->vertices()) {
+            QPointF pt;
+            if (project(v, &pt)) {
+                paintRubberHandle(p, pt, handle);
+                labelAnchor = pt;
+                hasAnchor = true;
+            }
+        }
+        if (measure->cursor().isFinite()) {
+            QPointF cp;
+            if (project(measure->cursor(), &cp)) {
+                paintRubberHandle(p, cp, handle);
+                labelAnchor = cp;
+                hasAnchor = true;
+            }
+        }
+        if (hasAnchor && measure->hasResult() && !measure->resultText().isEmpty()) {
+            QFont font;
+            font.setPixelSize(13);
+            font.setBold(true);
+            const QFontMetricsF fm(font);
+            const QRectF textRect = fm.boundingRect(measure->resultText());
+            const QRectF bg(labelAnchor.x() + 12.0, labelAnchor.y() - 30.0,
+                            textRect.width() + 12.0, textRect.height() + 6.0);
+            p.save();
+            p.setPen(QPen(QColor(230, 120, 0, 230), 1.5));
+            p.setBrush(QColor(255, 255, 255, 235));
+            p.drawRoundedRect(bg, 4.0, 4.0);
+            p.setFont(font);
+            p.setPen(QColor(60, 40, 10));
+            p.drawText(bg, Qt::AlignCenter, measure->resultText());
+            p.restore();
+        }
+    }
+
+    // 框选交互预览（REQ-INT-01）。
+    for (const auto& interaction : map_->interactions()) {
+        auto* box = dynamic_cast<BoxSelectInteraction*>(interaction.get());
+        if (!box || !box->active() || !box->isDragging()) {
+            continue;
+        }
+        const QRectF r = box->boxRect();
+        const style::Style& bs = box->boxStyle();
+        QColor fillColor(33, 150, 243, 50);
+        if (bs.fill) {
+            fillColor = bs.fill->color;
+        }
+        QColor strokeColor(33, 150, 243, 230);
+        double width = 1.5;
+        if (bs.stroke) {
+            strokeColor = bs.stroke->color;
+            width = std::max(1.0, static_cast<double>(bs.stroke->width));
+        }
+        p.save();
+        p.setPen(QPen(strokeColor, width, Qt::DashLine));
+        p.setBrush(fillColor);
+        p.drawRect(r);
+        p.restore();
+    }
+
+    // 瓦片网格调试层（REQ-LAYER-03）。
+    if (gridDebugEnabled_ && map_ && map_->view()) {
+        const TileGrid grid = TileGrid::createForProjection(map_->view()->projectionCode(), 22, 256);
+        const int z = std::clamp(static_cast<int>(std::lround(map_->view()->zoom())),
+                                 grid.minZoom(), std::min(grid.maxZoom(), 20));
+        Extent ext = map_->view()->calculateExtent(std::max(1, width()), std::max(1, height()));
+        int minX = 0, maxX = -1, minY = 0, maxY = -1;
+        grid.tileRangeForExtent(ext, z, minX, maxX, minY, maxY);
+        const int maxIdx = (1 << z) - 1;
+        minX = std::clamp(minX, 0, maxIdx);
+        maxX = std::clamp(maxX, 0, maxIdx);
+        minY = std::clamp(minY, 0, maxIdx);
+        maxY = std::clamp(maxY, 0, maxIdx);
+        QFont font = p.font();
+        font.setPixelSize(11);
+        p.setFont(font);
+        QPen pen(QColor(255, 235, 59, 220), 1.2, Qt::DashLine);
+        for (int ty = minY; ty <= maxY; ++ty) {
+            for (int tx = minX; tx <= maxX; ++tx) {
+                const Extent te = grid.tileExtent(TileCoord{z, tx, ty});
+                QPointF pts[4];
+                const Coordinate corners[4] = {
+                    Coordinate(te.minX, te.maxY), Coordinate(te.maxX, te.maxY),
+                    Coordinate(te.maxX, te.minY), Coordinate(te.minX, te.minY)};
+                bool ok = true;
+                for (int i = 0; i < 4; ++i) {
+                    if (!render::VectorStyleRenderer::projectPoint(corners[i], ctx.origin,
+                                                                    ctx.mvp, ctx.viewport, &pts[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                p.setPen(pen);
+                p.setBrush(Qt::NoBrush);
+                QPolygonF quad;
+                quad << pts[0] << pts[1] << pts[2] << pts[3];
+                p.drawPolygon(quad);
+                p.setPen(QColor(255, 235, 59, 240));
+                p.drawText((pts[0] + pts[2]) * 0.5, QStringLiteral("%1/%2/%3").arg(z).arg(tx).arg(ty));
+            }
+        }
+    }
+
+    // 自定义图层渲染回调（REQ-LAYER-03）。
+    if (!customLayerRenderers_.isEmpty() && map_ && map_->view()
+        && map_->view()->mode() == ViewMode::Mode2D) {
+        for (auto it = customLayerRenderers_.cbegin(); it != customLayerRenderers_.cend(); ++it) {
+            if (it.value()) {
+                it.value()(p, size(), camera_);
+            }
+        }
+    }
     p.end();
 }
 
@@ -564,6 +970,14 @@ bool MapWidget::hasActiveDrawPreview() const
     for (const auto& interaction : map_->interactions()) {
         auto* draw = dynamic_cast<DrawInteraction*>(interaction.get());
         if (draw && draw->active() && (draw->drawing() || draw->drawType() == DrawType::Point)) {
+            return true;
+        }
+        auto* measure = dynamic_cast<MeasureInteraction*>(interaction.get());
+        if (measure && measure->active() && (measure->isMeasuring() || measure->hasResult())) {
+            return true;
+        }
+        auto* box = dynamic_cast<BoxSelectInteraction*>(interaction.get());
+        if (box && box->active() && box->isDragging()) {
             return true;
         }
     }
@@ -611,8 +1025,7 @@ void MapWidget::drawScreenLabels()
     QPainter p(this);
     QFont baseFont = p.font();
 
-    QVector<QRectF> occupied;
-    occupied.reserve(160);
+    maplite::style::LabelDeclutterer declutter;
     int drawn = 0;
     const int maxChecked = std::min(static_cast<int>(labels.size()), 600);
     for (int i = 0; i < maxChecked && drawn < 160; ++i) {
@@ -647,17 +1060,9 @@ void MapWidget::drawScreenLabels()
             : QPointF(label.pos.x() + 4.0, label.pos.y() - 4.0 - lineH);
         const QRectF box(origin.x() - pad, origin.y() - pad,
                          textW + pad * 2.0, lineH + pad * 2.0);
-        bool collides = false;
-        for (const QRectF& r : occupied) {
-            if (r.intersects(box)) {
-                collides = true;
-                break;
-            }
-        }
-        if (collides) {
+        if (!declutter.tryAdd(box, label.priority, label.text)) {
             continue;
         }
-        occupied.append(box);
 
         // 缓存键包含文字、字号、字重、文字色、光晕色及光晕宽度，避免复用错误样式位图。
         const QString cacheKey = label.hasCustomStyle
@@ -767,6 +1172,9 @@ void MapWidget::setInertiaEnabled(bool enabled)
 
 void MapWidget::stopAnimations()
 {
+    if (map_ && map_->view()) {
+        map_->view()->cancelAnimation();
+    }
     const bool wasInertia = inertiaActive_;
     inertiaActive_ = false;
     inertiaVelX_ = 0.0;
@@ -1061,6 +1469,104 @@ bool MapWidget::loadGeoJsonFile(const QString& path)
     return true;
 }
 
+bool MapWidget::load3DTiles(const QString& urlOrLocalPath, double anchorLon, double anchorLat)
+{
+    const QString trimmed = urlOrLocalPath.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+    auto* source = new source::Tile3DSource(this);
+    source->setCacheDirectory(baseMap_ ? baseMap_->cacheDirectory() : QString());
+    source->setDiskCacheEnabled(baseMap_ ? baseMap_->diskCacheEnabled() : true);
+
+    QString name;
+    const bool isRemote = trimmed.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)
+        || trimmed.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive);
+    if (!isRemote) {
+        QString localPath = trimmed;
+        if (localPath.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
+            localPath = QUrl(localPath).toLocalFile();
+        }
+        QFileInfo fi(localPath);
+        if (fi.isDir()) {
+            fi = QFileInfo(QDir(localPath).filePath(QStringLiteral("tileset.json")));
+        }
+        if (!fi.exists() || !fi.isFile()) {
+            delete source;
+            emit tiles3DLoadFailed(QStringLiteral("3D Tiles file not found: %1").arg(localPath));
+            return false;
+        }
+        source->setLocalPath(fi.absoluteFilePath());
+        name = fi.fileName();
+    } else {
+        source->setUrl(trimmed);
+        name = QUrl(trimmed).fileName();
+        if (name.isEmpty()) name = QStringLiteral("3D Tiles");
+    }
+
+    auto layer = std::make_shared<layer::Tile3DLayer>();
+    layer->setId(QStringLiteral("tiles3d-%1").arg(++tile3DLayerCounter_));
+    layer->setName(name);
+    layer->setZIndex(15);
+    layer->setSource(source);
+    if (!qIsNaN(anchorLon) && !qIsNaN(anchorLat)) {
+        const float elev = sampleElevation(anchorLon, anchorLat);
+        layer->setAnchor(anchorLon, anchorLat,
+                         static_cast<double>(elev) * verticalExaggeration_);
+    }
+
+    connect(source, &source::Tile3DSource::tilesetLoaded, this,
+            [this, layer, source](int nodeCount) {
+                if (!layer->hasAnchor() && source->tileset()) {
+                    double lon = 0.0, lat = 0.0, h = 0.0;
+                    if (source::tilesetRootCenterWgs84(*source->tileset(), lon, lat, h)) {
+                        const float elev = sampleElevation(lon, lat);
+                        layer->setAnchor(lon, lat,
+                                         static_cast<double>(elev) * verticalExaggeration_);
+                    }
+                }
+                emit tiles3DLoaded(source->url(), nodeCount);
+                update();
+            });
+    connect(source, &source::Tile3DSource::tilesetLoadFailed, this,
+            [this](const QString& error) {
+                emit tiles3DLoadFailed(error);
+                update();
+            });
+    connect(source, &source::Tile3DSource::tileContentReady, this,
+            [this](const QString&) { update(); });
+    connect(source, &source::Tile3DSource::tileRetryRequested, this,
+            [this]() { update(); });
+
+    map_->addLayer(layer);
+    source->load();
+    update();
+    return true;
+}
+
+void MapWidget::clear3DTiles()
+{
+    const auto layers = map_->tile3DLayers();
+    for (const auto& layer : layers) {
+        if (!layer) continue;
+        if (auto* src = layer->source()) {
+            src->clear();
+            retiredTile3DSources_.push_back(src);
+            layer->setSource(nullptr);
+        }
+        map_->removeLayer(layer->id());
+    }
+    update();
+}
+
+source::Tile3DSource* MapWidget::tile3DSource() const
+{
+    if (auto layer = map_ ? map_->tile3DLayer() : nullptr) {
+        return layer->source();
+    }
+    return nullptr;
+}
+
 float MapWidget::sampleElevation(double lon, double lat) const
 {
     if (!terrain_ || !terrain_->isValid()) {
@@ -1073,14 +1579,123 @@ float MapWidget::sampleElevation(double lon, double lat) const
     return 0.f;
 }
 
+QVector<render::MapRenderer::TileLayerConfig> MapWidget::tileLayerConfigs() const
+{
+    QVector<render::MapRenderer::TileLayerConfig> out;
+    if (!map_) {
+        return out;
+    }
+    for (const auto& layer : map_->layersByZIndex()) {
+        collectTileLayerConfigs(layer, true, 1.0, out);
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const render::MapRenderer::TileLayerConfig& a,
+                        const render::MapRenderer::TileLayerConfig& b) {
+                         return a.zIndex < b.zIndex;
+                     });
+    return out;
+}
+
+void MapWidget::watchTileSource(source::TileSource* source)
+{
+    if (!source || watchedTileSources_.contains(source)) {
+        return;
+    }
+    watchedTileSources_.insert(source);
+    connect(source, &source::TileSource::sourceChanged, this, [this]() {
+        tileTexturesDirty_ = true;
+        pendingTileTextures_.clear();
+        update();
+    });
+    connect(source, &source::TileSource::renderOptionsChanged, this, [this]() {
+        // 像素比/字号变化后旧纹理与位图缓存全部失效。
+        tileTexturesDirty_ = true;
+        pendingTileTextures_.clear();
+        update();
+    });
+    connect(source, &source::TileSource::tileReady, this,
+            [this, source](TileCoord coord, QImage img) {
+                enqueueTileTexture(source, coord, img);
+            });
+    // 失败瓦片退避冷却结束后重绘，让渲染器对仍在视野内的占位瓦片重新发起请求。
+    connect(source, &source::TileSource::tileRetryRequested, this,
+            QOverload<>::of(&MapWidget::update));
+    connect(source, &QObject::destroyed, this, [this, source]() {
+        watchedTileSources_.remove(source);
+    });
+}
+
+QString MapWidget::tileLayerIdForSource(const source::TileSource* source) const
+{
+    if (!source) {
+        return QString();
+    }
+    const auto configs = tileLayerConfigs();
+    for (const auto& cfg : configs) {
+        if (cfg.source == source) {
+            return cfg.id;
+        }
+    }
+    return QString();
+}
+
+void MapWidget::enqueueTileTexture(source::TileSource* source, const TileCoord& coord,
+                                   const QImage& image)
+{
+    const QString layerId = tileLayerIdForSource(source);
+    const QString key = layerId + QLatin1Char('/')
+        + QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
+    pendingTileTextures_.insert(key, PendingTile{layerId, coord, image});
+    update();
+}
+
 void MapWidget::syncRendererSources()
 {
-    renderer_.setBaseMapSource(baseMap_);
+    const auto configs = tileLayerConfigs();
+    renderer_.setTileLayers(configs);
+    for (const auto& cfg : configs) {
+        watchTileSource(cfg.source);
+    }
+    if (baseMap_) {
+        watchTileSource(baseMap_);
+    }
     renderer_.setTerrainSource(terrain_);
     renderer_.setVerticalExaggeration(verticalExaggeration_);
     if (auto t = map_->terrainLayer()) {
         renderer_.setTerrainRenderMode(t->renderMode());
     }
+    QVector<render::Tile3DLayerConfig> tile3dConfigs;
+    if (map_) {
+        const auto layers = map_->tile3DLayers();
+        for (const auto& layer : layers) {
+            if (!layer || !layer->source()) {
+                continue;
+            }
+            render::Tile3DLayerConfig cfg;
+            cfg.layerId = layer->id();
+            cfg.source = layer->source();
+            cfg.visible = layer->visible();
+            cfg.opacity = layer->opacity();
+            if (viewMode() == ViewMode::Mode3D || layer->useGlobePlacement()) {
+                cfg.placement = source::Tile3DPlacement::globe();
+            } else {
+                double lon = layer->anchorLon();
+                double lat = layer->anchorLat();
+                if (!layer->hasAnchor()) {
+                    lon = centerLon();
+                    lat = centerLat();
+                }
+                cfg.placement = source::Tile3DPlacement::localEnu(lon, lat, layer->anchorHeight());
+            }
+            cfg.polygonOffset = layer->polygonOffsetEnabled();
+            cfg.pointSize = layer->pointSize();
+            cfg.maxScreenSpaceError = layer->maxScreenSpaceError();
+            cfg.maxVisibleTiles = layer->maxVisibleTiles();
+            cfg.memoryBudgetMB = layer->memoryBudgetMB();
+            tile3dConfigs.push_back(cfg);
+        }
+    }
+    renderer_.tile3DRenderer().setLayers(tile3dConfigs);
 }
 
 void MapWidget::initializeGL()
@@ -1192,7 +1807,7 @@ void MapWidget::paintGL()
     }
     if (!pendingTileTextures_.isEmpty()) {
         for (auto it = pendingTileTextures_.begin(); it != pendingTileTextures_.end(); ++it) {
-            renderer_.updateTileTexture(it.value().coord, it.value().image);
+            renderer_.updateTileTexture(it.value().layerId, it.value().coord, it.value().image);
         }
         pendingTileTextures_.clear();
     }
@@ -1201,7 +1816,17 @@ void MapWidget::paintGL()
         map_->setViewportSize(width(), height());
     }
     syncRendererSources();
+    if (!retiredTile3DSources_.isEmpty()) {
+        const auto retired = retiredTile3DSources_;
+        retiredTile3DSources_.clear();
+        for (auto* src : retired) {
+            if (src) src->deleteLater();
+        }
+    }
     renderer_.render(*map_, camera_);
+    if (renderer_.tile3DRenderer().hasPendingUploads()) {
+        QTimer::singleShot(0, this, [this]() { update(); });
+    }
     drawVectorFeatures();
     drawScreenLabels();
     drawScaleLineHud();
@@ -1213,6 +1838,7 @@ void MapWidget::paintGL()
             update();
         });
     }
+    emit renderComplete();
 }
 
 bool MapWidget::dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseButton button,
@@ -1264,10 +1890,13 @@ bool MapWidget::dispatchInteractionsPointerUp(const QPointF& pixel, Qt::MouseBut
 
 void MapWidget::setScaleLineEnabled(bool enabled)
 {
-    if (scaleLineEnabled_ == enabled) {
-        return;
+    if (enabled) {
+        if (!scaleLineWidget_) {
+            addScaleLineControl();
+        }
+    } else {
+        removeScaleLineControl();
     }
-    scaleLineEnabled_ = enabled;
     update();
 }
 
@@ -1407,7 +2036,7 @@ void MapWidget::drawFpsHud()
 
 void MapWidget::drawScaleLineHud()
 {
-    if (!scaleLineEnabled_ || !map_) {
+    if (scaleLineWidget_ || !map_) {
         return;
     }
     ScaleLineControl* scale = nullptr;
@@ -1446,11 +2075,12 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
         update();
         return;
     }
-    const bool orbitGesture = (event->button() == Qt::RightButton)
-        || (event->button() == Qt::MiddleButton)
-        || (event->button() == Qt::LeftButton
-            && (event->modifiers().testFlag(Qt::ShiftModifier)
-                || event->modifiers().testFlag(Qt::AltModifier)));
+    const bool orbitGesture = dragRotateEnabled_
+        && ((event->button() == Qt::RightButton)
+            || (event->button() == Qt::MiddleButton)
+            || (event->button() == Qt::LeftButton
+                && (event->modifiers().testFlag(Qt::ShiftModifier)
+                    || event->modifiers().testFlag(Qt::AltModifier))));
     if (orbitGesture) {
         rotating_ = true;
         dragging_ = false;
@@ -1470,23 +2100,55 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
         }
     }
 
-    dragging_ = true;
+    dragging_ = dragPanEnabled_;
     rotating_ = false;
     inertiaVelX_ = 0.0;
     inertiaVelY_ = 0.0;
     dragTimer_.restart();
     // 锁定当前相机平面，拖动过程中 screenToGround 使用同一高度。
     dragGroundZ_ = cameraElevation_;
-    const Coordinate g = camera_.screenToGround(lastMouse_.x(), lastMouse_.y(), cameraElevation_);
-    const Coordinate ll =
-        proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
-    const float elev = sampleElevation(ll.x, ll.y);
-    emit mapClicked(ll.x, ll.y, elev);
+    bool haveClick = false;
+    double clickLon = 0.0, clickLat = 0.0;
+    if (viewMode() == ViewMode::Mode3D) {
+        QVector3D rayOrigin, rayDir;
+        if (renderer_.screenToGlobeRay(lastMouse_.x(), lastMouse_.y(), size(), rayOrigin,
+                                       rayDir)) {
+            haveClick = intersectGlobeEllipsoid(rayOrigin, rayDir, clickLon, clickLat);
+        }
+    } else {
+        const Coordinate g =
+            camera_.screenToGround(lastMouse_.x(), lastMouse_.y(), cameraElevation_);
+        const Coordinate ll =
+            proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
+        clickLon = ll.x;
+        clickLat = ll.y;
+        haveClick = true;
+    }
+    if (haveClick) {
+        emit mapClicked(clickLon, clickLat, sampleElevation(clickLon, clickLat));
+    }
 
     const render::Ray ray = camera_.screenToRay(lastMouse_.x(), lastMouse_.y());
     const QString modelId = renderer_.pickModel(ray);
     if (!modelId.isEmpty()) {
         emit modelClicked(modelId);
+    }
+
+    // 3D Tiles picking (local ENU in 2D mode, globe scene in 3D mode).
+    render::Tile3DPickResult tile3dHit;
+    bool tile3dPicked = false;
+    if (viewMode() == ViewMode::Mode3D) {
+        QVector3D origin, dir;
+        if (renderer_.screenToGlobeRay(lastMouse_.x(), lastMouse_.y(), size(), origin, dir)) {
+            tile3dPicked = renderer_.tile3DRenderer().pickGlobe(
+                renderer_.globeRenderViewProjection(), origin, dir, lastMouse_, tile3dHit);
+        }
+    } else {
+        tile3dPicked = renderer_.tile3DRenderer().pick2D(*map_, camera_, lastMouse_, tile3dHit);
+    }
+    if (tile3dPicked && tile3dHit.hit) {
+        emit tiles3DClicked(tile3dHit.layerId, tile3dHit.tileId, tile3dHit.lon, tile3dHit.lat,
+                            tile3dHit.elev);
     }
 
     // 命中要素：按样式符号半径与几何最近点统一拾取（点/线/面）。
@@ -1557,10 +2219,19 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
             update();
         }
     }
-    const Coordinate g = camera_.screenToGround(p.x(), p.y(), cameraElevation_);
-    const Coordinate ll =
-        proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
-    emit cursorGeoMoved(ll.x, ll.y, sampleElevation(ll.x, ll.y));
+    if (viewMode() == ViewMode::Mode3D) {
+        QVector3D rayOrigin, rayDir;
+        double lon = 0.0, lat = 0.0;
+        if (renderer_.screenToGlobeRay(p.x(), p.y(), size(), rayOrigin, rayDir)
+            && intersectGlobeEllipsoid(rayOrigin, rayDir, lon, lat)) {
+            emit cursorGeoMoved(lon, lat, sampleElevation(lon, lat));
+        }
+    } else {
+        const Coordinate g = camera_.screenToGround(p.x(), p.y(), cameraElevation_);
+        const Coordinate ll =
+            proj::transform(g, map_->view()->projectionCode(), QStringLiteral("EPSG:4326"));
+        emit cursorGeoMoved(ll.x, ll.y, sampleElevation(ll.x, ll.y));
+    }
 }
 
 void MapWidget::mouseReleaseEvent(QMouseEvent* event)
@@ -1595,9 +2266,36 @@ void MapWidget::mouseDoubleClickEvent(QMouseEvent* event)
             handled = true;
         }
     }
+    if (!handled && doubleClickZoomEnabled_ && map_ && event
+        && event->button() == Qt::LeftButton && map_->view()) {
+        zoomAroundPixel(mousePos(event), map_->view()->zoom() + 1.0);
+        event->accept();
+        update();
+        return;
+    }
     if (handled) {
         update();
     }
+}
+
+void MapWidget::zoomAroundPixel(const QPointF& pixel, double zoomValue)
+{
+    if (!map_ || !map_->view()) {
+        return;
+    }
+    View* view = map_->view();
+    const double clamped = std::clamp(zoomValue, view->minZoom(), view->maxZoom());
+    const Coordinate before = map_->getCoordinateFromPixel(pixel);
+    view->setZoom(clamped);
+    if (!before.isFinite()) {
+        return;
+    }
+    const Coordinate after = map_->getCoordinateFromPixel(pixel);
+    if (!after.isFinite()) {
+        return;
+    }
+    const Coordinate c = view->center();
+    view->setCenter(Coordinate(c.x + (before.x - after.x), c.y + (before.y - after.y)));
 }
 
 void MapWidget::keyPressEvent(QKeyEvent* event)
@@ -1611,6 +2309,37 @@ void MapWidget::keyPressEvent(QKeyEvent* event)
                 return;
             }
         }
+        if (keyboardPanZoomEnabled_ && map_->view()) {
+            const double stepPx = 80.0;
+            QPointF delta;
+            double zoomDelta = 0.0;
+            switch (event->key()) {
+            case Qt::Key_Left: delta = QPointF(-stepPx, 0.0); break;
+            case Qt::Key_Right: delta = QPointF(stepPx, 0.0); break;
+            case Qt::Key_Up: delta = QPointF(0.0, -stepPx); break;
+            case Qt::Key_Down: delta = QPointF(0.0, stepPx); break;
+            case Qt::Key_Plus:
+            case Qt::Key_Equal: zoomDelta = 0.5; break;
+            case Qt::Key_Minus: zoomDelta = -0.5; break;
+            default: break;
+            }
+            if (delta.x() != 0.0 || delta.y() != 0.0) {
+                const QPointF centerPx = map_->getPixelFromCoordinate(map_->view()->center());
+                const Coordinate target = map_->getCoordinateFromPixel(centerPx + delta);
+                if (target.isFinite()) {
+                    map_->view()->setCenter(target);
+                    event->accept();
+                    update();
+                    return;
+                }
+            } else if (zoomDelta != 0.0) {
+                const QPointF centerPx = map_->getPixelFromCoordinate(map_->view()->center());
+                zoomAroundPixel(centerPx, map_->view()->zoom() + zoomDelta);
+                event->accept();
+                update();
+                return;
+            }
+        }
     }
     QOpenGLWidget::keyPressEvent(event);
 }
@@ -1619,13 +2348,1697 @@ void MapWidget::wheelEvent(QWheelEvent* event)
 {
     stopAnimations();
     const int angleY = event->angleDelta().y();
-    if (angleY == 0) {
+    if (angleY == 0 || !wheelZoomEnabled_ || !map_ || !map_->view()) {
         return;
     }
     // Proportional zoom: smooth for high-res trackpads and gentle for discrete wheel notches.
     const double steps = static_cast<double>(angleY) / 120.0;
     const double delta = std::clamp(steps * 0.15, -0.25, 0.25);
-    setZoom(zoom() + delta);
+    zoomAroundPixel(maplite::qt::wheelPos(event), map_->view()->zoom() + delta);
+    event->accept();
+}
+
+bool MapWidget::addControlWidget(QWidget* widget, ControlPosition position, const QString& id)
+{
+    if (!controlHost_) {
+        return false;
+    }
+    return controlHost_->add(widget, position, id);
+}
+
+bool MapWidget::removeControlWidget(QWidget* widget)
+{
+    if (!controlHost_ || !widget) {
+        return false;
+    }
+    if (widget == scaleLineWidget_) {
+        scaleLineWidget_ = nullptr;
+        scaleLineEnabled_ = false;
+    }
+    if (widget == zoomSliderWidget_) {
+        zoomSliderWidget_ = nullptr;
+    }
+    if (!controlHost_->remove(widget)) {
+        return false;
+    }
+    widget->deleteLater();
+    return true;
+}
+
+QWidget* MapWidget::controlWidget(const QString& id) const
+{
+    return controlHost_ ? controlHost_->byId(id) : nullptr;
+}
+
+QVector<QWidget*> MapWidget::controlWidgets() const
+{
+    return controlHost_ ? controlHost_->widgets() : QVector<QWidget*>();
+}
+
+int MapWidget::controlMargin() const
+{
+    return controlHost_ ? controlHost_->margin() : 0;
+}
+
+void MapWidget::setControlMargin(int px)
+{
+    if (controlHost_) {
+        controlHost_->setMargin(px);
+    }
+}
+
+ScaleLineWidget* MapWidget::addScaleLineControl(ControlPosition position)
+{
+    if (scaleLineWidget_) {
+        return scaleLineWidget_;
+    }
+    auto* widget = new ScaleLineWidget(this);
+    if (map_ && map_->view()) {
+        widget->setView(map_->view());
+        connect(map_->view(), &View::viewChanged, widget, &ScaleLineWidget::refresh);
+    }
+    if (!addControlWidget(widget, position, QStringLiteral("scale-line-widget"))) {
+        delete widget;
+        return nullptr;
+    }
+    scaleLineWidget_ = widget;
+    scaleLineEnabled_ = true;
+    return widget;
+}
+
+void MapWidget::removeScaleLineControl()
+{
+    scaleLineEnabled_ = false;
+    if (scaleLineWidget_) {
+        QWidget* widget = scaleLineWidget_;
+        scaleLineWidget_ = nullptr;
+        removeControlWidget(widget);
+    }
+}
+
+ZoomSliderWidget* MapWidget::addZoomSliderControl(ControlPosition position,
+                                                  Qt::Orientation orientation,
+                                                  bool showButtons)
+{
+    if (zoomSliderWidget_) {
+        return zoomSliderWidget_;
+    }
+    auto* widget = new ZoomSliderWidget(orientation, showButtons, this);
+    View* view = map_ ? map_->view() : nullptr;
+    if (view) {
+        widget->setZoomRange(view->minZoom(), view->maxZoom());
+        widget->setZoom(view->zoom());
+        connect(widget, &ZoomSliderWidget::zoomRequested, this, [this](double z) {
+            if (map_ && map_->view()) {
+                map_->view()->setZoom(z);
+            }
+        });
+        connect(view, &View::zoomChanged, widget, [widget](double z) {
+            widget->setZoom(z);
+        });
+        connect(view, &View::viewChanged, widget, [widget, this]() {
+            if (map_ && map_->view()) {
+                widget->setZoomRange(map_->view()->minZoom(), map_->view()->maxZoom());
+                widget->setZoom(map_->view()->zoom());
+            }
+        });
+    }
+    if (!addControlWidget(widget, position, QStringLiteral("zoom-slider"))) {
+        delete widget;
+        return nullptr;
+    }
+    zoomSliderWidget_ = widget;
+    return widget;
+}
+
+void MapWidget::removeZoomSliderControl()
+{
+    if (zoomSliderWidget_) {
+        QWidget* widget = zoomSliderWidget_;
+        zoomSliderWidget_ = nullptr;
+        removeControlWidget(widget);
+    }
+}
+
+void MapWidget::resizeEvent(QResizeEvent* event)
+{
+    QOpenGLWidget::resizeEvent(event);
+    if (controlHost_) {
+        controlHost_->layout();
+    }
+    updateOverlayWidgets();
+}
+
+// ---------------------------------------------------------------------------
+// Export (REQ-EXP-01)
+// ---------------------------------------------------------------------------
+
+double MapWidget::groundResolutionForScale(double scaleDenominator, double dpi)
+{
+    if (!(scaleDenominator > 0.0) || !(dpi > 0.0)) {
+        return 0.0;
+    }
+    return scaleDenominator * 0.0254 / dpi;
+}
+
+QImage MapWidget::renderToImage(const QSize& logicalSize, double pixelRatio,
+                                bool includeControls)
+{
+    if (!map_ || !map_->view()) {
+        return QImage();
+    }
+    const QSize logical = (logicalSize.isValid() && !logicalSize.isEmpty())
+        ? logicalSize : size();
+    if (logical.width() <= 0 || logical.height() <= 0) {
+        return QImage();
+    }
+    const double ratio = std::clamp(pixelRatio > 0.0 ? pixelRatio : 1.0, 0.25, 8.0);
+    const QSize physical(std::max(1, static_cast<int>(std::lround(logical.width() * ratio))),
+                         std::max(1, static_cast<int>(std::lround(logical.height() * ratio))));
+
+    QImage result;
+    bool renderedGl = false;
+    render::MapCamera cam;
+    cam.setViewportSize(logical);
+    cam.updateFromView(*map_->view(), cameraElevation_);
+
+    if (glReady_ && gl_ && context() && context()->isValid()) {
+        makeCurrent();
+        QOpenGLFramebufferObjectFormat fmt;
+        fmt.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
+        QOpenGLFramebufferObject fbo(physical, fmt);
+        if (fbo.isValid()) {
+            GLint prevFbo = 0;
+            gl_->glGetIntegerv(0x8CA6 /*GL_FRAMEBUFFER_BINDING*/, &prevFbo);
+            if (fbo.bind()) {
+                gl_->glViewport(0, 0, physical.width(), physical.height());
+                const double savedPr = renderer_.pixelRatio();
+                const double savedLs = renderer_.labelScale();
+                const bool savedLabels = renderer_.screenLabelsEnabled();
+                renderer_.setPixelRatio(ratio);
+                renderer_.setLabelScale(userDisplayScale());
+                renderer_.setScreenLabelsEnabled(screenSpaceLabelsEnabled());
+                syncRendererSources();
+                renderer_.render(*map_, cam);
+                result = fbo.toImage();
+                renderer_.setPixelRatio(savedPr);
+                renderer_.setLabelScale(savedLs);
+                renderer_.setScreenLabelsEnabled(savedLabels);
+                fbo.release();
+                renderedGl = !result.isNull();
+            }
+            gl_->glBindFramebuffer(0x8D40 /*GL_FRAMEBUFFER*/, static_cast<GLuint>(prevFbo));
+        }
+        // Restore widget paint viewport.
+        const qreal dpr = devicePixelRatioF();
+        gl_->glViewport(0, 0, static_cast<GLsizei>(width() * dpr),
+                        static_cast<GLsizei>(height() * dpr));
+        doneCurrent();
+    }
+
+    if (!renderedGl) {
+        // CPU fallback: works offscreen / without GL context.
+        result = QImage(physical, QImage::Format_ARGB32_Premultiplied);
+        result.fill(QColor(20, 34, 56));
+        QPainter painter(&result);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.scale(ratio, ratio);
+
+        const View* view = map_->view();
+        const QString viewProj = view->projectionCode();
+        const Coordinate origin = cam.origin();
+        const QMatrix4x4 vp = cam.viewProjection();
+        auto projectLocal = [&](const Coordinate& inViewProj, QPointF* out) -> bool {
+            const QVector4D clip = vp * QVector4D(static_cast<float>(inViewProj.x - origin.x),
+                                                  static_cast<float>(inViewProj.y - origin.y),
+                                                  0.f, 1.f);
+            if (std::abs(clip.w()) < 1e-9f) {
+                return false;
+            }
+            const float nx = clip.x() / clip.w();
+            const float ny = clip.y() / clip.w();
+            *out = QPointF((nx * 0.5f + 0.5f) * logical.width(),
+                           (1.0f - (ny * 0.5f + 0.5f)) * logical.height());
+            return true;
+        };
+
+        // 1) Tile layers (in z-order) drawn from memory/disk/synchronous sources.
+        const auto configs = tileLayerConfigs();
+        const Extent viewExt = view->calculateExtent(logical.width(), logical.height());
+        for (const auto& cfg : configs) {
+            if (!cfg.source || cfg.opacity <= 0.0 || cfg.minZoom > cfg.maxZoom) {
+                continue;
+            }
+            if (view->zoom() < cfg.minZoom || view->zoom() > cfg.maxZoom) {
+                continue;
+            }
+            const QString srcProj = cfg.source->projectionCode().isEmpty()
+                ? QStringLiteral("EPSG:3857") : cfg.source->projectionCode();
+            const TileGrid grid = cfg.tileGrid.resolutions().isEmpty()
+                ? TileGrid::createForProjection(srcProj) : cfg.tileGrid;
+            const int z = std::clamp(grid.zoomForResolution(view->resolution()),
+                                     grid.minZoom(), std::min(grid.maxZoom(), 20));
+            Extent srcExt = viewExt;
+            if (srcProj.compare(viewProj, Qt::CaseInsensitive) != 0) {
+                srcExt = proj::transformExtent(viewExt, viewProj, srcProj);
+            }
+            if (!srcExt.isValid()) {
+                continue;
+            }
+            const double cxw = srcExt.center().x;
+            const double cyw = srcExt.center().y;
+            const double halfSpan = 1.2 * std::max(srcExt.width(), srcExt.height()) * 0.5;
+            srcExt = Extent(cxw - halfSpan, cyw - halfSpan, cxw + halfSpan, cyw + halfSpan);
+            int minX = 0, maxX = -1, minY = 0, maxY = -1;
+            grid.tileRangeForExtent(srcExt, z, minX, maxX, minY, maxY);
+            int maxXIdx = (z >= 0 && z < 24) ? ((1 << z) - 1) : 0x7fffffff;
+            int maxYIdx = maxXIdx;
+            const double gres = grid.resolution(z);
+            if (grid.tileSize() > 0 && gres > 0.0 && grid.extent().isValid()) {
+                maxXIdx = std::max(0, static_cast<int>(std::llround(
+                    grid.extent().width() / (static_cast<double>(grid.tileSize()) * gres))) - 1);
+                maxYIdx = std::max(0, static_cast<int>(std::llround(
+                    grid.extent().height() / (static_cast<double>(grid.tileSize()) * gres))) - 1);
+            }
+            minX = std::clamp(minX, 0, maxXIdx);
+            maxX = std::clamp(maxX, 0, maxXIdx);
+            minY = std::clamp(minY, 0, maxYIdx);
+            maxY = std::clamp(maxY, 0, maxYIdx);
+            painter.save();
+            if (!cfg.viewportClip.isEmpty()) {
+                painter.setClipRect(QRectF(cfg.viewportClip.x() * logical.width(),
+                                           cfg.viewportClip.y() * logical.height(),
+                                           cfg.viewportClip.width() * logical.width(),
+                                           cfg.viewportClip.height() * logical.height()),
+                                    Qt::IntersectClip);
+            }
+            for (int ty = minY; ty <= maxY; ++ty) {
+                for (int tx = minX; tx <= maxX; ++tx) {
+                    const TileCoord tc{z, tx, ty};
+                    const Extent te = grid.tileExtent(tc);
+                    if (cfg.extentLimit.isValid() && !cfg.extentLimit.intersects(te)) {
+                        continue;
+                    }
+                    const QImage img = cfg.source->getTile(tc);
+                    if (img.isNull()) {
+                        continue;
+                    }
+                    Coordinate corners[4] = {
+                        Coordinate(te.minX, te.maxY), Coordinate(te.maxX, te.maxY),
+                        Coordinate(te.maxX, te.minY), Coordinate(te.minX, te.minY)
+                    };
+                    QPolygonF dst;
+                    bool ok = true;
+                    for (Coordinate& corner : corners) {
+                        if (srcProj.compare(viewProj, Qt::CaseInsensitive) != 0) {
+                            corner = proj::transform(corner, srcProj, viewProj);
+                            if (!corner.isFinite()) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        QPointF pt;
+                        if (!projectLocal(corner, &pt)) {
+                            ok = false;
+                            break;
+                        }
+                        dst << pt;
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    QPolygonF srcQuad;
+                    srcQuad << QPointF(0, 0) << QPointF(img.width(), 0)
+                            << QPointF(img.width(), img.height())
+                            << QPointF(0, img.height());
+                    QTransform quad;
+                    if (!QTransform::quadToQuad(srcQuad, dst, quad)) {
+                        continue;
+                    }
+                    painter.save();
+                    painter.setOpacity(std::clamp(cfg.opacity, 0.0, 1.0));
+                    painter.setTransform(quad, true);
+                    painter.drawImage(0, 0, img);
+                    painter.restore();
+                }
+            }
+            painter.restore();
+        }
+
+        // 2) Vector & vector-tile layers via the same renderer used on screen.
+        render::VectorStyleRenderer::paint(painter, *map_, cam);
+        render::HeatmapRenderer::paintLayers(painter, *map_, cam, logical);
+        render::WindFieldRenderer::paintLayers(painter, *map_, cam, logical);
+        render::GpuPointRenderer::paintCpu(painter, *map_, cam);
+        for (auto it = customLayerRenderers_.cbegin(); it != customLayerRenderers_.cend(); ++it) {
+            if (it.value()) {
+                it.value()(painter, logical, cam);
+            }
+        }
+        painter.end();
+    } else {
+        // Overlay vectors onto the GL framebuffer image.
+        QPainter painter(&result);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
+        painter.scale(ratio, ratio);
+        render::VectorStyleRenderer::paint(painter, *map_, cam);
+        render::HeatmapRenderer::paintLayers(painter, *map_, cam, logical);
+        render::WindFieldRenderer::paintLayers(painter, *map_, cam, logical);
+        painter.end();
+    }
+
+    if (includeControls && logical == size()) {
+        QPainter p(&result);
+        p.scale(ratio, ratio);
+        const auto controls = controlWidgets();
+        for (QWidget* w : controls) {
+            if (!w || !w->isVisible()) {
+                continue;
+            }
+            const QPoint pos = w->mapTo(this, QPoint(0, 0));
+            w->render(&p, pos, QRegion(), QWidget::DrawChildren);
+        }
+        p.end();
+    }
+    return result;
+}
+
+bool MapWidget::exportImage(const QString& path, const QSize& logicalSize,
+                            double pixelRatio, bool includeControls)
+{
+    if (path.isEmpty()) {
+        return false;
+    }
+    const QImage img = renderToImage(logicalSize, pixelRatio, includeControls);
+    if (img.isNull()) {
+        return false;
+    }
+    return img.save(path);
+}
+
+bool MapWidget::exportPdf(const QString& path, const QSizeF& pageSizeMm)
+{
+    if (path.isEmpty() || !(pageSizeMm.width() > 0.0) || !(pageSizeMm.height() > 0.0)) {
+        return false;
+    }
+    QPdfWriter writer(path);
+    writer.setPageSize(QPageSize(pageSizeMm, QPageSize::Millimeter));
+    writer.setResolution(150);
+    const QSize pagePx(writer.width(), writer.height());
+    const QImage img = renderToImage(pagePx, 1.0, false);
+    if (img.isNull()) {
+        return false;
+    }
+    QPainter painter(&writer);
+    painter.drawImage(0, 0, img);
+    painter.end();
+    return QFileInfo(path).exists() && QFileInfo(path).size() > 0;
+}
+
+bool MapWidget::exportImageAtScale(const QString& path, double scaleDenominator, double dpi,
+                                   const Extent& extent, bool includeControls)
+{
+    if (path.isEmpty() || !(scaleDenominator > 0.0) || !(dpi > 0.0) || !map_ || !map_->view()) {
+        return false;
+    }
+    const double res = groundResolutionForScale(scaleDenominator, dpi);
+    if (!(res > 0.0)) {
+        return false;
+    }
+    QSize logical = size();
+    if (extent.isValid() && !extent.isEmpty()) {
+        logical = QSize(std::max(1, static_cast<int>(std::ceil(extent.width() / res))),
+                        std::max(1, static_cast<int>(std::ceil(extent.height() / res))));
+    }
+    if (logical.width() <= 0 || logical.height() <= 0 || logical.width() > 16384
+        || logical.height() > 16384) {
+        return false;
+    }
+
+    View* view = map_->view();
+    const QSignalBlocker blocker(view);
+    const Coordinate savedCenter = view->center();
+    const double savedZoom = view->zoom();
+    const double savedRotation = view->rotation();
+    const double savedPitch = view->pitch();
+    const double savedMinZoom = view->minZoom();
+    const double savedMaxZoom = view->maxZoom();
+    const double savedPadT = view->paddingTop();
+    const double savedPadR = view->paddingRight();
+    const double savedPadB = view->paddingBottom();
+    const double savedPadL = view->paddingLeft();
+
+    view->setMinZoom(View::kMinZoom);
+    view->setMaxZoom(View::kMaxZoom);
+    view->clearPadding();
+    if (extent.isValid() && !extent.isEmpty()) {
+        view->setCenter(extent.center());
+    }
+    view->setResolution(res);
+    const QImage img = renderToImage(logical, 1.0, includeControls);
+
+    // Restore view state (signals blocked; force repaint once).
+    view->setMinZoom(savedMinZoom);
+    view->setMaxZoom(savedMaxZoom);
+    view->setCenter(savedCenter);
+    view->setZoom(savedZoom);
+    view->setRotation(savedRotation);
+    view->setPitch(savedPitch);
+    view->setPadding(savedPadT, savedPadR, savedPadB, savedPadL);
+
+    if (img.isNull()) {
+        return false;
+    }
+    update();
+    return img.save(path);
+}
+
+// ---------------------------------------------------------------------------
+// State persistence, URL links & bookmarks (REQ-EXP-02)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+QJsonObject baseLayerState(const layer::BaseLayer& l)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("id"), l.id());
+    o.insert(QStringLiteral("name"), l.name());
+    o.insert(QStringLiteral("type"), layerTypeToString(l.layerType()));
+    o.insert(QStringLiteral("visible"), l.visible());
+    o.insert(QStringLiteral("opacity"), l.opacity());
+    o.insert(QStringLiteral("zIndex"), l.zIndex());
+    o.insert(QStringLiteral("minZoom"), l.minZoom());
+    o.insert(QStringLiteral("maxZoom"), l.maxZoom());
+    return o;
+}
+
+void collectLayerStates(const std::shared_ptr<layer::BaseLayer>& l, QJsonArray& out)
+{
+    if (!l) {
+        return;
+    }
+    out.append(baseLayerState(*l));
+    if (auto group = std::dynamic_pointer_cast<layer::LayerGroup>(l)) {
+        for (const auto& child : group->layers()) {
+            collectLayerStates(child, out);
+        }
+    }
+}
+
+bool readFiniteNumber(const QJsonValue& v, double& out)
+{
+    if (!v.isDouble()) {
+        return false;
+    }
+    const double d = v.toDouble();
+    if (!std::isfinite(d)) {
+        return false;
+    }
+    out = d;
+    return true;
+}
+
+} // namespace
+
+QJsonObject MapWidget::saveState() const
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("version"), 1);
+    if (!map_ || !map_->view()) {
+        return o;
+    }
+    const View* v = map_->view();
+    const Coordinate ll = proj::transform(v->center(), v->projectionCode(),
+                                          QStringLiteral("EPSG:4326"));
+    o.insert(QStringLiteral("center"), QJsonArray{ll.x, ll.y});
+    o.insert(QStringLiteral("zoom"), v->zoom());
+    o.insert(QStringLiteral("rotationDeg"), v->rotation() * 180.0 / proj::kPi);
+    o.insert(QStringLiteral("pitchDeg"), v->pitch());
+    o.insert(QStringLiteral("mode"), viewMode() == ViewMode::Mode3D ? QStringLiteral("3D")
+                                                                   : QStringLiteral("2D"));
+    o.insert(QStringLiteral("projection"), v->projectionCode());
+    o.insert(QStringLiteral("padding"),
+             QJsonArray{v->paddingTop(), v->paddingRight(), v->paddingBottom(), v->paddingLeft()});
+    QJsonArray layers;
+    for (const auto& layer : map_->layersByZIndex()) {
+        collectLayerStates(layer, layers);
+    }
+    o.insert(QStringLiteral("layers"), layers);
+    return o;
+}
+
+bool MapWidget::restoreState(const QJsonObject& state, QString* error)
+{
+    auto fail = [&](const QString& msg) {
+        if (error) {
+            *error = msg;
+        }
+        return false;
+    };
+    if (!map_ || !map_->view()) {
+        return fail(QStringLiteral("map not initialized"));
+    }
+    if (state.value(QStringLiteral("version")).toInt() != 1) {
+        return fail(QStringLiteral("unsupported state version"));
+    }
+    const View* view = map_->view();
+    const QJsonArray center = state.value(QStringLiteral("center")).toArray();
+    double lon = 0.0, lat = 0.0, zoom = 0.0, rotationDeg = 0.0, pitch = 0.0;
+    if (center.size() != 2 || !readFiniteNumber(center.at(0), lon)
+        || !readFiniteNumber(center.at(1), lat)) {
+        return fail(QStringLiteral("invalid center"));
+    }
+    if (lon < -180.0 || lon > 180.0 || lat < -90.0 || lat > 90.0) {
+        return fail(QStringLiteral("center out of range"));
+    }
+    if (!readFiniteNumber(state.value(QStringLiteral("zoom")), zoom) || zoom < View::kMinZoom
+        || zoom > View::kMaxZoom) {
+        return fail(QStringLiteral("invalid zoom"));
+    }
+    const QJsonValue rotVal = state.value(QStringLiteral("rotationDeg"));
+    if (!rotVal.isUndefined() && (!readFiniteNumber(rotVal, rotationDeg)
+                                  || std::abs(rotationDeg) > 3600.0)) {
+        return fail(QStringLiteral("invalid rotation"));
+    }
+    const QJsonValue pitchVal = state.value(QStringLiteral("pitchDeg"));
+    if (!pitchVal.isUndefined()
+        && (!readFiniteNumber(pitchVal, pitch) || pitch < 0.0 || pitch > View::kMaxPitch3D)) {
+        return fail(QStringLiteral("invalid pitch"));
+    }
+    const QString modeStr = state.value(QStringLiteral("mode")).toString(QStringLiteral("2D"));
+    if (modeStr != QStringLiteral("2D") && modeStr != QStringLiteral("3D")) {
+        return fail(QStringLiteral("invalid mode"));
+    }
+    const QString projCode = state.value(QStringLiteral("projection"))
+                                 .toString(QStringLiteral("EPSG:3857")).trimmed().toUpper();
+    if (!proj::ProjectionRegistry::instance().has(projCode)) {
+        return fail(QStringLiteral("unknown projection"));
+    }
+    double pad[4] = {0.0, 0.0, 0.0, 0.0};
+    const QJsonValue padVal = state.value(QStringLiteral("padding"));
+    if (!padVal.isUndefined()) {
+        const QJsonArray pa = padVal.toArray();
+        if (pa.size() != 4) {
+            return fail(QStringLiteral("invalid padding"));
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (!readFiniteNumber(pa.at(i), pad[i]) || pad[i] < 0.0 || pad[i] > 10000.0) {
+                return fail(QStringLiteral("invalid padding"));
+            }
+        }
+    }
+
+    struct LayerUpdate {
+        QString id;
+        bool hasVisible = false; bool visible = true;
+        bool hasOpacity = false; double opacity = 1.0;
+        bool hasZIndex = false; int zIndex = 0;
+        bool hasMinZoom = false; double minZoom = 0.0;
+        bool hasMaxZoom = false; double maxZoom = 22.0;
+    };
+    QVector<LayerUpdate> updates;
+    const QJsonValue layersVal = state.value(QStringLiteral("layers"));
+    if (!layersVal.isUndefined()) {
+        if (!layersVal.isArray()) {
+            return fail(QStringLiteral("invalid layers"));
+        }
+        const QJsonArray arr = layersVal.toArray();
+        for (const QJsonValue& lv : arr) {
+            if (!lv.isObject()) {
+                return fail(QStringLiteral("invalid layer entry"));
+            }
+            const QJsonObject lo = lv.toObject();
+            LayerUpdate u;
+            u.id = lo.value(QStringLiteral("id")).toString();
+            if (u.id.isEmpty()) {
+                return fail(QStringLiteral("layer missing id"));
+            }
+            if (lo.contains(QStringLiteral("visible"))) {
+                if (!lo.value(QStringLiteral("visible")).isBool()) {
+                    return fail(QStringLiteral("invalid layer visible"));
+                }
+                u.hasVisible = true;
+                u.visible = lo.value(QStringLiteral("visible")).toBool();
+            }
+            if (lo.contains(QStringLiteral("opacity"))) {
+                if (!readFiniteNumber(lo.value(QStringLiteral("opacity")), u.opacity)
+                    || u.opacity < 0.0 || u.opacity > 1.0) {
+                    return fail(QStringLiteral("invalid layer opacity"));
+                }
+                u.hasOpacity = true;
+            }
+            if (lo.contains(QStringLiteral("zIndex"))) {
+                const QJsonValue zv = lo.value(QStringLiteral("zIndex"));
+                if (!zv.isDouble()) {
+                    return fail(QStringLiteral("invalid layer zIndex"));
+                }
+                u.hasZIndex = true;
+                u.zIndex = zv.toInt();
+            }
+            if (lo.contains(QStringLiteral("minZoom"))) {
+                if (!readFiniteNumber(lo.value(QStringLiteral("minZoom")), u.minZoom)
+                    || u.minZoom < 0.0 || u.minZoom > 22.0) {
+                    return fail(QStringLiteral("invalid layer minZoom"));
+                }
+                u.hasMinZoom = true;
+            }
+            if (lo.contains(QStringLiteral("maxZoom"))) {
+                if (!readFiniteNumber(lo.value(QStringLiteral("maxZoom")), u.maxZoom)
+                    || u.maxZoom < 0.0 || u.maxZoom > 22.0) {
+                    return fail(QStringLiteral("invalid layer maxZoom"));
+                }
+                u.hasMaxZoom = true;
+            }
+            updates.append(u);
+        }
+    }
+
+    const Coordinate centerProj = proj::transform(Coordinate(lon, lat), QStringLiteral("EPSG:4326"),
+                                                  projCode);
+    if (!centerProj.isFinite()) {
+        return fail(QStringLiteral("center cannot be transformed to projection"));
+    }
+    Q_UNUSED(view);
+
+    View* viewMut = map_->view();
+    {
+        const QSignalBlocker blocker(viewMut);
+        viewMut->setMode(modeStr == QStringLiteral("3D") ? ViewMode::Mode3D : ViewMode::Mode2D);
+        viewMut->setProjection(projCode);
+        viewMut->setCenter(centerProj);
+        viewMut->setZoom(zoom);
+        viewMut->setRotation(rotationDeg * proj::kPi / 180.0);
+        viewMut->setPitch(pitch);
+        viewMut->setPadding(pad[0], pad[1], pad[2], pad[3]);
+        for (const LayerUpdate& u : updates) {
+            auto l = map_->layerById(u.id);
+            if (!l) {
+                continue;
+            }
+            if (u.hasVisible) l->setVisible(u.visible);
+            if (u.hasOpacity) l->setOpacity(u.opacity);
+            if (u.hasMinZoom) l->setMinZoom(u.minZoom);
+            if (u.hasMaxZoom) l->setMaxZoom(u.maxZoom);
+            if (u.hasZIndex) l->setZIndex(u.zIndex);
+        }
+    }
+    emit viewChanged();
+    if (error) {
+        error->clear();
+    }
+    update();
+    return true;
+}
+
+QString MapWidget::stateToUrlQuery() const
+{
+    if (!map_ || !map_->view()) {
+        return QString();
+    }
+    const View* v = map_->view();
+    const Coordinate ll = proj::transform(v->center(), v->projectionCode(),
+                                          QStringLiteral("EPSG:4326"));
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("lon"), QString::number(ll.x, 'f', 7));
+    q.addQueryItem(QStringLiteral("lat"), QString::number(ll.y, 'f', 7));
+    q.addQueryItem(QStringLiteral("zoom"), QString::number(v->zoom(), 'f', 4));
+    q.addQueryItem(QStringLiteral("rot"),
+                   QString::number(v->rotation() * 180.0 / proj::kPi, 'f', 3));
+    q.addQueryItem(QStringLiteral("pitch"), QString::number(v->pitch(), 'f', 3));
+    q.addQueryItem(QStringLiteral("mode"),
+                   viewMode() == ViewMode::Mode3D ? QStringLiteral("3D") : QStringLiteral("2D"));
+    q.addQueryItem(QStringLiteral("proj"), v->projectionCode());
+    if (v->hasPadding()) {
+        q.addQueryItem(QStringLiteral("pad"),
+                       QStringLiteral("%1,%2,%3,%4")
+                           .arg(v->paddingTop()).arg(v->paddingRight())
+                           .arg(v->paddingBottom()).arg(v->paddingLeft()));
+    }
+    return q.toString(QUrl::FullyEncoded);
+}
+
+bool MapWidget::restoreFromUrlQuery(const QString& query, QString* error)
+{
+    auto fail = [&](const QString& msg) {
+        if (error) {
+            *error = msg;
+        }
+        return false;
+    };
+    if (query.size() > 4096) {
+        return fail(QStringLiteral("query too long"));
+    }
+    QString qs = query;
+    if (qs.startsWith(QLatin1Char('?'))) {
+        qs.remove(0, 1);
+    }
+    const QUrlQuery q(qs);
+    auto parseNumber = [&](const QString& key, double& out, bool required) -> bool {
+        if (!q.hasQueryItem(key)) {
+            return !required;
+        }
+        bool ok = false;
+        out = q.queryItemValue(key, QUrl::FullyDecoded).toDouble(&ok);
+        return ok && std::isfinite(out);
+    };
+    double lon = 0.0, lat = 0.0, zoom = 0.0, rot = 0.0, pitch = 0.0;
+    if (!parseNumber(QStringLiteral("lon"), lon, true)
+        || !parseNumber(QStringLiteral("lat"), lat, true)
+        || !parseNumber(QStringLiteral("zoom"), zoom, true)) {
+        return fail(QStringLiteral("invalid required coordinate/zoom parameter"));
+    }
+    if (!parseNumber(QStringLiteral("rot"), rot, false)
+        || !parseNumber(QStringLiteral("pitch"), pitch, false)) {
+        return fail(QStringLiteral("invalid numeric parameter"));
+    }
+    QJsonObject state;
+    state.insert(QStringLiteral("version"), 1);
+    state.insert(QStringLiteral("center"), QJsonArray{lon, lat});
+    state.insert(QStringLiteral("zoom"), zoom);
+    state.insert(QStringLiteral("rotationDeg"), rot);
+    state.insert(QStringLiteral("pitchDeg"), pitch);
+    state.insert(QStringLiteral("mode"),
+                 q.queryItemValue(QStringLiteral("mode")).isEmpty()
+                     ? QStringLiteral("2D") : q.queryItemValue(QStringLiteral("mode")));
+    state.insert(QStringLiteral("projection"),
+                 q.queryItemValue(QStringLiteral("proj")).isEmpty()
+                     ? QStringLiteral("EPSG:3857") : q.queryItemValue(QStringLiteral("proj")));
+    if (q.hasQueryItem(QStringLiteral("pad"))) {
+        const QStringList parts = q.queryItemValue(QStringLiteral("pad")).split(QLatin1Char(','));
+        if (parts.size() != 4) {
+            return fail(QStringLiteral("invalid padding"));
+        }
+        QJsonArray pa;
+        for (const QString& part : parts) {
+            bool ok = false;
+            const double d = part.toDouble(&ok);
+            if (!ok || !std::isfinite(d)) {
+                return fail(QStringLiteral("invalid padding"));
+            }
+            pa.append(d);
+        }
+        state.insert(QStringLiteral("padding"), pa);
+    }
+    return restoreState(state, error);
+}
+
+bool MapWidget::addBookmark(const QString& name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty() || trimmed.size() > 128) {
+        return false;
+    }
+    bookmarks_.insert(trimmed, saveState());
+    return true;
+}
+
+bool MapWidget::removeBookmark(const QString& name)
+{
+    return bookmarks_.remove(name.trimmed()) > 0;
+}
+
+QStringList MapWidget::bookmarks() const
+{
+    QStringList keys = bookmarks_.keys();
+    keys.sort();
+    return keys;
+}
+
+bool MapWidget::gotoBookmark(const QString& name)
+{
+    const auto it = bookmarks_.constFind(name.trimmed());
+    if (it == bookmarks_.constEnd()) {
+        return false;
+    }
+    return restoreState(it.value());
+}
+
+bool MapWidget::saveBookmarks(const QString& path) const
+{
+    if (path.isEmpty()) {
+        return false;
+    }
+    QJsonObject root;
+    for (auto it = bookmarks_.constBegin(); it != bookmarks_.constEnd(); ++it) {
+        root.insert(it.key(), it.value());
+    }
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    return f.commit();
+}
+
+bool MapWidget::loadBookmarks(const QString& path, QString* error)
+{
+    auto fail = [&](const QString& msg) {
+        if (error) {
+            *error = msg;
+        }
+        return false;
+    };
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return fail(QStringLiteral("cannot open bookmarks file"));
+    }
+    const QByteArray data = f.readAll();
+    if (data.size() > 4 * 1024 * 1024) {
+        return fail(QStringLiteral("bookmarks file too large"));
+    }
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(data, &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        return fail(QStringLiteral("invalid bookmarks JSON"));
+    }
+    const QJsonObject root = doc.object();
+    QHash<QString, QJsonObject> loaded;
+    for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
+        if (it.key().trimmed().isEmpty() || !it.value().isObject()) {
+            return fail(QStringLiteral("invalid bookmark entry"));
+        }
+        loaded.insert(it.key(), it.value().toObject());
+    }
+    bookmarks_ = loaded;
+    if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Overlay widget host (REQ-UI-03)
+// ---------------------------------------------------------------------------
+
+bool MapWidget::addOverlayWidget(const QString& id, QWidget* widget, const Coordinate& position,
+                                 OverlayPositioning positioning, const QPointF& offset)
+{
+    if (!map_ || id.isEmpty() || !widget) {
+        return false;
+    }
+    if (overlayWidgets_.contains(id) || map_->overlayById(id)) {
+        return false;
+    }
+    auto overlay = std::make_shared<Overlay>(this);
+    overlay->setId(id);
+    overlay->setPosition(position);
+    overlay->setOffset(offset);
+    overlay->setPositioning(positioning);
+    map_->addOverlay(overlay);
+    connect(overlay.get(), &Overlay::changed, this, &MapWidget::updateOverlayWidgets);
+    connect(overlay.get(), &Overlay::positionChanged, this, &MapWidget::updateOverlayWidgets);
+    widget->setParent(this);
+    if (widget->accessibleName().isEmpty()) {
+        if (!widget->toolTip().isEmpty()) {
+            widget->setAccessibleName(widget->toolTip());
+        } else {
+            widget->setAccessibleName(id);
+        }
+    }
+    widget->show();
+    widget->raise();
+    overlayWidgets_.insert(id, widget);
+    updateOverlayWidgets();
+    return true;
+}
+
+bool MapWidget::setOverlayPosition(const QString& id, const Coordinate& position)
+{
+    if (!map_) {
+        return false;
+    }
+    auto ov = map_->overlayById(id);
+    if (!ov) {
+        return false;
+    }
+    ov->setPosition(position);
+    updateOverlayWidgets();
+    return true;
+}
+
+bool MapWidget::setOverlayOffset(const QString& id, const QPointF& offset)
+{
+    if (!map_) {
+        return false;
+    }
+    auto ov = map_->overlayById(id);
+    if (!ov) {
+        return false;
+    }
+    ov->setOffset(offset);
+    updateOverlayWidgets();
+    return true;
+}
+
+bool MapWidget::setOverlayPositioning(const QString& id, OverlayPositioning positioning)
+{
+    if (!map_) {
+        return false;
+    }
+    auto ov = map_->overlayById(id);
+    if (!ov) {
+        return false;
+    }
+    ov->setPositioning(positioning);
+    updateOverlayWidgets();
+    return true;
+}
+
+bool MapWidget::removeOverlayWidget(const QString& id)
+{
+    if (!overlayWidgets_.contains(id)) {
+        return false;
+    }
+    QWidget* widget = overlayWidgets_.take(id);
+    if (map_) {
+        map_->removeOverlay(id);
+    }
+    if (widget) {
+        widget->hide();
+        widget->setParent(nullptr);
+        widget->deleteLater();
+    }
+    return true;
+}
+
+void MapWidget::hideOverlay(const QString& id)
+{
+    if (map_) {
+        if (auto ov = map_->overlayById(id)) {
+            ov->setVisible(false);
+        }
+    }
+    if (QWidget* w = overlayWidgets_.value(id, nullptr)) {
+        w->hide();
+    }
+}
+
+QWidget* MapWidget::overlayWidget(const QString& id) const
+{
+    return overlayWidgets_.value(id, nullptr);
+}
+
+QStringList MapWidget::overlayWidgetIds() const
+{
+    QStringList ids = overlayWidgets_.keys();
+    ids.sort();
+    return ids;
+}
+
+QWidget* MapWidget::showOverlayPopup(const QString& id, QWidget* content, const Coordinate& position,
+                                     OverlayPositioning positioning, const QPointF& offset)
+{
+    if (!content) {
+        return nullptr;
+    }
+    removeOverlayWidget(id);
+    if (!addOverlayWidget(id, content, position, positioning, offset)) {
+        return nullptr;
+    }
+    return content;
+}
+
+QWidget* MapWidget::showOverlayTooltip(const QString& id, const QString& text,
+                                       const Coordinate& position, int timeoutMs)
+{
+    auto* label = new QLabel(text, this);
+    label->setTextFormat(Qt::PlainText);
+    label->setWordWrap(true);
+    label->setMaximumWidth(320);
+    label->setStyleSheet(QStringLiteral(
+        "QLabel { background-color: rgba(255,255,255,240); color: #222;"
+        " border: 1px solid #9aa4b2; border-radius: 4px; padding: 6px 8px; }"));
+    label->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    label->setToolTip(text);
+    if (!showOverlayPopup(id, label, position, OverlayPositioning::BottomCenter,
+                          QPointF(0.0, -10.0))) {
+        delete label;
+        return nullptr;
+    }
+    if (timeoutMs > 0) {
+        QPointer<MapWidget> self(this);
+        QTimer::singleShot(timeoutMs, this, [self, id]() {
+            if (self) {
+                self->removeOverlayWidget(id);
+            }
+        });
+    }
+    return label;
+}
+
+void MapWidget::updateOverlayWidgets()
+{
+    if (!map_ || !map_->view() || overlayWidgets_.isEmpty()) {
+        return;
+    }
+    render::MapCamera cam;
+    cam.setViewportSize(size());
+    cam.updateFromView(*map_->view(), cameraElevation_);
+    const QMatrix4x4 vp = cam.viewProjection();
+    const Coordinate origin = cam.origin();
+    const double w = static_cast<double>(std::max(1, width()));
+    const double h = static_cast<double>(std::max(1, height()));
+    for (const auto& overlay : map_->overlays()) {
+        if (!overlay) {
+            continue;
+        }
+        QWidget* widget = overlayWidgets_.value(overlay->id(), nullptr);
+        if (!widget) {
+            continue;
+        }
+        if (!overlay->visible()) {
+            widget->hide();
+            continue;
+        }
+        const Coordinate pos = overlay->position();
+        if (!pos.isFinite()) {
+            widget->hide();
+            continue;
+        }
+        const QVector4D clip = vp * QVector4D(static_cast<float>(pos.x - origin.x),
+                                              static_cast<float>(pos.y - origin.y), 0.f, 1.f);
+        if (std::abs(clip.w()) < 1e-9f) {
+            widget->hide();
+            continue;
+        }
+        const float nx = clip.x() / clip.w();
+        const float ny = clip.y() / clip.w();
+        if (nx < -1.5f || nx > 1.5f || ny < -1.5f || ny > 1.5f) {
+            widget->hide();
+            continue;
+        }
+        const QPointF anchor((nx * 0.5 + 0.5) * w, (1.0 - (ny * 0.5 + 0.5)) * h);
+        QSizeF sz(widget->size());
+        if (sz.isEmpty()) {
+            widget->adjustSize();
+            sz = QSizeF(widget->size());
+        }
+        const QPointF topLeft = overlay->computeScreenPosition(anchor, sz);
+        widget->move(QPoint(static_cast<int>(std::lround(topLeft.x())),
+                            static_cast<int>(std::lround(topLeft.y()))));
+        widget->show();
+        widget->raise();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in controls (REQ-UI-02)
+// ---------------------------------------------------------------------------
+
+RotateControlWidget* MapWidget::addRotateControl(ControlPosition position)
+{
+    auto* w = new RotateControlWidget(this);
+    if (map_ && map_->view()) {
+        w->updateFromView(*map_->view());
+        connect(map_->view(), &View::viewChanged, w,
+                [this, w]() { if (map_ && map_->view()) w->updateFromView(*map_->view()); });
+        connect(w, &RotateControlWidget::resetRequested, this, [this]() {
+            if (map_ && map_->view()) {
+                map_->view()->setRotation(0.0);
+                map_->view()->setPitch(0.0);
+            }
+        });
+    }
+    if (!addControlWidget(w, position, QStringLiteral("rotate-control"))) {
+        delete w;
+        return nullptr;
+    }
+    return w;
+}
+
+MousePositionWidget* MapWidget::addMousePositionControl(ControlPosition position)
+{
+    auto* w = new MousePositionWidget(this);
+    connect(this, &MapWidget::cursorGeoMoved, w,
+            [w](double lon, double lat, double elev) { w->setCoordinate(lon, lat, elev); });
+    if (!addControlWidget(w, position, QStringLiteral("mouse-position-control"))) {
+        delete w;
+        return nullptr;
+    }
+    return w;
+}
+
+AttributionWidget* MapWidget::addAttributionControl(ControlPosition position)
+{
+    auto* w = new AttributionWidget(this);
+    w->setAutoCollapse(true);
+    w->addAttribution(QStringLiteral("MapLiteQt Demo"));
+    if (!addControlWidget(w, position, QStringLiteral("attribution-control"))) {
+        delete w;
+        return nullptr;
+    }
+    return w;
+}
+
+LegendWidget* MapWidget::addLegendControl(ControlPosition position)
+{
+    auto* w = new LegendWidget(this);
+    if (!addControlWidget(w, position, QStringLiteral("legend-control"))) {
+        delete w;
+        return nullptr;
+    }
+    return w;
+}
+
+OverviewMapWidget* MapWidget::addOverviewMapControl(ControlPosition position)
+{
+    auto* w = new OverviewMapWidget(this);
+    if (map_ && map_->view()) {
+        auto refresh = [this, w]() {
+            if (!map_ || !map_->view()) {
+                return;
+            }
+            Extent world = Extent::world3857();
+            const proj::Projection info =
+                proj::ProjectionRegistry::instance().get(map_->view()->projectionCode());
+            if (info.extent().isValid()) {
+                world = info.extent();
+            }
+            w->setWorldExtent(world);
+            w->setViewExtent(map_->view()->calculateExtent(std::max(1, width()),
+                                                           std::max(1, height())));
+        };
+        refresh();
+        connect(map_->view(), &View::viewChanged, w, refresh);
+        connect(w, &OverviewMapWidget::viewCenterRequested, w, [this](double x, double y) {
+            if (map_ && map_->view()) {
+                map_->view()->setCenter(Coordinate(x, y));
+            }
+        });
+    }
+    if (!addControlWidget(w, position, QStringLiteral("overview-map-control"))) {
+        delete w;
+        return nullptr;
+    }
+    return w;
+}
+
+QWidget* MapWidget::addFullscreenControl(ControlPosition position)
+{
+    auto* button = new QToolButton(this);
+    button->setAutoRaise(true);
+    button->setText(QStringLiteral("⛶"));
+    button->setToolTip(QStringLiteral("全屏 / 退出全屏"));
+    button->setAccessibleName(QStringLiteral("全屏"));
+    connect(button, &QToolButton::clicked, this, &MapWidget::toggleFullScreen);
+    if (!addControlWidget(button, position, QStringLiteral("fullscreen-control"))) {
+        delete button;
+        return nullptr;
+    }
+    return button;
+}
+
+void MapWidget::toggleFullScreen()
+{
+    if (isFullScreen()) {
+        showNormal();
+    } else {
+        showFullScreen();
+    }
+}
+
+bool MapWidget::isMapFullScreen() const
+{
+    return isFullScreen();
+}
+
+void MapWidget::updateGeolocation(double lonDeg, double latDeg, double accuracyMeters,
+                                  double headingDeg, bool visible)
+{
+    if (!map_ || !map_->view() || !std::isfinite(lonDeg) || !std::isfinite(latDeg)) {
+        return;
+    }
+    const QString id = QStringLiteral("geolocation-marker");
+    Coordinate p = proj::transform(Coordinate(lonDeg, latDeg), QStringLiteral("EPSG:4326"),
+                                   map_->view()->projectionCode());
+    if (!p.isFinite()) {
+        return;
+    }
+    QWidget* marker = overlayWidget(id);
+    if (!marker) {
+        auto* label = new QLabel(QStringLiteral("◎"), this);
+        label->setStyleSheet(QStringLiteral(
+            "QLabel { color: #1565c0; font-size: 20px; font-weight: bold;"
+            " background: rgba(255,255,255,210); border: 2px solid #1565c0;"
+            " border-radius: 12px; padding: 2px 4px; }"));
+        label->adjustSize();
+        marker = label;
+        if (!addOverlayWidget(id, marker, p, OverlayPositioning::CenterCenter)) {
+            return;
+        }
+    } else {
+        setOverlayPosition(id, p);
+    }
+    marker->setToolTip(QStringLiteral("定位: Lon %1 Lat %2%3%4")
+                           .arg(lonDeg, 0, 'f', 5).arg(latDeg, 0, 'f', 5)
+                           .arg(accuracyMeters > 0.0
+                                    ? QStringLiteral(" 精度 %1 m").arg(accuracyMeters, 0, 'f', 1)
+                                    : QString())
+                           .arg(std::isfinite(headingDeg)
+                                    ? QStringLiteral(" 朝向 %1°").arg(headingDeg, 0, 'f', 0)
+                                    : QString()));
+    if (visible) {
+        if (auto ov = map_->overlayById(id)) {
+            ov->setVisible(true);
+        }
+        marker->show();
+    } else {
+        hideOverlay(id);
+    }
+    updateOverlayWidgets();
+}
+
+// ---------------------------------------------------------------------------
+// Image layer helpers (REQ-RAS-01)
+// ---------------------------------------------------------------------------
+
+QString MapWidget::addImageLayer(const QImage& image, const Extent& extent,
+                                 const QString& sourceProjection, double opacity,
+                                 const QString& layerId)
+{
+    if (!map_ || image.isNull() || !extent.isValid() || extent.isEmpty()) {
+        return QString();
+    }
+    const QString id = layerId.trimmed().isEmpty()
+        ? QStringLiteral("image-layer-%1").arg(map_->layerCount() + 1) : layerId.trimmed();
+    map_->removeLayer(id);
+    auto* src = new source::ImageTileSource(this);
+    src->setImage(image);
+    src->setExtent(extent);
+    src->setSourceProjection(sourceProjection);
+    src->setPixelRatio(effectivePixelRatio());
+    auto layer = std::make_shared<layer::TileLayer>();
+    layer->setId(id);
+    layer->setName(QStringLiteral("影像图层"));
+    layer->setTileSource(src);
+    layer->setOpacity(opacity);
+    layer->setZIndex(2);
+    map_->addLayer(layer);
+    map_->setViewportSize(width(), height());
+    update();
+    return id;
+}
+
+QString MapWidget::addImageFileLayer(const QString& path, const Extent& extent,
+                                     const QString& sourceProjection, double opacity,
+                                     const QString& layerId)
+{
+    QImage img(path);
+    if (img.isNull()) {
+        return QString();
+    }
+    return addImageLayer(img, extent, sourceProjection, opacity, layerId);
+}
+
+QString MapWidget::addWmsLayer(const QString& url, const QVariantMap& params, double opacity,
+                               const QString& layerId)
+{
+    if (!map_ || url.trimmed().isEmpty()) {
+        return QString();
+    }
+    const QString id = layerId.trimmed().isEmpty()
+        ? QStringLiteral("wms-layer-%1").arg(map_->layerCount() + 1) : layerId.trimmed();
+    map_->removeLayer(id);
+    auto wms = std::make_shared<source::TileWMSSource>();
+    wms->setUrl(url.trimmed());
+    wms->setParams(params);
+    const proj::Projection merc =
+        proj::ProjectionRegistry::instance().get(QStringLiteral("EPSG:3857"));
+    auto* src = new source::XYZTileSource(this);
+    src->setTileUrlBuilder([wms, merc](const TileCoord& coord) {
+        return wms->getTileUrl(coord, merc, 256);
+    });
+    src->setUrlTemplate(url.trimmed());
+    // setUrlTemplate resets builder? it doesn't clear urlBuilder_, but reset source state; re-set after.
+    src->setTileUrlBuilder([wms, merc](const TileCoord& coord) {
+        return wms->getTileUrl(coord, merc, 256);
+    });
+    auto layer = std::make_shared<layer::TileLayer>();
+    layer->setId(id);
+    layer->setName(QStringLiteral("WMS 图层"));
+    layer->setTileSource(src);
+    layer->setOpacity(opacity);
+    layer->setZIndex(3);
+    map_->addLayer(layer);
+    update();
+    return id;
+}
+
+void MapWidget::setDeviceOrientation(double headingDeg)
+{
+    if (!map_ || !map_->view() || !std::isfinite(headingDeg)) {
+        return;
+    }
+    // 设备朝向以北为 0° 顺时针；地图 rotation 为逆时针正方向，故取负。
+    const double rad = -headingDeg * proj::kPi / 180.0;
+    map_->view()->setRotation(rad);
+}
+
+void MapWidget::dragEnterEvent(QDragEnterEvent* event)
+{
+    if (event && event->mimeData()
+        && (event->mimeData()->hasUrls() || event->mimeData()->hasText())) {
+        event->acceptProposedAction();
+    } else {
+        QOpenGLWidget::dragEnterEvent(event);
+    }
+}
+
+void MapWidget::dropEvent(QDropEvent* event)
+{
+    if (!event || !event->mimeData()) {
+        return;
+    }
+    const QMimeData* mime = event->mimeData();
+    QString path;
+    if (mime->hasUrls()) {
+        for (const QUrl& url : mime->urls()) {
+            if (url.isLocalFile()) {
+                path = url.toLocalFile();
+                break;
+            }
+        }
+    }
+    if (path.isEmpty()) {
+        const QString text = mime->text().trimmed();
+        if (!text.isEmpty()) {
+            // Inline GeoJSON / WKT text drop.
+            format::GeoJsonFormat geo;
+            format::GeoJsonReadOptions opt;
+            opt.dataProjection = QStringLiteral("EPSG:4326");
+            opt.featureProjection = map_->view()->projectionCode();
+            auto features = geo.readFeatures(text, opt);
+            if (features.isEmpty()) {
+                format::WktFormat wkt;
+                format::WktReadOptions wopt;
+                wopt.dataProjection = QStringLiteral("EPSG:4326");
+                wopt.featureProjection = map_->view()->projectionCode();
+                if (auto g = wkt.readGeometry(text, wopt)) {
+                    features.append(std::make_shared<Feature>(QStringLiteral("wkt-drop"), g));
+                }
+            }
+            if (!features.isEmpty()) {
+                vectorSource_->addFeatures(features);
+                emit fileDropped(QStringLiteral("<text>"));
+                event->acceptProposedAction();
+                update();
+            } else {
+                emit fileDropFailed(QStringLiteral("<text>"), QStringLiteral("无法解析拖放文本"));
+            }
+        }
+        return;
+    }
+
+    const QFileInfo fi(path);
+    const QString suffix = fi.suffix().toLower();
+    QVector<std::shared_ptr<Feature>> features;
+    QString error;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        error = QStringLiteral("无法打开文件: %1").arg(path);
+    } else {
+        const QByteArray data = file.readAll();
+        format::VectorReadOptions vopt;
+        vopt.dataProjection = QStringLiteral("EPSG:4326");
+        vopt.featureProjection = map_->view()->projectionCode();
+        if (suffix == QStringLiteral("geojson") || suffix == QStringLiteral("json")) {
+            format::GeoJsonFormat geo;
+            format::GeoJsonReadOptions opt;
+            opt.dataProjection = vopt.dataProjection;
+            opt.featureProjection = vopt.featureProjection;
+            features = geo.readFeatures(data, opt);
+        } else if (suffix == QStringLiteral("kml")) {
+            features = format::KmlFormat().readFeatures(data, vopt);
+        } else if (suffix == QStringLiteral("gpx")) {
+            features = format::GpxFormat().readFeatures(data, vopt);
+        } else if (suffix == QStringLiteral("igc")) {
+            features = format::IgcFormat().readFeatures(data, vopt);
+        } else if (suffix == QStringLiteral("osm") || suffix == QStringLiteral("xml")) {
+            features = format::OsmXmlFormat().readFeatures(data, vopt);
+        } else if (suffix == QStringLiteral("topojson")) {
+            features = format::TopoJsonFormat().readFeatures(data, vopt);
+        } else if (suffix == QStringLiteral("wkt")) {
+            format::WktFormat wkt;
+            format::WktReadOptions wopt;
+            wopt.dataProjection = vopt.dataProjection;
+            wopt.featureProjection = vopt.featureProjection;
+            if (auto g = wkt.readGeometry(QString::fromUtf8(data), wopt)) {
+                features.append(std::make_shared<Feature>(QStringLiteral("wkt-file"), g));
+            }
+        } else if (suffix == QStringLiteral("wkb")) {
+            features = format::WkbFormat().readFeatures(data, vopt);
+        } else {
+            error = QStringLiteral("不支持的文件类型: .%1").arg(suffix);
+        }
+        if (error.isEmpty() && features.isEmpty()) {
+            error = QStringLiteral("未解析到要素");
+        }
+    }
+    if (!error.isEmpty()) {
+        emit fileDropFailed(path, error);
+        return;
+    }
+    vectorSource_->addFeatures(features);
+    emit fileDropped(path);
+    map_->setViewportSize(width(), height());
+    event->acceptProposedAction();
+    update();
+}
+
+// ---------------------------------------------------------------------------
+// LAYER-03: canvas tile layer / custom layer renderer / grid debug
+// ---------------------------------------------------------------------------
+
+QString MapWidget::addCanvasTileLayer(const QString& layerId, CanvasTileFunction fn,
+                                      double opacity, int zIndex)
+{
+    if (!map_ || !fn) {
+        return QString();
+    }
+    const QString id = layerId.trimmed().isEmpty()
+        ? QStringLiteral("canvas-layer-%1").arg(map_->layerCount() + 1) : layerId.trimmed();
+    map_->removeLayer(id);
+    auto* src = new source::CanvasTileSource(this);
+    src->setRenderFunction(fn);
+    src->setPixelRatio(effectivePixelRatio());
+    auto layer = std::make_shared<layer::TileLayer>();
+    layer->setId(id);
+    layer->setName(QStringLiteral("Canvas 瓦片图层"));
+    layer->setTileSource(src);
+    layer->setOpacity(opacity);
+    layer->setZIndex(zIndex);
+    map_->addLayer(layer);
+    update();
+    return id;
+}
+
+bool MapWidget::setCustomLayerRenderer(const QString& id, CustomLayerRenderer renderer)
+{
+    if (id.isEmpty() || !renderer) {
+        return false;
+    }
+    customLayerRenderers_.insert(id, std::move(renderer));
+    update();
+    return true;
+}
+
+bool MapWidget::removeCustomLayerRenderer(const QString& id)
+{
+    const bool removed = customLayerRenderers_.remove(id) > 0;
+    if (removed) update();
+    return removed;
+}
+
+void MapWidget::setTileGridDebugEnabled(bool enabled)
+{
+    if (gridDebugEnabled_ == enabled) return;
+    gridDebugEnabled_ = enabled;
+    update();
+}
+
+// ---------------------------------------------------------------------------
+// LAYER-02: clipping / swipe / magnifier
+// ---------------------------------------------------------------------------
+
+bool MapWidget::setLayerViewportClip(const QString& layerId, const QRectF& normalizedClip)
+{
+    if (!map_) return false;
+    auto layer = map_->layerById(layerId);
+    if (!layer) return false;
+    layer->setViewportClip(normalizedClip);
+    update();
+    return true;
+}
+
+bool MapWidget::setLayerSwipe(const QString& layerId, double fraction, Qt::Orientation orientation)
+{
+    const double f = std::clamp(fraction, 0.0, 1.0);
+    if (orientation == Qt::Vertical) {
+        return setLayerViewportClip(layerId, QRectF(0.0, 0.0, f, 1.0));
+    }
+    return setLayerViewportClip(layerId, QRectF(0.0, 0.0, 1.0, f));
+}
+
+bool MapWidget::setLayerClipGeometry(const QString& layerId, std::shared_ptr<geom::Geometry> clip)
+{
+    if (!map_) return false;
+    auto layer = map_->layerById(layerId);
+    if (!layer) return false;
+    layer->setClipGeometry(std::move(clip));
+    update();
+    return true;
+}
+
+bool MapWidget::setLayerExtentLimit(const QString& layerId, const Extent& extent)
+{
+    if (!map_) return false;
+    auto layer = map_->layerById(layerId);
+    if (!layer) return false;
+    layer->setExtentLimit(extent);
+    update();
+    return true;
+}
+
+bool MapWidget::clearLayerClipping(const QString& layerId)
+{
+    if (!map_) return false;
+    auto layer = map_->layerById(layerId);
+    if (!layer) return false;
+    layer->clearViewportClip();
+    layer->clearClipGeometry();
+    layer->clearExtentLimit();
+    update();
+    return true;
+}
+
+bool MapWidget::setMagnifierEnabled(bool enabled)
+{
+    if (magnifierEnabled_ == enabled) {
+        return true;
+    }
+    magnifierEnabled_ = enabled;
+    if (!enabled) {
+        if (magnifierTimer_) {
+            magnifierTimer_->stop();
+        }
+        if (magnifierWidget_) {
+            magnifierWidget_->hide();
+            magnifierWidget_->deleteLater();
+            magnifierWidget_ = nullptr;
+        }
+        return true;
+    }
+    auto* overlay = new QLabel(this);
+    overlay->setAttribute(Qt::WA_TranslucentBackground, true);
+    overlay->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    overlay->setAlignment(Qt::AlignCenter);
+    const int side = static_cast<int>(std::lround(magnifierRadius_ * 2.0));
+    overlay->setFixedSize(side, side);
+    overlay->setGeometry(0, 0, side, side);
+    magnifierWidget_ = overlay;
+    connect(overlay, &QObject::destroyed, this, [this]() { magnifierWidget_ = nullptr; });
+    overlay->show();
+    if (!magnifierTimer_) {
+        magnifierTimer_ = new QTimer(this);
+        magnifierTimer_->setInterval(150);
+        connect(magnifierTimer_, &QTimer::timeout, this, &MapWidget::refreshMagnifier);
+    }
+    magnifierTimer_->start();
+    refreshMagnifier();
+    return true;
+}
+
+void MapWidget::setMagnifierCenter(const QPointF& pixel)
+{
+    magnifierCenter_ = pixel;
+    if (magnifierEnabled_) {
+        refreshMagnifier();
+    }
+}
+
+void MapWidget::setMagnifierOptions(double radiusPx, double zoomFactor)
+{
+    magnifierRadius_ = std::clamp(radiusPx, 30.0, 400.0);
+    magnifierZoom_ = std::clamp(zoomFactor, 1.25, 8.0);
+    if (magnifierWidget_) {
+        const int side = static_cast<int>(std::lround(magnifierRadius_ * 2.0));
+        magnifierWidget_->setFixedSize(side, side);
+        if (auto* label = qobject_cast<QLabel*>(magnifierWidget_)) {
+            label->setPixmap(QPixmap());
+        }
+    }
+    if (magnifierEnabled_) {
+        refreshMagnifier();
+    }
+}
+
+void MapWidget::refreshMagnifier()
+{
+    if (!magnifierEnabled_ || !magnifierWidget_) {
+        return;
+    }
+    const QImage snap = grabFramebuffer();
+    const int side = static_cast<int>(std::lround(magnifierRadius_ * 2.0));
+    QImage out(side, side, QImage::Format_ARGB32_Premultiplied);
+    out.fill(QColor(0, 0, 0, 110));
+    QPainter p(&out);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QPainterPath clip;
+    clip.addEllipse(QRectF(0, 0, side, side).adjusted(3, 3, -3, -3));
+    p.setClipPath(clip);
+    if (!snap.isNull() && snap.width() > 0 && snap.height() > 0) {
+        const double scaleX = static_cast<double>(snap.width()) / std::max(1, width());
+        const double scaleY = static_cast<double>(snap.height()) / std::max(1, height());
+        const QPointF c = magnifierCenter_.isNull()
+            ? QPointF(width() * 0.5, height() * 0.5) : magnifierCenter_;
+        const double srcW = side / magnifierZoom_ * scaleX;
+        const double srcH = side / magnifierZoom_ * scaleY;
+        const QRectF srcRect(c.x() * scaleX - srcW * 0.5, c.y() * scaleY - srcH * 0.5, srcW, srcH);
+        p.drawImage(QRectF(0, 0, side, side), snap, srcRect);
+    } else {
+        p.fillRect(QRectF(0, 0, side, side), QColor(30, 40, 60, 200));
+        p.setPen(Qt::white);
+        p.drawText(QRectF(0, 0, side, side), Qt::AlignCenter,
+                   QStringLiteral("放大镜 %1x").arg(magnifierZoom_, 0, 'f', 1));
+    }
+    p.setClipping(false);
+    p.setPen(QPen(QColor(255, 255, 255, 230), 2.5));
+    p.setBrush(Qt::NoBrush);
+    p.drawEllipse(QRectF(1.5, 1.5, side - 3.0, side - 3.0));
+    p.end();
+    if (auto* label = qobject_cast<QLabel*>(magnifierWidget_)) {
+        label->setPixmap(QPixmap::fromImage(out));
+        label->setMask(QRegion(0, 0, side, side, QRegion::Ellipse));
+    }
+    const double cx = magnifierCenter_.x() - side * 0.5;
+    const double cy = magnifierCenter_.y() - side * 0.5;
+    magnifierWidget_->move(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(cy)));
+    magnifierWidget_->update();
+}
+
+QString MapWidget::accessibleSummary() const
+{
+    if (!map_) return QStringLiteral("地图未初始化");
+    QStringList parts;
+    const View* v = map_->view();
+    if (v) {
+        const Coordinate ll = proj::transform(v->center(), v->projectionCode(),
+                                              QStringLiteral("EPSG:4326"));
+        parts.append(QStringLiteral("投影 %1，缩放 %2，中心经度 %3 纬度 %4")
+                         .arg(v->projectionCode()).arg(v->zoom(), 0, 'f', 2)
+                         .arg(ll.x, 0, 'f', 4).arg(ll.y, 0, 'f', 4));
+    }
+    parts.append(QStringLiteral("图层 %1 个").arg(map_->layerCount()));
+    int features = 0;
+    if (vectorSource_) features += vectorSource_->count();
+    parts.append(QStringLiteral("矢量要素 %1 个").arg(features));
+    if (const auto* w = scaleLineWidget_) {
+        parts.append(QStringLiteral("比例尺 %1").arg(w->result().label));
+    }
+    return parts.join(QStringLiteral("，"));
 }
 
 } // namespace qt

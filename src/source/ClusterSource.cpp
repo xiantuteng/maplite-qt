@@ -1,4 +1,5 @@
 #include "maplite/source/ClusterSource.h"
+#include "maplite/core/View.h"
 
 #include <QStringList>
 #include <QUuid>
@@ -64,10 +65,68 @@ void ClusterSource::updateForResolution(double resolution)
     rebuild();
 }
 
+void ClusterSource::attachToView(View* view)
+{
+    if (view_ == view) {
+        return;
+    }
+    if (view_) {
+        disconnect(view_, nullptr, this, nullptr);
+    }
+    view_ = view;
+    if (view_) {
+        connect(view_, &View::viewChanged, this, [this]() {
+            if (view_) {
+                updateForResolution(view_->resolution());
+            }
+        });
+        updateForResolution(view_->resolution());
+    }
+}
+
+View* ClusterSource::attachedView() const
+{
+    return view_.data();
+}
+
+bool ClusterSource::isClusterFeature(const Feature& feature)
+{
+    return feature.property(QStringLiteral("features"), 1).toInt() > 1
+        && feature.properties().contains(QStringLiteral("featureIds"));
+}
+
+QVector<std::shared_ptr<Feature>> ClusterSource::memberFeatures(const QString& clusterId) const
+{
+    QVector<std::shared_ptr<Feature>> out;
+    if (!source_) {
+        return out;
+    }
+    QStringList ids;
+    for (const auto& f : features()) {
+        if (f && f->id() == clusterId) {
+            ids = f->property(QStringLiteral("featureIds")).toStringList();
+            break;
+        }
+    }
+    if (ids.isEmpty()) {
+        if (auto f = source_->featureById(clusterId)) {
+            out.append(f);
+        }
+        return out;
+    }
+    for (const auto& f : source_->features()) {
+        if (f && ids.contains(f->id())) {
+            out.append(f);
+        }
+    }
+    return out;
+}
+
 void ClusterSource::rebuild()
 {
     VectorSource::clear();
     if (!source_) {
+        emit clustersChanged();
         return;
     }
 
@@ -190,6 +249,7 @@ void ClusterSource::rebuild()
     if (!out.isEmpty()) {
         VectorSource::addFeatures(out);
     }
+    emit clustersChanged();
 }
 
 } // namespace source

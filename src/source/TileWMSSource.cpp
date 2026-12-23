@@ -6,6 +6,8 @@
 #include <QStringList>
 #include <QUrl>
 #include <QUrlQuery>
+#include <QVariant>
+#include <QXmlStreamReader>
 #include <cmath>
 
 namespace maplite {
@@ -201,8 +203,190 @@ QString TileWMSSource::getTileUrl(const TileCoord& coord,
         bboxStr = formatBbox(bbox.minX, bbox.minY, bbox.maxX, bbox.maxY);
     }
     upsertQueryItemCI(query, QStringLiteral("BBOX"), bboxStr);
+
+    static const QStringList kHandled = {
+        QStringLiteral("SERVICE"), QStringLiteral("VERSION"), QStringLiteral("REQUEST"),
+        QStringLiteral("LAYERS"), QStringLiteral("STYLES"), QStringLiteral("FORMAT"),
+        QStringLiteral("TRANSPARENT"), QStringLiteral("WIDTH"), QStringLiteral("HEIGHT"),
+        QStringLiteral("SRS"), QStringLiteral("CRS"), QStringLiteral("BBOX")};
+    for (auto it = params_.cbegin(); it != params_.cend(); ++it) {
+        bool handled = false;
+        for (const QString& h : kHandled) {
+            if (it.key().compare(h, Qt::CaseInsensitive) == 0) {
+                handled = true;
+                break;
+            }
+        }
+        if (!handled && it.value().isValid()) {
+            upsertQueryItemCI(query, it.key(), it.value().toString());
+        }
+    }
     url.setQuery(query);
     return url.toString(QUrl::FullyEncoded);
+}
+
+QString TileWMSSource::getGetMapUrl(const Extent& extent, int widthPx, int heightPx,
+                                    const QString& crs, const QVariantMap& extraParams) const
+{
+    if (url_.isEmpty() || !extent.isValid() || widthPx <= 0 || heightPx <= 0) {
+        return QString();
+    }
+    const QString version = paramString(extraParams.isEmpty() ? params_ : extraParams,
+                                        QStringLiteral("VERSION"), QStringLiteral("1.3.0"));
+    const bool v13 = version.startsWith(QStringLiteral("1.3"));
+    const QString crsCode = crs.trimmed().isEmpty() ? QStringLiteral("EPSG:3857") : crs.trimmed();
+    QUrl url(url_);
+    QUrlQuery query(url);
+    upsertQueryItemCI(query, QStringLiteral("SERVICE"), QStringLiteral("WMS"));
+    upsertQueryItemCI(query, QStringLiteral("VERSION"), version);
+    upsertQueryItemCI(query, QStringLiteral("REQUEST"), QStringLiteral("GetMap"));
+    upsertQueryItemCI(query, QStringLiteral("LAYERS"),
+                      paramString(params_, QStringLiteral("LAYERS"), QString()));
+    upsertQueryItemCI(query, QStringLiteral("STYLES"),
+                      paramString(params_, QStringLiteral("STYLES"), QString()));
+    upsertQueryItemCI(query, QStringLiteral("FORMAT"),
+                      paramString(params_, QStringLiteral("FORMAT"), QStringLiteral("image/png")));
+    upsertQueryItemCI(query, QStringLiteral("TRANSPARENT"),
+                      paramString(params_, QStringLiteral("TRANSPARENT"), QStringLiteral("TRUE")));
+    upsertQueryItemCI(query, QStringLiteral("WIDTH"), QString::number(widthPx));
+    upsertQueryItemCI(query, QStringLiteral("HEIGHT"), QString::number(heightPx));
+    if (v13) {
+        upsertQueryItemCI(query, QStringLiteral("CRS"), crsCode);
+    } else {
+        upsertQueryItemCI(query, QStringLiteral("SRS"), crsCode);
+    }
+    QString bbox;
+    if (v13 && isGeographic4326(crsCode)) {
+        bbox = formatBbox(extent.minY, extent.minX, extent.maxY, extent.maxX);
+    } else {
+        bbox = formatBbox(extent.minX, extent.minY, extent.maxX, extent.maxY);
+    }
+    upsertQueryItemCI(query, QStringLiteral("BBOX"), bbox);
+    QVariantMap merged = params_;
+    for (auto it = extraParams.cbegin(); it != extraParams.cend(); ++it) {
+        merged.insert(it.key(), it.value());
+    }
+    static const QStringList kHandled = {
+        QStringLiteral("SERVICE"), QStringLiteral("VERSION"), QStringLiteral("REQUEST"),
+        QStringLiteral("LAYERS"), QStringLiteral("STYLES"), QStringLiteral("FORMAT"),
+        QStringLiteral("TRANSPARENT"), QStringLiteral("WIDTH"), QStringLiteral("HEIGHT"),
+        QStringLiteral("SRS"), QStringLiteral("CRS"), QStringLiteral("BBOX")};
+    for (auto it = merged.cbegin(); it != merged.cend(); ++it) {
+        bool handled = false;
+        for (const QString& h : kHandled) {
+            if (it.key().compare(h, Qt::CaseInsensitive) == 0) {
+                handled = true;
+                break;
+            }
+        }
+        if (!handled && it.value().isValid()) {
+            upsertQueryItemCI(query, it.key(), it.value().toString());
+        }
+    }
+    url.setQuery(query);
+    return url.toString(QUrl::FullyEncoded);
+}
+
+QString TileWMSSource::getLegendGraphicUrl(const QString& layer, const QString& style,
+                                           const QString& format, bool transparent) const
+{
+    if (url_.isEmpty()) {
+        return QString();
+    }
+    QUrl url(url_);
+    QUrlQuery query(url);
+    upsertQueryItemCI(query, QStringLiteral("SERVICE"), QStringLiteral("WMS"));
+    upsertQueryItemCI(query, QStringLiteral("REQUEST"), QStringLiteral("GetLegendGraphic"));
+    upsertQueryItemCI(query, QStringLiteral("VERSION"),
+                      paramString(params_, QStringLiteral("VERSION"), QStringLiteral("1.3.0")));
+    upsertQueryItemCI(query, QStringLiteral("FORMAT"), format);
+    upsertQueryItemCI(query, QStringLiteral("LAYER"), layer);
+    if (!style.isEmpty()) {
+        upsertQueryItemCI(query, QStringLiteral("STYLE"), style);
+    }
+    upsertQueryItemCI(query, QStringLiteral("TRANSPARENT"), transparent ? QStringLiteral("TRUE")
+                                                                         : QStringLiteral("FALSE"));
+    url.setQuery(query);
+    return url.toString(QUrl::FullyEncoded);
+}
+
+WmsCapabilities TileWMSSource::parseCapabilities(const QByteArray& xml)
+{
+    WmsCapabilities caps;
+    QXmlStreamReader reader(xml);
+    WmsLayerInfo* current = nullptr;
+    while (!reader.atEnd()) {
+        reader.readNext();
+        if (reader.isEndElement() && reader.name() == QLatin1String("Layer")) {
+            current = nullptr;
+            continue;
+        }
+        if (!reader.isStartElement()) {
+            continue;
+        }
+        const QString tag = reader.name().toString();
+        if (tag == QLatin1String("WMS_Capabilities") || tag == QLatin1String("WMT_MS_Capabilities")) {
+            caps.version = reader.attributes().value(QStringLiteral("version")).toString();
+        } else if (tag == QLatin1String("Layer")) {
+            WmsLayerInfo info;
+            info.name = reader.attributes().value(QStringLiteral("name")).toString();
+            info.title = reader.attributes().value(QStringLiteral("title")).toString();
+            caps.layers.append(info);
+            current = &caps.layers.last();
+        } else if (current) {
+            if (tag == QLatin1String("Name")) {
+                const QString name = reader.readElementText().trimmed();
+                if (current->name.isEmpty()) current->name = name;
+            } else if (tag == QLatin1String("Title")) {
+                if (current->title.isEmpty()) current->title = reader.readElementText().trimmed();
+            } else if (tag == QLatin1String("Abstract")) {
+                current->abstractText = reader.readElementText().trimmed();
+            } else if (tag == QLatin1String("CRS") || tag == QLatin1String("SRS")) {
+                const QString c = reader.readElementText().trimmed();
+                if (!c.isEmpty() && !current->crs.contains(c)) current->crs.append(c);
+            } else if (tag == QLatin1String("Format")) {
+                const QString f = reader.readElementText().trimmed();
+                if (!f.isEmpty() && !current->formats.contains(f)) current->formats.append(f);
+            } else if (tag == QLatin1String("Style")) {
+                // Style name is nested; record on Name if within Style via simple heuristic later.
+                while (reader.readNextStartElement()) {
+                    if (reader.name() == QLatin1String("Name")) {
+                        const QString sname = reader.readElementText().trimmed();
+                        if (!sname.isEmpty() && !current->styles.contains(sname)) {
+                            current->styles.append(sname);
+                        }
+                    } else {
+                        reader.skipCurrentElement();
+                    }
+                }
+            } else if (tag == QLatin1String("EX_GeographicBoundingBox")
+                       || tag == QLatin1String("LatLonBoundingBox")) {
+                double west = 0, east = 0, south = 0, north = 0;
+                if (tag == QLatin1String("LatLonBoundingBox")) {
+                    west = reader.attributes().value(QStringLiteral("minx")).toDouble();
+                    east = reader.attributes().value(QStringLiteral("maxx")).toDouble();
+                    south = reader.attributes().value(QStringLiteral("miny")).toDouble();
+                    north = reader.attributes().value(QStringLiteral("maxy")).toDouble();
+                } else {
+                    while (reader.readNextStartElement()) {
+                        const QString t = reader.name().toString();
+                        const double v = reader.readElementText().toDouble();
+                        if (t == QLatin1String("westBoundLongitude")) west = v;
+                        else if (t == QLatin1String("eastBoundLongitude")) east = v;
+                        else if (t == QLatin1String("southBoundLatitude")) south = v;
+                        else if (t == QLatin1String("northBoundLatitude")) north = v;
+                    }
+                }
+                if (west < east && south < north) {
+                    current->extent = Extent(west, south, east, north);
+                }
+            }
+        }
+    }
+    if (!caps.version.isEmpty() && caps.version.startsWith(QStringLiteral("1.3"))) {
+        // fallthrough
+    }
+    return caps;
 }
 
 } // namespace source

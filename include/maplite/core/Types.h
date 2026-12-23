@@ -30,7 +30,11 @@ enum class LayerType {
     VectorTile = 3,
     Terrain = 4,
     Model3D = 5,
-    LayerGroup = 6
+    LayerGroup = 6,
+    Tile3D = 7,
+    Heatmap = 8,
+    WindField = 9,
+    GpuPoint = 10
 };
 
 enum class TerrainRenderMode {
@@ -73,6 +77,10 @@ inline QString layerTypeToString(LayerType type)
     case LayerType::Terrain: return QStringLiteral("Terrain");
     case LayerType::Model3D: return QStringLiteral("Model3D");
     case LayerType::LayerGroup: return QStringLiteral("LayerGroup");
+    case LayerType::Tile3D: return QStringLiteral("Tile3D");
+    case LayerType::Heatmap: return QStringLiteral("Heatmap");
+    case LayerType::WindField: return QStringLiteral("WindField");
+    case LayerType::GpuPoint: return QStringLiteral("GpuPoint");
     case LayerType::Unknown: break;
     }
     return QStringLiteral("Unknown");

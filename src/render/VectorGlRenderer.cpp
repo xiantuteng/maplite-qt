@@ -975,6 +975,9 @@ void VectorGlRenderer::draw(const Map& map, const MapCamera& camera)
             if (!feature || !feature->geometry() || feature->geometry()->isEmpty()) {
                 continue;
             }
+            if (!vl->acceptsFeature(*feature, map.view() ? map.view()->resolution() : 1.0)) {
+                continue;
+            }
             const geom::Geometry& geometry = *feature->geometry();
             if (geometry.type() == GeometryType::Point || geometry.type() == GeometryType::MultiPoint) {
                 continue;
