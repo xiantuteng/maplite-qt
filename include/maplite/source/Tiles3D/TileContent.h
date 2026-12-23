@@ -4,9 +4,11 @@
 #include "maplite/source/ModelAsset.h"
 
 #include <QByteArray>
+#include <QHash>
 #include <QImage>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVector>
 #include <QVector3D>
 #include <functional>
@@ -64,6 +66,10 @@ struct Tile3DContent {
 struct GltfLoadOptions {
     /** Resolve an external resource URI (local file or prefetched bytes). Return empty on failure. */
     std::function<QByteArray(const QUrl&)> resolveResource;
+    /** Optional batch resolver: fetch several external URIs concurrently (keyed by URL string). */
+    std::function<QHash<QString, QByteArray>(const QVector<QUrl>&)> resolveResources;
+    /** Tileset asset.gltfUpAxis: "Y" (default) rotates glTF Y-up into Z-up, "Z" leaves it unchanged. */
+    QString gltfUpAxis = QStringLiteral("Y");
 };
 
 /** Parse GLB (binary glTF 2.0). */

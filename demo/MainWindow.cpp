@@ -40,6 +40,8 @@
 #include "maplite/source/ProceduralTileGenerator.h"
 #include "maplite/source/VectorTileSource.h"
 #include "maplite/source/TileSource.h"
+#include "maplite/source/Tiles3D/Tile3DSource.h"
+#include "maplite/source/Tiles3D/Tileset.h"
 #include "maplite/qt/MapControls.h"
 #include "maplite/qt/MapSyncGroup.h"
 
@@ -418,6 +420,59 @@ MainWindow::MainWindow(QWidget* parent)
         mapWidget_->setPitchDeg(50.0);
         mapWidget_->load3DTiles(QStringLiteral(
             "https://sandcastle.cesium.com/SampleData/Cesium3DTiles/Tilesets/Tileset/tileset.json"));
+    });
+    toolbar->addAction(QStringLiteral("3D Tiles URL..."), this, [this]() {
+        bool ok = false;
+        const QString url = QInputDialog::getText(
+            this, QStringLiteral("加载 3D Tiles"), QStringLiteral("tileset.json URL:"),
+            QLineEdit::Normal, QString(), &ok).trimmed();
+        if (!ok || url.isEmpty()) {
+            return;
+        }
+        // Headers can be supplied via MLQT_TILES3D_HEADERS (newline separated
+        // "Name: Value") or entered in the dialog.
+        QString headerText = qEnvironmentVariable("MLQT_TILES3D_HEADERS");
+        if (headerText.trimmed().isEmpty()) {
+            headerText = QInputDialog::getMultiLineText(
+                this, QStringLiteral("3D Tiles 请求头"),
+                QStringLiteral("每行一个 Name: Value（可留空）:"), QString(), &ok);
+            if (!ok) {
+                return;
+            }
+        }
+        QHash<QString, QString> headers;
+        for (const QString& rawLine : headerText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const int colon = rawLine.indexOf(QLatin1Char(':'));
+            if (colon > 0) {
+                headers.insert(rawLine.left(colon).trimmed(), rawLine.mid(colon + 1).trimmed());
+            }
+        }
+        mapWidget_->setVerticalExaggeration(1.0);
+        mapWidget_->setOnlineTerrainEnabled(false);
+        mapWidget_->setViewMode(maplite::ViewMode::Mode2D);
+        mapWidget_->load3DTiles(url, qQNaN(), qQNaN(), headers);
+        // Fly to the tileset root center once loaded.
+        auto* poll = new QTimer(this);
+        poll->setInterval(100);
+        connect(poll, &QTimer::timeout, this, [this, poll]() {
+            auto* src = mapWidget_->tile3DSource();
+            if (!src) {
+                return;
+            }
+            if (src->isLoaded() && src->tileset()) {
+                double lon = 0.0, lat = 0.0, h = 0.0;
+                if (maplite::source::tilesetRootCenterWgs84(*src->tileset(), lon, lat, h)) {
+                    mapWidget_->flyTo(lon, lat, 17.0, 45.0);
+                    mapWidget_->setPitchDeg(50.0);
+                }
+                poll->stop();
+                poll->deleteLater();
+            } else if (!src->isLoading() && !src->lastError().isEmpty()) {
+                poll->stop();
+                poll->deleteLater();
+            }
+        });
+        poll->start();
     });
     toolbar->addAction(QStringLiteral("飞行演示"), this, [this]() {
         const bool nearBeijing = std::abs(mapWidget_->centerLon() - 116.3974) < 1.0

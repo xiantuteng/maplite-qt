@@ -100,7 +100,7 @@ private:
                            const QString& resolvedUrl);
     void startParseTask(const QString& tileId, const QString& resolvedUrl,
                         const QByteArray& bytes, bool fromDisk, const QString& cachePath,
-                        bool externalTileset);
+                        bool externalTileset, const QString& gltfUpAxis = QStringLiteral("Y"));
     void submitParseResult(const QString& tileId, const QSharedPointer<Tile3DContent>& content,
                            const QString& error, bool fromDisk, const QString& cachePath,
                            bool externalTileset, const QSharedPointer<Tileset>& extTileset,
@@ -120,8 +120,8 @@ private:
     bool diskCacheEnabled_ = true;
     QString cacheDirectory_;
     int memoryBudgetMB_ = 256;
-    int maxConcurrent_ = 8;
-    int parseThreadCount_ = 2;
+    int maxConcurrent_ = 12;
+    int parseThreadCount_ = 4;
     int retryInitialMs_ = 500;
     int retryMaxMs_ = 30000;
     int maxRetries_ = -1; // unlimited

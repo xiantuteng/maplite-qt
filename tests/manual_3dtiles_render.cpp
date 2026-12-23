@@ -28,6 +28,16 @@ int main(int argc, char** argv)
     const QString outPath = argc > 2 ? QString::fromLocal8Bit(argv[2]) : QStringLiteral("/tmp/3dtiles_render.png");
     const bool mode3d = argc > 3 && QString::fromLocal8Bit(argv[3]) == "3d";
 
+    // Headers from env: newline separated "Name: Value" entries.
+    QHash<QString, QString> headers;
+    const QString headerEnv = qEnvironmentVariable("MLQT_TILES3D_HEADERS");
+    for (const QString& rawLine : headerEnv.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const int colon = rawLine.indexOf(QLatin1Char(':'));
+        if (colon > 0) {
+            headers.insert(rawLine.left(colon).trimmed(), rawLine.mid(colon + 1).trimmed());
+        }
+    }
+
     qt::MapWidget w;
     w.resize(1100, 760);
     w.show();
@@ -38,19 +48,35 @@ int main(int argc, char** argv)
         w.setViewMode(ViewMode::Mode3D);
     }
     const bool isLocal = !(url.startsWith("http://") || url.startsWith("https://"));
-    if (isLocal) {
-        w.flyTo(116.3974, 39.9093, 18.0, 50.0);
-    } else {
-        w.flyTo(-75.6121, 40.0425, 17.0, 50.0);
+    double lon = isLocal ? 116.3974 : -75.6121;
+    double lat = isLocal ? 39.9093 : 40.0425;
+    double zoom = isLocal ? 18.0 : 17.0;
+    double pitch = 50.0;
+    if (argc > 6) {
+        lon = QString::fromLocal8Bit(argv[4]).toDouble();
+        lat = QString::fromLocal8Bit(argv[5]).toDouble();
+        zoom = QString::fromLocal8Bit(argv[6]).toDouble();
     }
-    w.setPitchDeg(50.0);
+    if (argc > 7) {
+        pitch = QString::fromLocal8Bit(argv[7]).toDouble();
+    }
+    w.flyTo(lon, lat, zoom, pitch);
+    w.setPitchDeg(pitch);
     QObject::connect(&w, &qt::MapWidget::tiles3DLoaded, [&](const QString& u, int n) {
         qInfo() << "tiles3DLoaded" << u << n;
     });
     QObject::connect(&w, &qt::MapWidget::tiles3DLoadFailed, [&](const QString& e) {
         qWarning() << "tiles3DLoadFailed" << e;
     });
-    w.load3DTiles(url);
+    w.load3DTiles(url, qQNaN(), qQNaN(), headers);
+    if (auto* src = w.tile3DSource()) {
+        QObject::connect(src, &source::Tile3DSource::tileContentFailed, [](const QString& id, const QString& e) {
+            qWarning() << "tileContentFailed" << id << e;
+        });
+        QObject::connect(src, &source::Tile3DSource::progressChanged, [](int loaded, int requested) {
+            qInfo() << "progress" << loaded << "/" << requested;
+        });
+    }
 
     int frames = 0;
     QTimer timer;
@@ -58,13 +84,18 @@ int main(int argc, char** argv)
         ++frames;
         auto* src = w.tile3DSource();
         if (frames > 2 && src && src->isLoaded()) {
-            if (src->loadedTileCount() > 0 || frames > 20) {
+            const bool settled = src->loadedTileCount() > 0
+                && src->pendingRequestCount() == 0 && src->inflightRequestCount() == 0;
+            if (settled || frames > 120) {
                 timer.stop();
                 QTimer::singleShot(1200, [&, src]() {
                     const QImage img = w.grabFramebuffer();
                     img.save(outPath);
                     qInfo() << "saved" << outPath << img.size()
                             << "loadedTiles" << (src ? src->loadedTileCount() : -1)
+                            << "pending" << (src ? src->pendingRequestCount() : -1)
+                            << "inflight" << (src ? src->inflightRequestCount() : -1)
+                            << "lastError" << (src ? src->lastError() : QString())
                             << "visible" << w.renderer()->tile3DRenderer().visibleTileCount()
                             << "gpuEntries" << w.renderer()->tile3DRenderer().cachedGpuEntryCount();
                     app.quit();
@@ -73,8 +104,12 @@ int main(int argc, char** argv)
         }
     });
     timer.start(250);
-    QTimer::singleShot(20000, [&]() {
-        qWarning() << "timeout; loaded" << (w.tile3DSource() ? w.tile3DSource()->loadedTileCount() : -1);
+    QTimer::singleShot(60000, [&]() {
+        auto* src = w.tile3DSource();
+        qWarning() << "timeout; loaded" << (src ? src->loadedTileCount() : -1)
+                   << "pending" << (src ? src->pendingRequestCount() : -1)
+                   << "inflight" << (src ? src->inflightRequestCount() : -1)
+                   << "error" << (src ? src->lastError() : QString());
         w.grabFramebuffer().save(outPath);
         app.quit();
     });

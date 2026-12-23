@@ -297,6 +297,8 @@ private slots:
     void localEnuPlacement();
     void parseB3dmAndGlb();
     void parseTileset();
+    void gltfUpAxisZ();
+    void legacyTilesetVersion();
     void sourceLocalLoadAndRequest();
     void traversalSelectsAndRequests();
     void parseI3dm();
@@ -398,6 +400,45 @@ void Test3DTiles::parseTileset()
 
     // Invalid version fails.
     QVERIFY(!parseTilesetJson("{\"asset\":{\"version\":\"2.0\"},\"root\":{}}", QUrl(), &err));
+}
+
+void Test3DTiles::gltfUpAxisZ()
+{
+    QSharedPointer<Tile3DContent> yUp;
+    QSharedPointer<Tile3DContent> zUp;
+    QString err;
+    const QByteArray glb = buildGlb();
+    QVERIFY2(parseGlb(glb, QUrl(QStringLiteral("file:///tmp/tile.glb")), yUp, &err),
+             qPrintable(err));
+    QVERIFY(yUp);
+    // Default glTF Y-up applies Rx(+90°): Y axis maps onto Z.
+    QVERIFY(std::abs(yUp->contentToTile.m[5]) < 1e-9);
+    QVERIFY(std::abs(yUp->contentToTile.m[10]) < 1e-9);
+
+    GltfLoadOptions opts;
+    opts.gltfUpAxis = QStringLiteral("Z");
+    QVERIFY2(parseGlb(glb, QUrl(QStringLiteral("file:///tmp/tile.glb")), zUp, &err, opts),
+             qPrintable(err));
+    QVERIFY(zUp);
+    // tileset asset.gltfUpAxis="Z" leaves the content in Z-up unchanged.
+    QVERIFY(std::abs(zUp->contentToTile.m[5] - 1.0) < 1e-9);
+    QVERIFY(std::abs(zUp->contentToTile.m[10] - 1.0) < 1e-9);
+}
+
+void Test3DTiles::legacyTilesetVersion()
+{
+    const QByteArray json = QByteArrayLiteral(
+        "{\"asset\":{\"version\":\"0.0\",\"gltfUpAxis\":\"Z\"},"
+        "\"geometricError\":10,"
+        "\"root\":{\"boundingVolume\":{\"sphere\":[0,0,0,10]},"
+        "\"geometricError\":10,\"content\":{\"uri\":\"tile.b3dm\"}}}");
+    QString err;
+    auto ts = parseTilesetJson(json, QUrl(QStringLiteral("http://example.test/tileset.json")), &err);
+    QVERIFY2(ts != nullptr, qPrintable(err));
+    QCOMPARE(ts->version, QStringLiteral("0.0"));
+    QCOMPARE(ts->gltfUpAxis, QStringLiteral("Z"));
+    QVERIFY(ts->root);
+    QCOMPARE(ts->root->gltfUpAxis, QStringLiteral("Z"));
 }
 
 void Test3DTiles::sourceLocalLoadAndRequest()

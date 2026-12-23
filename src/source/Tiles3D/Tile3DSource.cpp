@@ -2,17 +2,21 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
+#include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <algorithm>
 #include <climits>
 #include <functional>
+#include <memory>
 
 namespace maplite {
 namespace source {
@@ -47,6 +51,132 @@ bool isHttpUrl(const QUrl& u)
 {
     const QString scheme = u.scheme().toLower();
     return scheme == QLatin1String("http") || scheme == QLatin1String("https");
+}
+
+QNetworkRequest makeResourceRequest(const QUrl& url, const QHash<QString, QString>& headers,
+                                    const QString& token)
+{
+    QNetworkRequest req(url);
+    req.setRawHeader("User-Agent", "MapLiteQt/0.1 (3D Tiles)");
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(15000);
+    for (auto it = headers.begin(); it != headers.end(); ++it) {
+        req.setRawHeader(it.key().toUtf8(), it.value().toUtf8());
+    }
+    if (!token.isEmpty()) {
+        req.setRawHeader("Authorization", QByteArray("Bearer ") + token.toUtf8());
+    }
+    return req;
+}
+
+/** Blocking GET for glTF external resources (images/buffers) on a parse worker thread. */
+QByteArray fetchResourceBlocking(QNetworkAccessManager& nam, const QUrl& url,
+                                 const QHash<QString, QString>& headers,
+                                 const QString& token, QString* error)
+{
+    QNetworkReply* reply = nam.get(makeResourceRequest(url, headers, token));
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    bool timedOut = false;
+    QObject::connect(&timer, &QTimer::timeout, &loop, [&]() {
+        timedOut = true;
+        reply->abort();
+        loop.quit();
+    });
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    timer.start(15000);
+    if (!reply->isFinished()) {
+        loop.exec();
+    }
+    QByteArray data;
+    if (timedOut) {
+        if (error) *error = QStringLiteral("request timed out");
+    } else if (reply->error() != QNetworkReply::NoError) {
+        if (error) *error = reply->errorString();
+    } else {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status >= 200 && status < 300) {
+            data = reply->readAll();
+        } else if (error) {
+            *error = QStringLiteral("HTTP %1").arg(status);
+        }
+    }
+    reply->disconnect();
+    delete reply;
+    return data;
+}
+
+/** Fetch all external glTF resources concurrently (one QNAM request per URI). */
+QHash<QString, QByteArray> fetchResourcesConcurrent(QNetworkAccessManager& nam,
+                                                    const QVector<QUrl>& urls,
+                                                    const QHash<QString, QString>& headers,
+                                                    const QString& token)
+{
+    QHash<QString, QByteArray> out;
+    QVector<QNetworkReply*> replies;
+    QHash<QNetworkReply*, QString> keys;
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    int remaining = 0;
+    bool timedOut = false;
+    auto handleFinished = [&](QNetworkReply* r) {
+        if (!keys.contains(r)) {
+            return;
+        }
+        const QString key = keys.take(r);
+        if (!timedOut && r->error() == QNetworkReply::NoError) {
+            const int status = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status >= 200 && status < 300) {
+                out.insert(key, r->readAll());
+            }
+        }
+        if (--remaining <= 0) {
+            loop.quit();
+        }
+    };
+    for (const QUrl& url : urls) {
+        if (url.isLocalFile()) {
+            QFile f(url.toLocalFile());
+            if (f.open(QIODevice::ReadOnly)) {
+                out.insert(url.toString(), f.readAll());
+            }
+        } else if (isHttpUrl(url)) {
+            QNetworkReply* r = nam.get(makeResourceRequest(url, headers, token));
+            replies.push_back(r);
+            keys.insert(r, url.toString());
+            ++remaining;
+            QObject::connect(r, &QNetworkReply::finished, &loop,
+                             [&, r]() { handleFinished(r); });
+            if (r->isFinished()) {
+                handleFinished(r);
+            }
+        }
+    }
+    if (replies.isEmpty()) {
+        return out;
+    }
+    QObject::connect(&timer, &QTimer::timeout, &loop, [&]() {
+        timedOut = true;
+        for (QNetworkReply* r : replies) {
+            if (keys.contains(r)) {
+                r->abort();
+            }
+        }
+        loop.quit();
+    });
+    timer.start(30000);
+    if (remaining > 0) {
+        loop.exec();
+    }
+    timer.stop();
+    for (QNetworkReply* r : replies) {
+        r->disconnect();
+        delete r;
+    }
+    return out;
 }
 
 } // namespace
@@ -451,12 +581,14 @@ void Tile3DSource::drainPendingQueue()
         const QUrl qurl(resolved);
         const bool external = node->contentIsExternalTileset;
         if (isLocalUrl(qurl)) {
-            startParseTask(bestId, resolved, QByteArray(), false, QString(), external);
+            startParseTask(bestId, resolved, QByteArray(), false, QString(), external,
+                           node->gltfUpAxis);
             continue;
         }
         const QString cachePath = diskCacheEnabled_ ? cacheFilePath(resolved) : QString();
         if (!cachePath.isEmpty() && QFile::exists(cachePath)) {
-            startParseTask(bestId, resolved, QByteArray(), true, cachePath, external);
+            startParseTask(bestId, resolved, QByteArray(), true, cachePath, external,
+                           node->gltfUpAxis);
             continue;
         }
         startContentFetch(bestId, node, resolved);
@@ -508,17 +640,21 @@ void Tile3DSource::handleContentReply(QNetworkReply* reply, const QString& tileI
     }
     const QString resolved = resolvedUrlString(node->content->resolvedUrl);
     const QString cachePath = diskCacheEnabled_ ? cacheFilePath(resolved) : QString();
-    startParseTask(tileId, resolved, bytes, false, cachePath, node->contentIsExternalTileset);
+    startParseTask(tileId, resolved, bytes, false, cachePath, node->contentIsExternalTileset,
+                   node->gltfUpAxis);
     drainPendingQueue();
 }
 
 void Tile3DSource::startParseTask(const QString& tileId, const QString& resolvedUrl,
                                   const QByteArray& bytes, bool fromDisk,
-                                  const QString& cachePath, bool externalTileset)
+                                  const QString& cachePath, bool externalTileset,
+                                  const QString& gltfUpAxis)
 {
     parseTasks_.insert(tileId);
+    const QHash<QString, QString> requestHeaders = headers_;
+    const QString token = token_;
     auto task = new FunctionRunnable([this, tileId, resolvedUrl, bytes, fromDisk, cachePath,
-                                      externalTileset]() {
+                                      externalTileset, gltfUpAxis, requestHeaders, token]() {
         QByteArray data = bytes;
         QString readError;
         if (data.isEmpty()) {
@@ -551,13 +687,22 @@ void Tile3DSource::startParseTask(const QString& tileId, const QString& resolved
             if (externalTileset) {
                 extTileset = parseTilesetJson(data, QUrl(resolvedUrl), &err);
             } else {
+                auto nam = std::make_shared<QNetworkAccessManager>();
                 GltfLoadOptions opts;
-                opts.resolveResource = [](const QUrl& url) -> QByteArray {
+                opts.gltfUpAxis = gltfUpAxis;
+                opts.resolveResource = [nam, requestHeaders, token](const QUrl& url) -> QByteArray {
                     if (url.isLocalFile()) {
                         QFile f(url.toLocalFile());
                         if (f.open(QIODevice::ReadOnly)) return f.readAll();
+                        return {};
+                    }
+                    if (isHttpUrl(url)) {
+                        return fetchResourceBlocking(*nam, url, requestHeaders, token, nullptr);
                     }
                     return {};
+                };
+                opts.resolveResources = [nam, requestHeaders, token](const QVector<QUrl>& urls) {
+                    return fetchResourcesConcurrent(*nam, urls, requestHeaders, token);
                 };
                 parseTileContent(data, QUrl(resolvedUrl), content, &err, opts);
             }

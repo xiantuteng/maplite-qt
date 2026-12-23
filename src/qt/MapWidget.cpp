@@ -1469,7 +1469,8 @@ bool MapWidget::loadGeoJsonFile(const QString& path)
     return true;
 }
 
-bool MapWidget::load3DTiles(const QString& urlOrLocalPath, double anchorLon, double anchorLat)
+bool MapWidget::load3DTiles(const QString& urlOrLocalPath, double anchorLon, double anchorLat,
+                            const QHash<QString, QString>& headers)
 {
     const QString trimmed = urlOrLocalPath.trimmed();
     if (trimmed.isEmpty()) {
@@ -1478,6 +1479,7 @@ bool MapWidget::load3DTiles(const QString& urlOrLocalPath, double anchorLon, dou
     auto* source = new source::Tile3DSource(this);
     source->setCacheDirectory(baseMap_ ? baseMap_->cacheDirectory() : QString());
     source->setDiskCacheEnabled(baseMap_ ? baseMap_->diskCacheEnabled() : true);
+    source->setHeaders(headers);
 
     QString name;
     const bool isRemote = trimmed.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)

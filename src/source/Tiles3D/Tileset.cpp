@@ -214,7 +214,8 @@ QSharedPointer<Tileset> parseTilesetJson(const QByteArray& json,
     const QJsonObject rootObj = doc.object();
     const QJsonObject asset = rootObj.value(QStringLiteral("asset")).toObject();
     const QString version = asset.value(QStringLiteral("version")).toString();
-    if (version.isEmpty() || !version.startsWith(QLatin1String("1."))) {
+    if (version.isEmpty()
+        || (!version.startsWith(QLatin1String("1.")) && !version.startsWith(QLatin1String("0.")))) {
         if (error) {
             *error = QStringLiteral("unsupported 3D Tiles asset.version: '%1'").arg(version);
         }
@@ -229,6 +230,9 @@ QSharedPointer<Tileset> parseTilesetJson(const QByteArray& json,
     auto ts = QSharedPointer<Tileset>::create();
     ts->version = version;
     ts->baseUrl = baseUrl.toString();
+    const QString upAxis = asset.value(QStringLiteral("gltfUpAxis")).toString();
+    ts->gltfUpAxis = upAxis.compare(QStringLiteral("Z"), Qt::CaseInsensitive) == 0
+        ? QStringLiteral("Z") : QStringLiteral("Y");
     ts->geometricError = rootObj.value(QStringLiteral("geometricError")).toDouble(0.0);
 
     const QJsonArray used = rootObj.value(QStringLiteral("extensionsUsed")).toArray();
@@ -248,6 +252,7 @@ QSharedPointer<Tileset> parseTilesetJson(const QByteArray& json,
         std::function<void(const QSharedPointer<Tile3DNode>&)> indexNode =
             [&](const QSharedPointer<Tile3DNode>& n) {
                 if (!n) return;
+                n->gltfUpAxis = ts->gltfUpAxis;
                 ts->nodeIndex.insert(n->id, n);
                 for (const auto& child : n->children) indexNode(child);
             };

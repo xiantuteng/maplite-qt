@@ -45,6 +45,8 @@ struct Tile3DNode {
     QVector<QSharedPointer<TileContentRef>> contents; // 3D Tiles 1.1 multiple contents
     bool contentIsExternalTileset = false;
     bool externalTilesetLoaded = false;
+    /** glTF up-axis declared by the owning tileset ("Y" or "Z"). */
+    QString gltfUpAxis = QStringLiteral("Y");
 
     enum class LoadState { Empty, Requested, Loading, Ready, Failed };
     LoadState state = LoadState::Empty;
@@ -61,6 +63,7 @@ struct Tile3DNode {
 struct Tileset {
     QString version;
     QString baseUrl;
+    QString gltfUpAxis = QStringLiteral("Y");
     double geometricError = 0.0;
     QSharedPointer<Tile3DNode> root;
     QStringList extensionsUsed;

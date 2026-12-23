@@ -8,7 +8,7 @@
 
 - CMake ≥ 3.16、Ninja、C++17 编译器
 - **Qt 5.15+** 或 **Qt 6.x**（`Core` / `Gui` / `Widgets` / `Network` / `Sql` / `Test`；Qt 6 另需 `OpenGL` / `OpenGLWidgets`）
-- 可选：GDAL、Assimp、PROJ、zlib
+- 可选：GDAL、Assimp、PROJ、zlib、Draco（启用 `KHR_draco_mesh_compression` 解码，macOS 可 `brew install draco`）
 
 ## 构建与测试
 
@@ -58,16 +58,17 @@ ctest --test-dir build-qt5 --output-on-failure
 ### 3D Tiles（3D Tiles 1.0/1.1 常用子集）
 
 - 支持 `tileset.json`（显式树、`box`/`sphere`/`region` 包围体、tile `transform`、`refine` ADD/REPLACE、外部 tileset）以及 `b3dm` / `i3dm` / `pnts` / `cmpt` / GLB/glTF 内容；
-- 支持本地 `tileset.json` 与在线 HTTP(S) 服务（可配置 token/headers/磁盘缓存/失败退避重试），内置轻量 GLB/glTF 解析器（baseColor、纹理、alphaMode、doubleSided、顶点色、节点变换），不要求 Assimp；
+- 支持本地 `tileset.json` 与在线 HTTP(S) 服务（可配置 token/headers/磁盘缓存/失败退避重试），内置轻量 GLB/glTF 解析器（baseColor、纹理、alphaMode、doubleSided、顶点色、节点变换、`asset.gltfUpAxis` Y/Z、外部图片/缓冲并发预取），不要求 Assimp；检测到 Draco 时支持 `KHR_draco_mesh_compression`，未检测到时给出明确错误；
 - 基于几何误差的屏幕空间误差（SSE）LOD 遍历、父瓦片占位、视锥裁剪、异步解析与每帧上传预算、GPU/CPU 缓存 LRU 淘汰；
 - **局部 ENU 模式**（2D 倾斜视图，EPSG:3857，复用现有 `MapCamera` RTE 与地形深度）与 **球面 3D 模式**（WGS84 椭球地球 + `GlobeCamera`，ECEF/a 场景坐标），切换 2D/3D 时自动切换放置模式；
 - 支持图层显隐/透明度、3D 拾取（`tiles3DClicked`）与 3D 模式下光标/点击经纬度修正；
 - 免费在线示例服务（无需 token）：
   `https://sandcastle.cesium.com/SampleData/Cesium3DTiles/Tilesets/Tileset/tileset.json`；
 - 本地演示数据：`assets/tiles3d/demo/tileset.json`（带纹理的建筑盒体）；
-- Demo 工具栏“加载3D Tiles”（本地）与“在线3D Tiles”（加载上述 Cesium 示例并定位）；
+- Demo 工具栏“加载3D Tiles”（本地）、“在线3D Tiles”（加载上述 Cesium 示例并定位）与“3D Tiles URL...”（自定义 URL，可通过 `MLQT_TILES3D_HEADERS` 环境变量或对话框按行传入 `Name: Value` 请求头，例如 Authorization/Cookie）；加载完成后自动定位到根节点中心；
+- API：`MapWidget::load3DTiles(urlOrLocalPath, anchorLon, anchorLat, headers)`；
 - 测试：`test_3dtiles`（Ecef/ENU、tileset/b3dm/i3dm/pnts/cmpt/GLB 解析、外部 tileset、SSE 遍历、本地加载；设置 `MLQT_TEST_ONLINE=1` 可运行在线服务用例）；
-- 手动渲染验证：`./build-qt6/manual_3dtiles_render <url或本地路径> <输出png> [3d]`；
+- 手动渲染验证：`./build-qt6/manual_3dtiles_render <url或本地路径> <输出png> [2d|3d] [lon lat zoom pitch]`（请求头通过 `MLQT_TILES3D_HEADERS` 环境变量按行传入）；
 - 性能基准：`./build-qt6/benchmark_3dtiles [url或本地路径] [3d]`（输出加载耗时、平均帧耗时/FPS、遍历耗时、GPU 缓存占用）。
 
 ### 帧率显示

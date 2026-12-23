@@ -14,6 +14,13 @@
 #include <cmath>
 #include <cstring>
 
+#ifdef MLQT_HAVE_DRACO
+#include <draco/attributes/point_attribute.h>
+#include <draco/compression/decode.h>
+#include <draco/core/decoder_buffer.h>
+#include <draco/mesh/mesh.h>
+#endif
+
 namespace maplite {
 namespace source {
 namespace {
@@ -374,6 +381,108 @@ Mat4d gltfYUpToZUp()
     return r;
 }
 
+#ifdef MLQT_HAVE_DRACO
+bool dracoAttributeToFloats(const draco::PointAttribute* attr, int pointCount,
+                            int wantComponents, std::vector<float>& out)
+{
+    if (!attr || pointCount <= 0 || wantComponents <= 0) {
+        return false;
+    }
+    const int comps = attr->num_components();
+    if (comps <= 0) {
+        return false;
+    }
+    out.assign(static_cast<size_t>(pointCount) * wantComponents, 0.f);
+    std::vector<float> tmp(static_cast<size_t>(comps), 0.f);
+    for (int i = 0; i < pointCount; ++i) {
+        const draco::AttributeValueIndex avi = attr->mapped_index(draco::PointIndex(i));
+        if (!attr->ConvertValue(avi, static_cast<int8_t>(comps), tmp.data())) {
+            return false;
+        }
+        for (int c = 0; c < wantComponents; ++c) {
+            out[static_cast<size_t>(i) * wantComponents + c] =
+                c < comps ? tmp[static_cast<size_t>(c)] : 0.f;
+        }
+    }
+    return true;
+}
+
+bool decodeDracoPrimitive(const QByteArray& compressed, const QJsonObject& dracoAttrs,
+                          std::vector<float>& pos, int& vcount,
+                          std::vector<float>& normals, bool& hasNormals,
+                          std::vector<float>& uvs, bool& hasUv,
+                          std::vector<float>& colors, int& colorComps, bool& hasColors,
+                          std::vector<uint32_t>& indices, QString* error)
+{
+    hasNormals = false;
+    hasUv = false;
+    hasColors = false;
+    colorComps = 0;
+    vcount = 0;
+    if (compressed.isEmpty()) {
+        if (error) *error = QStringLiteral("empty Draco bufferView");
+        return false;
+    }
+    draco::DecoderBuffer buffer;
+    buffer.Init(compressed.constData(), compressed.size());
+    draco::Decoder decoder;
+    auto decoded = decoder.DecodeMeshFromBuffer(&buffer);
+    if (!decoded.ok()) {
+        if (error) *error = QStringLiteral("Draco decode failed: %1")
+                                .arg(QString::fromStdString(decoded.status().error_msg_string()));
+        return false;
+    }
+    std::unique_ptr<draco::Mesh> mesh = std::move(decoded).value();
+    if (!mesh || mesh->num_points() <= 0) {
+        if (error) *error = QStringLiteral("Draco mesh is empty");
+        return false;
+    }
+    const int pointCount = static_cast<int>(mesh->num_points());
+    auto attrFor = [&](const char* name) -> const draco::PointAttribute* {
+        const QJsonValue v = dracoAttrs.value(QLatin1String(name));
+        if (!v.isDouble()) {
+            return nullptr;
+        }
+        const int uid = v.toInt(-1);
+        if (uid < 0) {
+            return nullptr;
+        }
+        return mesh->GetAttributeByUniqueId(static_cast<uint32_t>(uid));
+    };
+    const draco::PointAttribute* posAttr = attrFor("POSITION");
+    if (!posAttr || !dracoAttributeToFloats(posAttr, pointCount, 3, pos)) {
+        if (error) *error = QStringLiteral("Draco primitive missing POSITION attribute");
+        return false;
+    }
+    vcount = pointCount;
+    if (const draco::PointAttribute* a = attrFor("NORMAL")) {
+        hasNormals = dracoAttributeToFloats(a, pointCount, 3, normals);
+    }
+    if (const draco::PointAttribute* a = attrFor("TEXCOORD_0")) {
+        hasUv = dracoAttributeToFloats(a, pointCount, 2, uvs);
+    }
+    if (const draco::PointAttribute* a = attrFor("COLOR_0")) {
+        colorComps = std::clamp<int>(a->num_components(), 1, 4);
+        hasColors = dracoAttributeToFloats(a, pointCount, colorComps, colors);
+    }
+    const uint32_t faceCount = mesh->num_faces();
+    indices.clear();
+    indices.reserve(static_cast<size_t>(faceCount) * 3);
+    for (uint32_t f = 0; f < faceCount; ++f) {
+        const draco::Mesh::Face& face = mesh->face(draco::FaceIndex(f));
+        for (int c = 0; c < 3; ++c) {
+            const uint32_t pi = face[c].value();
+            if (pi >= static_cast<uint32_t>(pointCount)) {
+                if (error) *error = QStringLiteral("Draco face references invalid point");
+                return false;
+            }
+            indices.push_back(pi);
+        }
+    }
+    return !indices.empty();
+}
+#endif
+
 bool parseGltfJson(const QByteArray& json,
                    const QByteArray& bin,
                    const QUrl& baseUrl,
@@ -400,13 +509,23 @@ bool parseGltfJson(const QByteArray& json,
     }
 
     const QJsonArray req = g.root.value(QStringLiteral("extensionsRequired")).toArray();
-    const QStringList supported = {QStringLiteral("CESIUM_RTC"),
-                                   QStringLiteral("KHR_materials_unlit"),
-                                   QStringLiteral("KHR_texture_transform")};
+    QStringList supported = {QStringLiteral("CESIUM_RTC"),
+                             QStringLiteral("KHR_materials_unlit"),
+                             QStringLiteral("KHR_texture_transform")};
+#ifdef MLQT_HAVE_DRACO
+    supported.push_back(QStringLiteral("KHR_draco_mesh_compression"));
+#endif
     for (const QJsonValue& v : req) {
         const QString name = v.toString();
         if (!supported.contains(name)) {
-            if (error) *error = QStringLiteral("unsupported required glTF extension: %1").arg(name);
+            if (error) {
+                if (name == QLatin1String("KHR_draco_mesh_compression")) {
+                    *error = QStringLiteral(
+                        "KHR_draco_mesh_compression is not supported (Draco library not enabled at build time)");
+                } else {
+                    *error = QStringLiteral("unsupported required glTF extension: %1").arg(name);
+                }
+            }
             return false;
         }
     }
@@ -420,6 +539,39 @@ bool parseGltfJson(const QByteArray& json,
 
     // Buffers
     const QJsonArray buffers = g.root.value(QStringLiteral("buffers")).toArray();
+    const QJsonArray images = g.root.value(QStringLiteral("images")).toArray();
+
+    // Batch-prefetch external buffers/images concurrently (remote textures dominate load time).
+    QHash<QString, QByteArray> prefetched;
+    if (options.resolveResources) {
+        QVector<QUrl> urls;
+        auto collect = [&](const QString& uri) {
+            if (uri.isEmpty() || uri.startsWith(QLatin1String("data:"), Qt::CaseInsensitive)) {
+                return;
+            }
+            urls.push_back(baseUrl.resolved(QUrl(uri)));
+        };
+        for (const QJsonValue& bv : buffers) {
+            collect(bv.toObject().value(QStringLiteral("uri")).toString());
+        }
+        for (const QJsonValue& iv : images) {
+            collect(iv.toObject().value(QStringLiteral("uri")).toString());
+        }
+        if (!urls.isEmpty()) {
+            prefetched = options.resolveResources(urls);
+        }
+    }
+    if (!prefetched.isEmpty()) {
+        const auto baseResolver = options.resolveResource;
+        g.options.resolveResource = [prefetched, baseResolver](const QUrl& url) -> QByteArray {
+            const auto it = prefetched.constFind(url.toString());
+            if (it != prefetched.constEnd()) {
+                return it.value();
+            }
+            return baseResolver ? baseResolver(url) : QByteArray();
+        };
+    }
+
     g.buffers.resize(buffers.size());
     for (int i = 0; i < buffers.size(); ++i) {
         const QJsonObject b = buffers.at(i).toObject();
@@ -429,7 +581,7 @@ bool parseGltfJson(const QByteArray& json,
             if (decodeDataUri(uri, data)) {
                 // decoded
             } else {
-                data = loadExternal(baseUrl.resolved(QUrl(uri)), options);
+                data = loadExternal(baseUrl.resolved(QUrl(uri)), g.options);
                 if (data.isEmpty()) {
                     if (error) *error = QStringLiteral("failed to load glTF buffer: %1").arg(uri);
                     return false;
@@ -442,7 +594,6 @@ bool parseGltfJson(const QByteArray& json,
     }
 
     // Images
-    const QJsonArray images = g.root.value(QStringLiteral("images")).toArray();
     g.images.resize(images.size());
     const QJsonArray bufferViews = g.root.value(QStringLiteral("bufferViews")).toArray();
     for (int i = 0; i < images.size(); ++i) {
@@ -451,7 +602,7 @@ bool parseGltfJson(const QByteArray& json,
         const QString uri = im.value(QStringLiteral("uri")).toString();
         if (!uri.isEmpty()) {
             if (!decodeDataUri(uri, bytes)) {
-                bytes = loadExternal(baseUrl.resolved(QUrl(uri)), options);
+                bytes = loadExternal(baseUrl.resolved(QUrl(uri)), g.options);
             }
         } else if (im.contains(QStringLiteral("bufferView"))) {
             const int vi = im.value(QStringLiteral("bufferView")).toInt(-1);
@@ -545,7 +696,8 @@ bool parseGltfJson(const QByteArray& json,
 
     out = QSharedPointer<Tile3DContent>::create();
     out->kind = Tile3DContent::Kind::Mesh;
-    out->contentToTile = gltfYUpToZUp();
+    out->contentToTile = options.gltfUpAxis.compare(QStringLiteral("Z"), Qt::CaseInsensitive) == 0
+        ? Mat4d::identity() : gltfYUpToZUp();
     out->unsupportedExtensions = g.unsupportedUsed;
 
     // CESIUM_RTC extension
@@ -571,50 +723,94 @@ bool parseGltfJson(const QByteArray& json,
         Mat4d invWorld = world.inverse();
         for (const QJsonValue& pv : prims) {
             const QJsonObject prim = pv.toObject();
-            const QJsonObject attrs = prim.value(QStringLiteral("attributes")).toObject();
-            if (!attrs.contains(QStringLiteral("POSITION"))) {
-                continue;
-            }
-            const int posIdx = attrs.value(QStringLiteral("POSITION")).toInt(-1);
+            const QJsonObject primExt = prim.value(QStringLiteral("extensions")).toObject();
+            const QJsonObject dracoExt =
+                primExt.value(QStringLiteral("KHR_draco_mesh_compression")).toObject();
             std::vector<float> pos;
-            int comps = 0;
-            if (!readAccessorFloats(g, posIdx, 3, pos, &comps, error)) {
-                return false;
-            }
-            const int vcount = static_cast<int>(pos.size() / 3);
-
             std::vector<float> normals;
-            int ncomps = 0;
-            const bool hasNormals = attrs.contains(QStringLiteral("NORMAL"))
-                && readAccessorFloats(g, attrs.value(QStringLiteral("NORMAL")).toInt(-1), 3,
-                                      normals, &ncomps, error);
             std::vector<float> uvs;
-            int uvcomps = 0;
-            const bool hasUv = attrs.contains(QStringLiteral("TEXCOORD_0"))
-                && readAccessorFloats(g, attrs.value(QStringLiteral("TEXCOORD_0")).toInt(-1), 2,
-                                      uvs, &uvcomps, error);
             std::vector<float> colors;
             int colorComps = 0;
+            bool hasNormals = false;
+            bool hasUv = false;
             bool hasColors = false;
-            if (attrs.contains(QStringLiteral("COLOR_0"))) {
-                hasColors = readAccessorFloats(g, attrs.value(QStringLiteral("COLOR_0")).toInt(-1),
-                                               0, colors, &colorComps, error);
-                if (!hasColors) {
-                    return false;
-                }
-            }
-
             std::vector<uint32_t> indices;
-            const bool hasIndices = prim.contains(QStringLiteral("indices"));
-            if (hasIndices) {
-                if (!readAccessorIndices(g, prim.value(QStringLiteral("indices")).toInt(-1),
-                                         indices, error)) {
+            int vcount = 0;
+
+            if (!dracoExt.isEmpty()) {
+#ifdef MLQT_HAVE_DRACO
+                const int bvIdx = dracoExt.value(QStringLiteral("bufferView")).toInt(-1);
+                if (bvIdx < 0 || bvIdx >= bufferViews.size()) {
+                    if (error) *error = QStringLiteral("Draco bufferView index out of range");
                     return false;
                 }
+                const QJsonObject bv = bufferViews.at(bvIdx).toObject();
+                const int bi = bv.value(QStringLiteral("buffer")).toInt(0);
+                const int off = bv.value(QStringLiteral("byteOffset")).toInt(0);
+                const int len = bv.value(QStringLiteral("byteLength")).toInt(0);
+                if (bi < 0 || bi >= g.buffers.size() || off < 0 || len <= 0
+                    || off + len > g.buffers.at(bi).size()) {
+                    if (error) *error = QStringLiteral("Draco bufferView out of bounds");
+                    return false;
+                }
+                const QByteArray compressed = g.buffers.at(bi).mid(off, len);
+                const QJsonObject dracoAttrs =
+                    dracoExt.value(QStringLiteral("attributes")).toObject();
+                if (!decodeDracoPrimitive(compressed, dracoAttrs, pos, vcount, normals,
+                                          hasNormals, uvs, hasUv, colors, colorComps,
+                                          hasColors, indices, error)) {
+                    if (error && error->isEmpty()) {
+                        *error = QStringLiteral("failed to decode Draco primitive");
+                    }
+                    return false;
+                }
+#else
+                if (error) {
+                    *error = QStringLiteral(
+                        "KHR_draco_mesh_compression requires Draco support (not enabled at build time)");
+                }
+                return false;
+#endif
             } else {
-                indices.resize(static_cast<size_t>(vcount));
-                for (int i = 0; i < vcount; ++i) {
-                    indices[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+                const QJsonObject attrs = prim.value(QStringLiteral("attributes")).toObject();
+                if (!attrs.contains(QStringLiteral("POSITION"))) {
+                    continue;
+                }
+                const int posIdx = attrs.value(QStringLiteral("POSITION")).toInt(-1);
+                int comps = 0;
+                if (!readAccessorFloats(g, posIdx, 3, pos, &comps, error)) {
+                    return false;
+                }
+                vcount = static_cast<int>(pos.size() / 3);
+
+                int ncomps = 0;
+                hasNormals = attrs.contains(QStringLiteral("NORMAL"))
+                    && readAccessorFloats(g, attrs.value(QStringLiteral("NORMAL")).toInt(-1), 3,
+                                          normals, &ncomps, error);
+                int uvcomps = 0;
+                hasUv = attrs.contains(QStringLiteral("TEXCOORD_0"))
+                    && readAccessorFloats(g, attrs.value(QStringLiteral("TEXCOORD_0")).toInt(-1),
+                                          2, uvs, &uvcomps, error);
+                if (attrs.contains(QStringLiteral("COLOR_0"))) {
+                    hasColors = readAccessorFloats(
+                        g, attrs.value(QStringLiteral("COLOR_0")).toInt(-1), 0, colors,
+                        &colorComps, error);
+                    if (!hasColors) {
+                        return false;
+                    }
+                }
+
+                const bool hasIndices = prim.contains(QStringLiteral("indices"));
+                if (hasIndices) {
+                    if (!readAccessorIndices(g, prim.value(QStringLiteral("indices")).toInt(-1),
+                                             indices, error)) {
+                        return false;
+                    }
+                } else {
+                    indices.resize(static_cast<size_t>(vcount));
+                    for (int i = 0; i < vcount; ++i) {
+                        indices[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+                    }
                 }
             }
 

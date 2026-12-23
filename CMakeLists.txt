@@ -10,6 +10,7 @@ set(CMAKE_AUTOUIC ON)
 
 option(MLQT_BUILD_TESTS "Build QtTest unit tests" ON)
 option(MLQT_BUILD_DEMO "Build desktop demo application" ON)
+option(MLQT_ENABLE_DRACO "Decode KHR_draco_mesh_compression when Draco is available" ON)
 set(MLQT_QT_VERSION "AUTO" CACHE STRING "Preferred Qt major version: AUTO, 6, 5")
 set_property(CACHE MLQT_QT_VERSION PROPERTY STRINGS AUTO 6 5)
 
@@ -73,6 +74,21 @@ if(PROJ_FOUND AND TARGET PROJ::proj)
     list(APPEND MLQT_EXTRA_LIBS PROJ::proj)
     list(APPEND MLQT_EXTRA_DEFS MLQT_HAVE_PROJ=1)
     set(HAVE_PROJ 1)
+endif()
+set(HAVE_DRACO 0)
+if(MLQT_ENABLE_DRACO)
+    find_path(DRACO_INCLUDE_DIR NAMES draco/compression/decode.h
+              HINTS /opt/homebrew/include /usr/local/include /usr/include)
+    find_library(DRACO_LIBRARY NAMES draco
+                 HINTS /opt/homebrew/lib /usr/local/lib /usr/lib)
+    if(DRACO_INCLUDE_DIR AND DRACO_LIBRARY)
+        message(STATUS "MapLiteQt: Found Draco (${DRACO_LIBRARY})")
+        list(APPEND MLQT_EXTRA_LIBS ${DRACO_LIBRARY})
+        list(APPEND MLQT_EXTRA_DEFS MLQT_HAVE_DRACO=1)
+        set(HAVE_DRACO 1)
+    else()
+        message(STATUS "MapLiteQt: Draco not found; KHR_draco_mesh_compression disabled")
+    endif()
 endif()
 
 configure_file(
@@ -196,6 +212,9 @@ target_include_directories(MapLiteQt
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+if(HAVE_DRACO)
+    target_include_directories(MapLiteQt PRIVATE ${DRACO_INCLUDE_DIR})
+endif()
 
 target_link_libraries(MapLiteQt PUBLIC ${MLQT_QT_LIBS} ${MLQT_EXTRA_LIBS})
 target_compile_definitions(MapLiteQt

@@ -353,7 +353,7 @@ feature table: POINTS_LENGTH, POSITION, RGB/RGBA, NORMAL, BATCH_ID 等
 - 支持 `POSITION`、`POSITION_QUANTIZED`、`RGB`、`RGBA`、`RGB565`、`CONSTANT_COLOR`、`NORMAL`、`BATCH_ID`；
 - 输出 `Tile3DContent::Kind::PointCloud`，顶点含位置/颜色/法线；大点云按块（如每块 ≤ 50 万点）上传；
 - `POINTS_LENGTH` 上限保护（可配置，默认 500 万/瓦片），防止恶意/异常文件耗尽内存；
-- Draco 压缩扩展 Phase 3 可选。
+- Draco 压缩扩展为可选依赖：构建时检测到 Draco（`MLQT_ENABLE_DRACO`，默认 ON）则启用 `KHR_draco_mesh_compression` 解码，未检测到时保持明确错误。
 
 #### cmpt
 
@@ -374,7 +374,8 @@ feature table: POINTS_LENGTH, POSITION, RGB/RGBA, NORMAL, BATCH_ID 等
 - 网格图元：`POSITION`、`NORMAL`（缺失时按面生成平面法线）、`TEXCOORD_0`、`COLOR_0`（VEC3/VEC4，float/unsigned byte normalized）、索引（`UNSIGNED_SHORT`/`UNSIGNED_INT`，缺失时生成顺序索引）；
 - 材质：`pbrMetallicRoughness.baseColorFactor`、`baseColorTexture`（含 `KHR_texture_transform` 可选）、`alphaMode`（OPAQUE/MASK/BLEND）、`alphaCutoff`、`doubleSided`、`emissiveFactor`（可简化为加色）、`KHR_materials_unlit`（可选）；
 - 图片：`bufferView`（内嵌）、`data:` URI、外部 URI；使用 `QImage::loadFromData`（PNG/JPEG）；不支持的编码（KTX2 等）报错；
-- 扩展：`CESIUM_RTC`；遇到 `extensionsRequired` 中不支持的扩展（如 Draco/Basisu/meshopt）→ 返回明确错误，不静默错误渲染；`extensionsUsed` 仅告警。
+- 扩展：`CESIUM_RTC`；检测到 Draco 库时支持 `KHR_draco_mesh_compression`（`extensionsRequired` 中仍不支持的扩展如 Basisu/meshopt → 返回明确错误，不静默错误渲染；`extensionsUsed` 仅告警）。
+- `asset.gltfUpAxis`：`Y`（默认）应用 `Rx(+90°)` 转到 Z-up，`Z` 保持不变；兼容旧版 `asset.version = "0.0"` 外部 tileset。
 
 **输出数据结构：**
 
@@ -1062,8 +1063,10 @@ option(MLQT_ENABLE_3DTILES "Enable 3D Tiles support" ON)
   1. 球面路径直接升级为 WGS84 椭球（`ellipsoidPointFromLonLat`），避免 ECEF/a 与单位球之间的径向偏差导致高缩放级别 3D Tiles 落在球体内部而被裁剪；
   2. 内置 GLB/glTF 解析器已实现纹理、alphaMode、doubleSided、顶点色、节点矩阵与 `CESIUM_RTC`；
   3. `Tile3DSource` 增加了 `Tileset::nodeIndex` 加速节点查找与 `touchTile` 维护内存 LRU；
-  4. 球面模式仍沿用现有地球网格的绝对单位椭球坐标（未对地球底图本身做 RTE 重构），高缩放极限下的底图/瓦片精度受 `float` 限制，后续可继续优化。
-- 未纳入本期（Phase 3 可选）：3D Tiles 1.1 隐式瓦片（subtree）、metadata/styling、Draco/KTX2/meshopt 解码、Cesium ion endpoint UI。
+  4. 球面模式仍沿用现有地球网格的绝对单位椭球坐标（未对地球底图本身做 RTE 重构），高缩放极限下的底图/瓦片精度受 `float` 限制，后续可继续优化；
+  5. 支持 `MapWidget::load3DTiles(..., headers)` 传入 Authorization/Cookie 等请求头；`GltfLoader` 支持 `asset.gltfUpAxis`、外部图片/缓冲并发预取；检测到 Draco 时解码 `KHR_draco_mesh_compression`；兼容 `asset.version = "0.0"` 外部 tileset。
+- 内网服务实测（2026-12-23）：`http://10.19.5.43:8000/citygis/dataApi/JAQCIM3/tileset.json`（5 个外部 tileset，`asset.version=0.0`、`gltfUpAxis=Z`、b3dm 使用 `KHR_draco_mesh_compression` 且纹理为外部 JPG/PNG，需 Authorization/Cookie）。通过 `MapWidget::load3DTiles(url, qQNaN(), qQNaN(), headers)` 可加载，2D 倾斜与 3D 球面模式均成功渲染；`manual_3dtiles_render` 支持 `MLQT_TILES3D_HEADERS` 环境变量传入请求头。
+- 未纳入本期（Phase 3 可选）：3D Tiles 1.1 隐式瓦片（subtree）、metadata/styling、KTX2/meshopt 解码、Cesium ion endpoint UI。
 
 
 ### 实测性能基准（2026-12-23，本机 Apple Silicon，1280×800）

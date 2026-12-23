@@ -309,7 +309,8 @@ public slots:
     bool loadModelFile(const QString& path, double lon, double lat);
     bool loadGeoJsonFile(const QString& path);
     bool load3DTiles(const QString& urlOrLocalPath,
-                     double anchorLon = qQNaN(), double anchorLat = qQNaN());
+                     double anchorLon = qQNaN(), double anchorLat = qQNaN(),
+                     const QHash<QString, QString>& headers = QHash<QString, QString>());
     void clear3DTiles();
     source::Tile3DSource* tile3DSource() const;
     void setProjectionCode(const QString& code);
