@@ -121,6 +121,7 @@ private:
         double distance = 0.0;
         double opacity = 1.0;
         int instanceIndex = -1;
+        bool placeholder = false;
     };
     struct LayerState {
         Tile3DLayerConfig config;

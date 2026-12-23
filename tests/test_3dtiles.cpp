@@ -15,6 +15,7 @@
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -301,6 +302,7 @@ private slots:
     void legacyTilesetVersion();
     void sourceLocalLoadAndRequest();
     void traversalSelectsAndRequests();
+    void traversalReplacesParentWithoutOverlap();
     void parseI3dm();
     void parsePnts();
     void parseCmpt();
@@ -495,6 +497,144 @@ void Test3DTiles::traversalSelectsAndRequests()
     auto r2 = traverseTile3DTree(ts, placement, view, [](const QString&) { return true; }, false);
     QCOMPARE(r2.items.size(), 1);
     QCOMPARE(r2.items[0].node->id, QStringLiteral("0"));
+}
+
+void Test3DTiles::traversalReplacesParentWithoutOverlap()
+{
+    const Vec3d center = ecefFromGeodetic(116.4, 39.9, 0.0);
+    auto makeJson = [&](bool refineAdd, int childCount, int culledChild = -1) {
+        QJsonObject root;
+        root.insert(QStringLiteral("geometricError"), 100.0);
+        root.insert(QStringLiteral("refine"), refineAdd ? QStringLiteral("ADD")
+                                                        : QStringLiteral("REPLACE"));
+        root.insert(QStringLiteral("boundingVolume"),
+                    QJsonObject{{QStringLiteral("sphere"),
+                                 QJsonArray{center.x, center.y, center.z, 100.0}}});
+        root.insert(QStringLiteral("content"),
+                    QJsonObject{{QStringLiteral("uri"), QStringLiteral("root.b3dm")}});
+        QJsonArray children;
+        for (int i = 0; i < childCount; ++i) {
+            const double off = (i == culledChild) ? 100000.0 : 0.0;
+            QJsonObject child;
+            child.insert(QStringLiteral("geometricError"), 0.0);
+            child.insert(QStringLiteral("refine"), QStringLiteral("REPLACE"));
+            child.insert(QStringLiteral("boundingVolume"),
+                         QJsonObject{{QStringLiteral("sphere"),
+                                      QJsonArray{center.x + off, center.y, center.z, 50.0}}});
+            child.insert(QStringLiteral("content"),
+                         QJsonObject{{QStringLiteral("uri"),
+                                      QStringLiteral("child%1.b3dm").arg(i)}});
+            children.append(child);
+        }
+        root.insert(QStringLiteral("children"), children);
+        QJsonObject doc;
+        doc.insert(QStringLiteral("asset"), QJsonObject{{QStringLiteral("version"),
+                                                         QStringLiteral("1.0")}});
+        doc.insert(QStringLiteral("geometricError"), 100.0);
+        doc.insert(QStringLiteral("root"), root);
+        return QJsonDocument(doc).toJson(QJsonDocument::Compact);
+    };
+
+    const Tile3DPlacement placement = Tile3DPlacement::localEnu(116.4, 39.9, 0.0);
+    Tile3DViewState view;
+    view.eyeScene = {0, 0, 1000};
+    QMatrix4x4 ortho;
+    ortho.ortho(-2000.f, 2000.f, -2000.f, 2000.f, -5000.f, 5000.f);
+    view.sceneToClip = ortho;
+    view.orthographic = true;
+    view.orthoResolutionMetersPerPx = 1.0;
+    view.sceneToMeters = 1.0;
+    view.maxScreenSpaceError = 16.0;
+
+    QString err;
+    auto tsReplace = parseTilesetJson(makeJson(false, 1),
+                                      QUrl(QStringLiteral("http://example.test/tileset.json")),
+                                      &err);
+    QVERIFY2(tsReplace != nullptr, qPrintable(err));
+
+    // Both ready: child replaces parent, parent is not drawn alongside it.
+    auto r1 = traverseTile3DTree(tsReplace, placement, view,
+                                 [](const QString&) { return true; }, true);
+    QCOMPARE(r1.items.size(), 1);
+    QCOMPARE(r1.items[0].node->id, QStringLiteral("0.0"));
+    QVERIFY(!r1.items[0].placeholder);
+
+    // Parent ready, child missing: parent fallback covers the area with placeholder.
+    auto r2 = traverseTile3DTree(tsReplace, placement, view,
+                                 [](const QString& id) { return id == QLatin1String("0"); },
+                                 true);
+    QCOMPARE(r2.items.size(), 1);
+    QCOMPARE(r2.items[0].node->id, QStringLiteral("0"));
+    QVERIFY(r2.items[0].placeholder);
+    QVERIFY(std::any_of(r2.requests.begin(), r2.requests.end(),
+                        [](const Tile3DRequest& q) { return q.node->id == QLatin1String("0.0"); }));
+
+    // Two children, only one ready, parent ready: parent placeholder fills the
+    // hole while the ready child is still drawn.
+    auto tsTwo = parseTilesetJson(makeJson(false, 2),
+                                  QUrl(QStringLiteral("http://example.test/tileset.json")),
+                                  &err);
+    QVERIFY2(tsTwo != nullptr, qPrintable(err));
+    auto r3 = traverseTile3DTree(
+        tsTwo, placement, view,
+        [](const QString& id) { return id == QLatin1String("0") || id == QLatin1String("0.0"); },
+        true);
+    QCOMPARE(r3.items.size(), 2);
+    bool hasParentPlaceholder = false;
+    bool hasReadyChild = false;
+    for (const Tile3DRenderItem& it : r3.items) {
+        if (it.node->id == QLatin1String("0")) {
+            hasParentPlaceholder = it.placeholder;
+        } else if (it.node->id == QLatin1String("0.0")) {
+            hasReadyChild = !it.placeholder;
+        }
+    }
+    QVERIFY(hasParentPlaceholder);
+    QVERIFY(hasReadyChild);
+    QVERIFY(std::any_of(r3.requests.begin(), r3.requests.end(),
+                        [](const Tile3DRequest& q) { return q.node->id == QLatin1String("0.1"); }));
+
+    // All children ready: parent is not emitted at all.
+    auto r3all = traverseTile3DTree(tsTwo, placement, view,
+                                    [](const QString&) { return true; }, true);
+    QCOMPARE(r3all.items.size(), 2);
+    for (const Tile3DRenderItem& it : r3all.items) {
+        QVERIFY(it.node->id != QLatin1String("0"));
+        QVERIFY(!it.placeholder);
+    }
+
+    // A culled child is complete and must not keep the parent placeholder.
+    auto tsCull = parseTilesetJson(makeJson(false, 2, 1),
+                                   QUrl(QStringLiteral("http://example.test/tileset.json")),
+                                   &err);
+    QVERIFY2(tsCull != nullptr, qPrintable(err));
+    auto rCull = traverseTile3DTree(tsCull, placement, view,
+                                    [](const QString&) { return true; }, true);
+    QCOMPARE(rCull.items.size(), 1);
+    QCOMPARE(rCull.items[0].node->id, QStringLiteral("0.0"));
+    QVERIFY(!rCull.items[0].placeholder);
+
+    // Parent not ready, one child ready: parent is requested, child is drawn.
+    auto rParentMissing = traverseTile3DTree(
+        tsTwo, placement, view,
+        [](const QString& id) { return id == QLatin1String("0.0"); }, true);
+    QCOMPARE(rParentMissing.items.size(), 1);
+    QCOMPARE(rParentMissing.items[0].node->id, QStringLiteral("0.0"));
+    QVERIFY(!rParentMissing.items[0].placeholder);
+    QVERIFY(std::any_of(rParentMissing.requests.begin(), rParentMissing.requests.end(),
+                        [](const Tile3DRequest& q) { return q.node->id == QLatin1String("0"); }));
+
+    // ADD keeps the parent as an additive layer; neither is a placeholder.
+    auto tsAdd = parseTilesetJson(makeJson(true, 1),
+                                  QUrl(QStringLiteral("http://example.test/tileset.json")),
+                                  &err);
+    QVERIFY2(tsAdd != nullptr, qPrintable(err));
+    auto r4 = traverseTile3DTree(tsAdd, placement, view,
+                                 [](const QString&) { return true; }, true);
+    QCOMPARE(r4.items.size(), 2);
+    for (const Tile3DRenderItem& it : r4.items) {
+        QVERIFY(!it.placeholder);
+    }
 }
 
 void Test3DTiles::parseI3dm()

@@ -200,9 +200,9 @@ Tile3DTraversalResult traverseTile3DTree(const QSharedPointer<const Tileset>& ti
     };
 
     auto addItem = [&](const QSharedPointer<Tile3DNode>& node, bool placeholder,
-                       double distanceM, double sse) {
-        if (!node || emitted.contains(node->id)) return;
-        if (result.items.size() >= std::max(1, view.maxVisibleTiles)) return;
+                       double distanceM, double sse) -> bool {
+        if (!node || emitted.contains(node->id)) return false;
+        if (result.items.size() >= std::max(1, view.maxVisibleTiles)) return false;
         emitted.insert(node->id);
         Tile3DRenderItem item;
         item.node = node;
@@ -211,6 +211,7 @@ Tile3DTraversalResult traverseTile3DTree(const QSharedPointer<const Tileset>& ti
         item.sse = sse;
         result.items.push_back(item);
         ++totalVisible;
+        return true;
     };
 
     auto requestNode = [&](const QSharedPointer<Tile3DNode>& node, double priority) {
@@ -224,12 +225,15 @@ Tile3DTraversalResult traverseTile3DTree(const QSharedPointer<const Tileset>& ti
         result.requests.push_back(req);
     };
 
-    std::function<int(const QSharedPointer<Tile3DNode>&, const QSharedPointer<Tile3DNode>&, int)> visit;
-    visit = [&](const QSharedPointer<Tile3DNode>& node,
-                const QSharedPointer<Tile3DNode>& nearestReadyAncestor,
-                int depth) -> int {
+    struct VisitResult {
+        bool rendered = false;
+        bool complete = false;
+    };
+    std::function<VisitResult(const QSharedPointer<Tile3DNode>&, int)> visit;
+    visit = [&](const QSharedPointer<Tile3DNode>& node, int depth) -> VisitResult {
+        // Culled / too-deep nodes need no ancestor placeholder.
         if (!node || depth > std::max(1, view.maxDepth)) {
-            return 0;
+            return {false, true};
         }
         ++result.visited;
         if (!node->sceneBoundsValid) {
@@ -237,7 +241,7 @@ Tile3DTraversalResult traverseTile3DTree(const QSharedPointer<const Tileset>& ti
         }
         if (!aabbIntersectsFrustum(view.sceneToClip, node->sceneBoundsMin, node->sceneBoundsMax)) {
             ++result.culled;
-            return 0;
+            return {false, true};
         }
 
         const double distScene = pointToAabbDistance(view.eyeScene, node->sceneBoundsMin,
@@ -255,58 +259,73 @@ Tile3DTraversalResult traverseTile3DTree(const QSharedPointer<const Tileset>& ti
                     req.priority = sse;
                     result.requests.push_back(req);
                 }
-                return 0;
+                return {false, false};
             }
         }
 
         const bool ready = isReady(node);
-        const QSharedPointer<Tile3DNode> nextAncestor = ready ? node : nearestReadyAncestor;
         const bool hasChildren = !node->children.isEmpty();
+        const bool hasOwnContent = node->content && !node->contentIsExternalTileset;
+        // Nodes without drawable content (root/expanded external tilesets) must
+        // always descend so their children can be rendered.
         const bool needsRefine = hasChildren && (depth < view.maxDepth)
-            && (sse > view.maxScreenSpaceError) && (node->geometricError > 0.0);
+            && ((sse > view.maxScreenSpaceError && node->geometricError > 0.0)
+                || !hasOwnContent);
 
         if (!needsRefine) {
             if (ready) {
-                addItem(node, false, distMeters, sse);
-                return 1;
+                return {addItem(node, false, distMeters, sse), true};
             }
             requestNode(node, sse);
-            if (usePlaceholders && nearestReadyAncestor) {
-                addItem(nearestReadyAncestor, true, distMeters, sse);
-                return 1;
-            }
-            return 0;
+            return {false, false};
         }
 
-        int selectedChildren = 0;
+        bool anyChildRendered = false;
+        bool allChildrenComplete = true;
         for (const auto& child : node->children) {
-            selectedChildren += visit(child, nextAncestor, depth + 1);
-        }
-
-        if (selectedChildren == 0) {
-            if (ready) {
-                addItem(node, false, distMeters, sse);
-                return 1;
-            }
-            requestNode(node, sse);
-            if (usePlaceholders && nearestReadyAncestor) {
-                addItem(nearestReadyAncestor, true, distMeters, sse);
-                return 1;
-            }
-            return 0;
+            const VisitResult r = visit(child, depth + 1);
+            anyChildRendered = anyChildRendered || r.rendered;
+            allChildrenComplete = allChildrenComplete && r.complete;
         }
 
         if (node->refineAdd) {
-            if (ready) {
+            // ADD: keep the parent as an additive layer alongside children.
+            const bool parentRendered = ready && hasOwnContent;
+            if (parentRendered) {
                 addItem(node, false, distMeters, sse);
-            } else {
+            } else if (hasOwnContent) {
                 requestNode(node, sse * 0.5);
             }
+            const bool complete = allChildrenComplete && (ready || !hasOwnContent);
+            return {parentRendered || anyChildRendered, complete};
         }
-        return selectedChildren;
+
+        // REPLACE: children fully cover the parent once all of them are complete.
+        if (allChildrenComplete && anyChildRendered) {
+            return {true, true};
+        }
+        if (!allChildrenComplete) {
+            // Keep the parent as a depth-offset placeholder until every child is
+            // complete, so partially loaded children never leave holes.
+            if (ready) {
+                const bool added = addItem(node, usePlaceholders, distMeters, sse);
+                return {added || anyChildRendered, false};
+            }
+            requestNode(node, sse);
+            return {anyChildRendered, false};
+        }
+
+        // No child rendered and all children complete (e.g. all culled): cover
+        // with this node's own content if available.
+        if (ready) {
+            const bool added = addItem(node, false, distMeters, sse);
+            return {added, true};
+        }
+        requestNode(node, sse);
+        return {false, false};
     };
 
-    visit(tileset->root, nullptr, 0);
+    visit(tileset->root, 0);
 
     // Sort render items: opaque ordering can be refined by renderer; keep nearest first.
     std::sort(result.items.begin(), result.items.end(),

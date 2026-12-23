@@ -549,6 +549,15 @@ void Tile3DSource::touchTile(const QString& tileId)
     }
 }
 
+void Tile3DSource::setPinnedTiles(const QSet<QString>& tileIds)
+{
+    if (pinnedTiles_ == tileIds) {
+        return;
+    }
+    pinnedTiles_ = tileIds;
+    trimMemoryCache();
+}
+
 void Tile3DSource::drainPendingQueue()
 {
     if (!tileset_ || !tileset_->root) {
@@ -928,6 +937,7 @@ void Tile3DSource::trimMemoryCache()
             const QString& id = it.key();
             if (!contents_.contains(id)) continue;
             if (pending_.contains(id) || inflight_.contains(id) || parseTasks_.contains(id)) continue;
+            if (pinnedTiles_.contains(id)) continue;
             if (it.value() < oldest) {
                 oldest = it.value();
                 victim = id;
@@ -946,12 +956,17 @@ void Tile3DSource::trimMemoryCache()
 size_t Tile3DSource::estimateContentBytes(const Tile3DContent& content) const
 {
     size_t bytes = sizeof(Tile3DContent);
+    QSet<qint64> seenTextures;
     for (const auto& prim : content.primitives) {
         bytes += prim.vertices.size() * sizeof(Tile3DVertex);
         bytes += prim.indices.size() * sizeof(uint32_t);
         if (prim.material.hasTexture && !prim.material.baseColorTexture.isNull()) {
-            bytes += static_cast<size_t>(prim.material.baseColorTexture.width())
-                * static_cast<size_t>(prim.material.baseColorTexture.height()) * 4;
+            const qint64 key = prim.material.baseColorTexture.cacheKey();
+            if (!seenTextures.contains(key)) {
+                seenTextures.insert(key);
+                bytes += static_cast<size_t>(prim.material.baseColorTexture.width())
+                    * static_cast<size_t>(prim.material.baseColorTexture.height()) * 4;
+            }
         }
     }
     bytes += content.instanceTransforms.size() * sizeof(Mat4d);

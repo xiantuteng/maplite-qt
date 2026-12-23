@@ -60,6 +60,7 @@ ctest --test-dir build-qt5 --output-on-failure
 - 支持 `tileset.json`（显式树、`box`/`sphere`/`region` 包围体、tile `transform`、`refine` ADD/REPLACE、外部 tileset）以及 `b3dm` / `i3dm` / `pnts` / `cmpt` / GLB/glTF 内容；
 - 支持本地 `tileset.json` 与在线 HTTP(S) 服务（可配置 token/headers/磁盘缓存/失败退避重试），内置轻量 GLB/glTF 解析器（baseColor、纹理、alphaMode、doubleSided、顶点色、节点变换、`asset.gltfUpAxis` Y/Z、外部图片/缓冲并发预取），不要求 Assimp；检测到 Draco 时支持 `KHR_draco_mesh_compression`，未检测到时给出明确错误；
 - 基于几何误差的屏幕空间误差（SSE）LOD 遍历、父瓦片占位、视锥裁剪、异步解析与每帧上传预算、GPU/CPU 缓存 LRU 淘汰；
+- 稳定性：可见及请求中的瓦片会被固定，内存预算淘汰不会回收正在显示的瓦片（避免密集城区“淘汰-重载”循环闪烁）；加载期间 `REPLACE` 父瓦片以 placeholder 保留（填住未加载子区域），先以 `glPolygonOffset(2,2)` 绘制，子瓦片随后正常绘制覆盖，全部子节点完整后才移除父瓦片，避免空洞闪烁与父子 z-fighting；
 - **局部 ENU 模式**（2D 倾斜视图，EPSG:3857，复用现有 `MapCamera` RTE 与地形深度）与 **球面 3D 模式**（WGS84 椭球地球 + `GlobeCamera`，ECEF/a 场景坐标），切换 2D/3D 时自动切换放置模式；
 - 支持图层显隐/透明度、3D 拾取（`tiles3DClicked`）与 3D 模式下光标/点击经纬度修正；
 - 免费在线示例服务（无需 token）：

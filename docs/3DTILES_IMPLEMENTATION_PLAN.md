@@ -1064,7 +1064,8 @@ option(MLQT_ENABLE_3DTILES "Enable 3D Tiles support" ON)
   2. 内置 GLB/glTF 解析器已实现纹理、alphaMode、doubleSided、顶点色、节点矩阵与 `CESIUM_RTC`；
   3. `Tile3DSource` 增加了 `Tileset::nodeIndex` 加速节点查找与 `touchTile` 维护内存 LRU；
   4. 球面模式仍沿用现有地球网格的绝对单位椭球坐标（未对地球底图本身做 RTE 重构），高缩放极限下的底图/瓦片精度受 `float` 限制，后续可继续优化；
-  5. 支持 `MapWidget::load3DTiles(..., headers)` 传入 Authorization/Cookie 等请求头；`GltfLoader` 支持 `asset.gltfUpAxis`、外部图片/缓冲并发预取；检测到 Draco 时解码 `KHR_draco_mesh_compression`；兼容 `asset.version = "0.0"` 外部 tileset。
+  5. 支持 `MapWidget::load3DTiles(..., headers)` 传入 Authorization/Cookie 等请求头；`GltfLoader` 支持 `asset.gltfUpAxis`、外部图片/缓冲并发预取；检测到 Draco 时解码 `KHR_draco_mesh_compression`；兼容 `asset.version = "0.0"` 外部 tileset；
+  6. 修复密集场景闪烁：`Tile3DRenderer` 每帧将可见与请求中的瓦片 pin 到 `Tile3DSource`，内存预算淘汰跳过 pinned 瓦片；加载期间 `Tile3DTraversal` 在 `REPLACE` 子节点未全部 complete 时保留父瓦片为 placeholder 并同时输出已就绪子节点，`Tile3DRenderer` 先以 `glPolygonOffset(2,2)` 绘制 placeholder，再绘制普通子瓦片（避免空洞与父子 z-fighting），全部子节点 complete 后移除父瓦片。
 - 内网服务实测（2026-12-23）：`http://10.19.5.43:8000/citygis/dataApi/JAQCIM3/tileset.json`（5 个外部 tileset，`asset.version=0.0`、`gltfUpAxis=Z`、b3dm 使用 `KHR_draco_mesh_compression` 且纹理为外部 JPG/PNG，需 Authorization/Cookie）。通过 `MapWidget::load3DTiles(url, qQNaN(), qQNaN(), headers)` 可加载，2D 倾斜与 3D 球面模式均成功渲染；`manual_3dtiles_render` 支持 `MLQT_TILES3D_HEADERS` 环境变量传入请求头。
 - 未纳入本期（Phase 3 可选）：3D Tiles 1.1 隐式瓦片（subtree）、metadata/styling、KTX2/meshopt 解码、Cesium ion endpoint UI。
 

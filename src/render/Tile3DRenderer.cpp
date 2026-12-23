@@ -607,10 +607,12 @@ void Tile3DRenderer::draw2D(const Map& map, const MapCamera& camera)
     for (auto it = layers_.begin(); it != layers_.end(); ++it) {
         const Tile3DLayerConfig& cfg = it.value().config;
         if (!cfg.visible || !cfg.source || !cfg.source->tileset()) {
+            if (cfg.source) cfg.source->setPinnedTiles({});
             continue;
         }
         source::Tile3DViewState view;
         if (!buildViewState(map, camera, cfg.placement, view)) {
+            if (cfg.source) cfg.source->setPinnedTiles({});
             continue;
         }
         view.maxScreenSpaceError = std::max(1, cfg.maxScreenSpaceError);
@@ -619,10 +621,15 @@ void Tile3DRenderer::draw2D(const Map& map, const MapCamera& camera)
                   visibleKeys);
     }
 
-    // Transparent pass: back-to-front, depth test on, depth write off.
+    // Transparent pass: placeholders first, then back-to-front, depth test on,
+    // depth write off.
     if (!blends.isEmpty()) {
-        std::sort(blends.begin(), blends.end(),
-                  [](const BlendItem& a, const BlendItem& b) { return a.distance > b.distance; });
+        std::sort(blends.begin(), blends.end(), [](const BlendItem& a, const BlendItem& b) {
+            if (a.placeholder != b.placeholder) return a.placeholder;
+            if (a.distance != b.distance) return a.distance > b.distance;
+            if (a.key != b.key) return a.key < b.key;
+            return a.primIndex < b.primIndex;
+        });
         gl_->glDepthMask(GL_FALSE);
         for (const BlendItem& b : blends) {
             auto it = gpu_.find(b.key);
@@ -667,9 +674,11 @@ void Tile3DRenderer::drawGlobe(const Map& map,
     for (auto it = layers_.begin(); it != layers_.end(); ++it) {
         const Tile3DLayerConfig& cfg = it.value().config;
         if (!cfg.visible || !cfg.source || !cfg.source->tileset()) {
+            if (cfg.source) cfg.source->setPinnedTiles({});
             continue;
         }
         if (cfg.placement.mode != source::Tile3DPlacementMode::Globe) {
+            if (cfg.source) cfg.source->setPinnedTiles({});
             continue;
         }
         source::Tile3DViewState view;
@@ -686,8 +695,12 @@ void Tile3DRenderer::drawGlobe(const Map& map,
     }
 
     if (!blends.isEmpty()) {
-        std::sort(blends.begin(), blends.end(),
-                  [](const BlendItem& a, const BlendItem& b) { return a.distance > b.distance; });
+        std::sort(blends.begin(), blends.end(), [](const BlendItem& a, const BlendItem& b) {
+            if (a.placeholder != b.placeholder) return a.placeholder;
+            if (a.distance != b.distance) return a.distance > b.distance;
+            if (a.key != b.key) return a.key < b.key;
+            return a.primIndex < b.primIndex;
+        });
         gl_->glDepthMask(GL_FALSE);
         for (const BlendItem& b : blends) {
             auto it = gpu_.find(b.key);
@@ -721,122 +734,145 @@ void Tile3DRenderer::drawLayer(const Tile3DLayerConfig& cfg,
     const source::Tile3DTraversalResult traversal =
         source::traverseTile3DTree(tileset, cfg.placement, view, readyFn, true);
 
+    QSet<QString> visibleIds;
     for (const source::Tile3DRequest& req : traversal.requests) {
         if (req.node) {
             source->requestTile(req.node->id, req.priority);
+            // Also keep requested tiles pinned: their content may arrive between
+            // frames, and evicting it immediately would cause a reload loop.
+            visibleIds.insert(req.node->id);
         }
     }
 
     int uploadsThisFrame = 0;
-    if (cfg.polygonOffset) {
-        gl_->glEnable(GL_POLYGON_OFFSET_FILL);
-        gl_->glPolygonOffset(1.0f, 1.0f);
-    }
-    for (const source::Tile3DRenderItem& item : traversal.items) {
-        if (!item.node) continue;
-        const QSharedPointer<source::Tile3DNode>& node = item.node;
-        const QString key = cfg.layerId + QLatin1Char('|') + node->id;
-        const QSharedPointer<const source::Tile3DContent> content = source->content(node->id);
-        if (!content) {
-            continue;
+    // Two passes: placeholder (ancestor) tiles first with a larger positive
+    // polygon offset, then regular tiles. The parent keeps covering holes while
+    // children load, but is pushed behind ready children to avoid z-fighting.
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool placeholderPass = (pass == 0);
+        if (placeholderPass) {
+            gl_->glEnable(GL_POLYGON_OFFSET_FILL);
+            gl_->glPolygonOffset(2.0f, 2.0f);
+        } else if (cfg.polygonOffset) {
+            gl_->glEnable(GL_POLYGON_OFFSET_FILL);
+            gl_->glPolygonOffset(1.0f, 1.0f);
+        } else {
+            gl_->glDisable(GL_POLYGON_OFFSET_FILL);
         }
-        if (!gpu_.contains(key)) {
-            if (uploadsThisFrame >= maxUploadsPerFrame_) {
-                pendingUploads_ = true;
+        for (const source::Tile3DRenderItem& item : traversal.items) {
+            if (!item.node) continue;
+            if (item.placeholder != placeholderPass) continue;
+            const QSharedPointer<source::Tile3DNode>& node = item.node;
+            visibleIds.insert(node->id);
+            const QString key = cfg.layerId + QLatin1Char('|') + node->id;
+            const QSharedPointer<const source::Tile3DContent> content = source->content(node->id);
+            if (!content) {
                 continue;
             }
-            if (!ensureGpuEntry(key, source, node->id, content)) {
-                continue;
-            }
-            ++uploadsThisFrame;
-        }
-        source->touchTile(node->id);
-        auto git = gpu_.find(key);
-        if (git == gpu_.end()) continue;
-        GpuEntry& entry = git.value();
-        entry.lastUsed = ++useClock_;
-        visibleKeys.insert(key);
-        ++lastVisibleCount_;
-
-        const Mat4d base = tileBaseMatrix(*node, cfg.placement, viewCenter);
-        const Mat4d contentModel = base * content->contentToTile;
-        const bool hasInstances = content->kind == source::Tile3DContent::Kind::Instanced
-            && !content->instanceTransforms.empty() && entry.instanceCount > 0;
-
-        // Record pick item.
-        PickItem pick;
-        pick.layerId = cfg.layerId;
-        pick.tileId = node->id;
-        pick.node = node;
-        pick.content = content;
-        pick.baseToLocal = base;
-        pick.placement = cfg.placement;
-        pickItems_.push_back(pick);
-
-        const double opacity = std::clamp(cfg.opacity, 0.0, 1.0);
-        if (entry.pointCount > 0 && !content->points.empty()) {
-            const QMatrix4x4 qmodel = toQMatrix(contentModel);
-            const QMatrix4x4 mvp = vp * qmodel;
-            drawPoints(entry, qmodel, mvp, opacity, cfg.pointSize);
-        }
-
-        if (!entry.primitives.isEmpty()) {
-            if (hasInstances) {
-                const QMatrix4x4 baseQ = toQMatrix(base);
-                for (int pi = 0; pi < entry.primitives.size(); ++pi) {
-                    const PrimitiveGpu& prim = entry.primitives.at(pi);
-                    const bool isBlend = prim.material.alphaMode == source::Tile3DAlphaMode::Blend
-                        || opacity < 0.999;
-                    if (isBlend) {
-                        BlendItem b;
-                        b.key = key;
-                        b.layerId = cfg.layerId;
-                        b.tileId = node->id;
-                        b.primIndex = pi;
-                        b.model = base;
-                        b.distance = item.distanceMeters;
-                        b.opacity = opacity;
-                        b.instanceIndex = -2; // all instances
-                        blends.push_back(b);
-                    } else {
-                        gl_->glUseProgram(progInstanced_);
-                        gl_->glUniformMatrix4fv(instU_.uVP, 1, GL_FALSE, vp.constData());
-                        gl_->glUniformMatrix4fv(instU_.uModel, 1, GL_FALSE, baseQ.constData());
-                        setMaterialUniforms(instU_, prim, opacity);
-                        gl_->glBindVertexArray(prim.vao);
-                        gl_->glDrawElementsInstanced(GL_TRIANGLES, prim.indexCount,
-                                                     GL_UNSIGNED_INT, nullptr, entry.instanceCount);
-                    }
+            if (!gpu_.contains(key)) {
+                if (uploadsThisFrame >= maxUploadsPerFrame_) {
+                    pendingUploads_ = true;
+                    continue;
                 }
-            } else {
+                if (!ensureGpuEntry(key, source, node->id, content)) {
+                    continue;
+                }
+                ++uploadsThisFrame;
+            }
+            source->touchTile(node->id);
+            auto git = gpu_.find(key);
+            if (git == gpu_.end()) continue;
+            GpuEntry& entry = git.value();
+            entry.lastUsed = ++useClock_;
+            visibleKeys.insert(key);
+            ++lastVisibleCount_;
+
+            const Mat4d base = tileBaseMatrix(*node, cfg.placement, viewCenter);
+            const Mat4d contentModel = base * content->contentToTile;
+            const bool hasInstances = content->kind == source::Tile3DContent::Kind::Instanced
+                && !content->instanceTransforms.empty() && entry.instanceCount > 0;
+
+            // Record pick item; skip placeholders so picking prefers children.
+            if (!item.placeholder) {
+                PickItem pick;
+                pick.layerId = cfg.layerId;
+                pick.tileId = node->id;
+                pick.node = node;
+                pick.content = content;
+                pick.baseToLocal = base;
+                pick.placement = cfg.placement;
+                pickItems_.push_back(pick);
+            }
+
+            const double opacity = std::clamp(cfg.opacity, 0.0, 1.0);
+            if (entry.pointCount > 0 && !content->points.empty()) {
                 const QMatrix4x4 qmodel = toQMatrix(contentModel);
                 const QMatrix4x4 mvp = vp * qmodel;
-                for (int pi = 0; pi < entry.primitives.size(); ++pi) {
-                    const PrimitiveGpu& prim = entry.primitives.at(pi);
-                    const bool isBlend = prim.material.alphaMode == source::Tile3DAlphaMode::Blend
-                        || opacity < 0.999;
-                    if (isBlend) {
-                        BlendItem b;
-                        b.key = key;
-                        b.layerId = cfg.layerId;
-                        b.tileId = node->id;
-                        b.primIndex = pi;
-                        b.model = contentModel;
-                        b.distance = item.distanceMeters;
-                        b.opacity = opacity;
-                        b.instanceIndex = -1;
-                        blends.push_back(b);
-                    } else {
-                        drawPrimitiveOpaque(entry, pi, qmodel, mvp, opacity, false);
+                drawPoints(entry, qmodel, mvp, opacity, cfg.pointSize);
+            }
+
+            if (!entry.primitives.isEmpty()) {
+                if (hasInstances) {
+                    const QMatrix4x4 baseQ = toQMatrix(base);
+                    for (int pi = 0; pi < entry.primitives.size(); ++pi) {
+                        const PrimitiveGpu& prim = entry.primitives.at(pi);
+                        const bool isBlend = prim.material.alphaMode == source::Tile3DAlphaMode::Blend
+                            || opacity < 0.999;
+                        if (isBlend) {
+                            BlendItem b;
+                            b.key = key;
+                            b.layerId = cfg.layerId;
+                            b.tileId = node->id;
+                            b.primIndex = pi;
+                            b.model = base;
+                            b.distance = item.distanceMeters;
+                            b.opacity = opacity;
+                            b.instanceIndex = -2; // all instances
+                            b.placeholder = item.placeholder;
+                            blends.push_back(b);
+                        } else {
+                            gl_->glUseProgram(progInstanced_);
+                            gl_->glUniformMatrix4fv(instU_.uVP, 1, GL_FALSE, vp.constData());
+                            gl_->glUniformMatrix4fv(instU_.uModel, 1, GL_FALSE, baseQ.constData());
+                            setMaterialUniforms(instU_, prim, opacity);
+                            gl_->glBindVertexArray(prim.vao);
+                            gl_->glDrawElementsInstanced(GL_TRIANGLES, prim.indexCount,
+                                                         GL_UNSIGNED_INT, nullptr,
+                                                         entry.instanceCount);
+                        }
+                    }
+                } else {
+                    const QMatrix4x4 qmodel = toQMatrix(contentModel);
+                    const QMatrix4x4 mvp = vp * qmodel;
+                    for (int pi = 0; pi < entry.primitives.size(); ++pi) {
+                        const PrimitiveGpu& prim = entry.primitives.at(pi);
+                        const bool isBlend = prim.material.alphaMode == source::Tile3DAlphaMode::Blend
+                            || opacity < 0.999;
+                        if (isBlend) {
+                            BlendItem b;
+                            b.key = key;
+                            b.layerId = cfg.layerId;
+                            b.tileId = node->id;
+                            b.primIndex = pi;
+                            b.model = contentModel;
+                            b.distance = item.distanceMeters;
+                            b.opacity = opacity;
+                            b.instanceIndex = -1;
+                            b.placeholder = item.placeholder;
+                            blends.push_back(b);
+                        } else {
+                            drawPrimitiveOpaque(entry, pi, qmodel, mvp, opacity, false);
+                        }
                     }
                 }
             }
         }
     }
 
-    if (cfg.polygonOffset) {
-        gl_->glDisable(GL_POLYGON_OFFSET_FILL);
-    }
+    gl_->glDisable(GL_POLYGON_OFFSET_FILL);
+    // Keep currently visible tiles in the CPU cache; otherwise dense scenes
+    // exceed the memory budget and thrash (evict -> reload -> flicker).
+    source->setPinnedTiles(visibleIds);
 }
 
 void Tile3DRenderer::setMaterialUniforms(const Uniforms& u, const PrimitiveGpu& prim,
@@ -884,6 +920,11 @@ void Tile3DRenderer::drawPrimitiveBlend(const GpuEntry& entry, const BlendItem& 
     }
     const PrimitiveGpu& prim = entry.primitives.at(item.primIndex);
     const bool instanced = item.instanceIndex == -2 && entry.instanceCount > 0;
+    if (item.placeholder) {
+        // Push placeholder transparency behind ready child tiles.
+        gl_->glEnable(GL_POLYGON_OFFSET_FILL);
+        gl_->glPolygonOffset(2.0f, 2.0f);
+    }
     gl_->glDepthMask(GL_FALSE);
     if (instanced) {
         const QMatrix4x4 baseQ = toQMatrix(item.model);
@@ -903,6 +944,9 @@ void Tile3DRenderer::drawPrimitiveBlend(const GpuEntry& entry, const BlendItem& 
         setMaterialUniforms(meshU_, prim, item.opacity);
         gl_->glBindVertexArray(prim.vao);
         gl_->glDrawElements(GL_TRIANGLES, prim.indexCount, GL_UNSIGNED_INT, nullptr);
+    }
+    if (item.placeholder) {
+        gl_->glDisable(GL_POLYGON_OFFSET_FILL);
     }
     gl_->glDepthMask(GL_TRUE);
 }

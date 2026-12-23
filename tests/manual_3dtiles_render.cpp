@@ -85,7 +85,8 @@ int main(int argc, char** argv)
         auto* src = w.tile3DSource();
         if (frames > 2 && src && src->isLoaded()) {
             const bool settled = src->loadedTileCount() > 0
-                && src->pendingRequestCount() == 0 && src->inflightRequestCount() == 0;
+                && src->pendingRequestCount() == 0 && src->inflightRequestCount() == 0
+                && !w.renderer()->tile3DRenderer().hasPendingUploads();
             if (settled || frames > 120) {
                 timer.stop();
                 QTimer::singleShot(1200, [&, src]() {
@@ -96,8 +97,10 @@ int main(int argc, char** argv)
                             << "pending" << (src ? src->pendingRequestCount() : -1)
                             << "inflight" << (src ? src->inflightRequestCount() : -1)
                             << "lastError" << (src ? src->lastError() : QString())
+                            << "memMB" << (src ? src->memoryCacheBytes() / (1024.0 * 1024.0) : -1.0)
                             << "visible" << w.renderer()->tile3DRenderer().visibleTileCount()
-                            << "gpuEntries" << w.renderer()->tile3DRenderer().cachedGpuEntryCount();
+                            << "gpuEntries" << w.renderer()->tile3DRenderer().cachedGpuEntryCount()
+                            << "gpuMB" << w.renderer()->tile3DRenderer().cachedGpuBytes() / (1024.0 * 1024.0);
                     app.quit();
                 });
             }

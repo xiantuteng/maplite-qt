@@ -53,6 +53,9 @@ public:
     void cancelTile(const QString& tileId);
     /** Mark a tile as recently used so the memory LRU keeps it. */
     void touchTile(const QString& tileId);
+    /** Pin currently visible tiles so memory-budget trimming never evicts them. */
+    void setPinnedTiles(const QSet<QString>& tileIds);
+    QSet<QString> pinnedTiles() const { return pinnedTiles_; }
 
     QSharedPointer<const Tileset> tileset() const { return tileset_; }
     bool isLoaded() const { return tileset_ != nullptr; }
@@ -148,6 +151,7 @@ private:
     QElapsedTimer retryClock_;
     QTimer* retryTimer_ = nullptr;
     QSet<QString> retryingThisTick_;
+    QSet<QString> pinnedTiles_;
 };
 
 } // namespace source
