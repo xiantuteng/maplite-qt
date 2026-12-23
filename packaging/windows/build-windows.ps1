@@ -104,6 +104,64 @@ Write-Host "== Deploying Qt runtime with $windeployqt =="
 & $windeployqt --release --dir $stage (Join-Path $stage "demo-maplite-qt.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 
+# Fetch the VS2019 (v142) CRT DLLs for the Windows 7 compatible build when the
+# runner image only ships the newer v143 redistributable. The standalone VS2019
+# redistributable is downloaded, unpacked into a layout, and each MSI payload is
+# extracted with an administrative install (no system-wide installation).
+function Resolve-Vc142Runtime {
+    param([string]$ArchName)
+
+    if ($ArchName -ne "x64") {
+        throw "v142 Windows 7 runtime is only available for x64 builds"
+    }
+    $cacheRoot = Join-Path $env:RUNNER_TEMP "vc142-redist"
+    New-Item -ItemType Directory -Force $cacheRoot | Out-Null
+    $installer = Join-Path $cacheRoot "vc_redist.x64.exe"
+    if (-not (Test-Path $installer)) {
+        Write-Host "Downloading VS2019 v142 redistributable..."
+        Invoke-WebRequest -Uri "https://aka.ms/vs/16/release/vc_redist.x64.exe" -OutFile $installer -UseBasicParsing
+    }
+    $layout = Join-Path $cacheRoot "layout"
+    $extract = Join-Path $cacheRoot "extract"
+    $cached = Join-Path $extract "x64"
+    if (Test-Path (Join-Path $cached "vcruntime140.dll")) {
+        return $cached
+    }
+    if (Test-Path $layout) { Remove-Item -Recurse -Force $layout }
+    if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+    New-Item -ItemType Directory -Force $extract | Out-Null
+    $layoutProc = Start-Process -FilePath $installer -ArgumentList @("/layout", $layout, "/quiet", "/norestart") -Wait -PassThru
+    if ($layoutProc.ExitCode -ne 0) {
+        throw "vc_redist /layout failed with exit code $($layoutProc.ExitCode)"
+    }
+    $msis = @(Get-ChildItem -Path $layout -Recurse -Filter "*.msi")
+    if ($msis.Count -eq 0) {
+        throw "No MSI payloads found in vc_redist layout under $layout"
+    }
+    foreach ($msi in $msis) {
+        $target = Join-Path $extract $msi.BaseName
+        New-Item -ItemType Directory -Force $target | Out-Null
+        $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/a", "`"$($msi.FullName)`"", "/qn", "TARGETDIR=`"$target`"") -Wait -PassThru
+        if ($msiProc.ExitCode -ne 0) {
+            throw "msiexec administrative install failed for $($msi.Name) with exit code $($msiProc.ExitCode)"
+        }
+        $found = @(Get-ChildItem -Path $target -Recurse -Filter "vcruntime140.dll" -ErrorAction SilentlyContinue)
+        foreach ($dll in $found) {
+            $dir = Split-Path $dll.FullName -Parent
+            if (-not (Test-Path (Join-Path $dir "msvcp140.dll"))) { continue }
+            $fileVersion = $dll.VersionInfo.FileVersion
+            if ($fileVersion -and $fileVersion.StartsWith("14.29.")) {
+                $cached = Join-Path $extract "x64"
+                if (Test-Path $cached) { Remove-Item -Recurse -Force $cached }
+                New-Item -ItemType Directory -Force $cached | Out-Null
+                Get-ChildItem -Path $dir -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $cached -Force }
+                return $cached
+            }
+        }
+    }
+    throw "Unable to locate 14.29 (v142) runtime DLLs in vc_redist payloads"
+}
+
 # Deploy the MSVC runtime from the active toolset so no redistributable
 # installer is required (v142 runtime is used for the Windows 7 compatible build).
 $crtFiles = @()
@@ -123,6 +181,11 @@ if ($Win7Compat -eq "1" -and $env:VCToolsInstallDir) {
             }
         }
     }
+}
+if ($Win7Compat -eq "1" -and $crtFiles.Count -eq 0) {
+    $v142Dir = Resolve-Vc142Runtime -ArchName $CrtArch
+    $crtFiles = @(Get-ChildItem -Path $v142Dir -Filter "*.dll")
+    $crtSource = "$v142Dir (VS2019 v142 redistributable)"
 }
 if ($crtFiles.Count -eq 0 -and $env:VCToolsRedistDir) {
     $redistRoot = $env:VCToolsRedistDir

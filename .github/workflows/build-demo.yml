@@ -175,6 +175,20 @@ jobs:
           if (-not (Test-Path (Join-Path $verify "msvcp140.dll"))) {
             throw "MSVC runtime DLL missing from zip"
           }
+          $crtVersion = (Get-Item (Join-Path $verify "msvcp140.dll")).VersionInfo.FileVersion
+          if ($crtVersion -notlike "14.29.*") {
+            throw "Expected Windows 7 compatible v142 (14.29) CRT in zip, found $crtVersion"
+          }
+          if (-not (Test-Path (Join-Path $verify "ucrtbase.dll"))) {
+            throw "Universal CRT DLLs missing from zip"
+          }
+          $pe = [System.IO.File]::ReadAllBytes($exe)
+          $peOffset = [BitConverter]::ToInt32($pe, 0x3C)
+          $subsystemMajor = [BitConverter]::ToUInt16($pe, $peOffset + 24 + 48)
+          $subsystemMinor = [BitConverter]::ToUInt16($pe, $peOffset + 24 + 50)
+          if ($subsystemMajor -gt 6 -or ($subsystemMajor -eq 6 -and $subsystemMinor -gt 1)) {
+            throw "Executable requires subsystem version $subsystemMajor.$subsystemMinor (Windows 7 is 6.1)"
+          }
           Write-Host "Windows x86_64 package contents:"
           Get-ChildItem $verify | Select-Object Name, Length | Format-Table
 
