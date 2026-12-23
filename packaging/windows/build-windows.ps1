@@ -106,8 +106,9 @@ if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 
 # Fetch the VS2019 (v142) CRT DLLs for the Windows 7 compatible build when the
 # runner image only ships the newer v143 redistributable. The standalone VS2019
-# redistributable is downloaded, unpacked into a layout, and each MSI payload is
-# extracted with an administrative install (no system-wide installation).
+# redistributable is a WiX Burn bundle: its payload cabinet is appended to the
+# executable, and that cabinet embeds the per-architecture runtime cabinets.
+# Both are unpacked with the built-in expand.exe (no system-wide installation).
 function Resolve-Vc142Runtime {
     param([string]$ArchName)
 
@@ -116,50 +117,83 @@ function Resolve-Vc142Runtime {
     }
     $cacheRoot = Join-Path $env:RUNNER_TEMP "vc142-redist"
     New-Item -ItemType Directory -Force $cacheRoot | Out-Null
+    $cached = Join-Path $cacheRoot "x64"
+    if (Test-Path (Join-Path $cached "vcruntime140.dll")) {
+        return $cached
+    }
     $installer = Join-Path $cacheRoot "vc_redist.x64.exe"
     if (-not (Test-Path $installer)) {
         Write-Host "Downloading VS2019 v142 redistributable..."
         Invoke-WebRequest -Uri "https://aka.ms/vs/16/release/vc_redist.x64.exe" -OutFile $installer -UseBasicParsing
     }
-    $layout = Join-Path $cacheRoot "layout"
-    $extract = Join-Path $cacheRoot "extract"
-    $cached = Join-Path $extract "x64"
-    if (Test-Path (Join-Path $cached "vcruntime140.dll")) {
-        return $cached
-    }
-    if (Test-Path $layout) { Remove-Item -Recurse -Force $layout }
-    if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
-    New-Item -ItemType Directory -Force $extract | Out-Null
-    $layoutProc = Start-Process -FilePath $installer -ArgumentList @("/layout", $layout, "/quiet", "/norestart") -Wait -PassThru
-    if ($layoutProc.ExitCode -ne 0) {
-        throw "vc_redist /layout failed with exit code $($layoutProc.ExitCode)"
-    }
-    $msis = @(Get-ChildItem -Path $layout -Recurse -Filter "*.msi")
-    if ($msis.Count -eq 0) {
-        throw "No MSI payloads found in vc_redist layout under $layout"
-    }
-    foreach ($msi in $msis) {
-        $target = Join-Path $extract $msi.BaseName
-        New-Item -ItemType Directory -Force $target | Out-Null
-        $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/a", "`"$($msi.FullName)`"", "/qn", "TARGETDIR=`"$target`"") -Wait -PassThru
-        if ($msiProc.ExitCode -ne 0) {
-            throw "msiexec administrative install failed for $($msi.Name) with exit code $($msiProc.ExitCode)"
-        }
-        $found = @(Get-ChildItem -Path $target -Recurse -Filter "vcruntime140.dll" -ErrorAction SilentlyContinue)
-        foreach ($dll in $found) {
-            $dir = Split-Path $dll.FullName -Parent
-            if (-not (Test-Path (Join-Path $dir "msvcp140.dll"))) { continue }
-            $fileVersion = $dll.VersionInfo.FileVersion
-            if ($fileVersion -and $fileVersion.StartsWith("14.29.")) {
-                $cached = Join-Path $extract "x64"
-                if (Test-Path $cached) { Remove-Item -Recurse -Force $cached }
-                New-Item -ItemType Directory -Force $cached | Out-Null
-                Get-ChildItem -Path $dir -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $cached -Force }
-                return $cached
+    $bytes = [System.IO.File]::ReadAllBytes($installer)
+    $text = [System.Text.Encoding]::Latin1.GetString($bytes)
+    $start = $text.Length - 4
+    $cabOffset = -1
+    [uint32]$cabSize = 0
+    while ($start -ge 0) {
+        $idx = $text.LastIndexOf("MSCF", $start)
+        if ($idx -lt 0) { break }
+        if ($idx + 12 -le $bytes.Length) {
+            $size = [BitConverter]::ToUInt32($bytes, $idx + 8)
+            if ($size -gt 1048576 -and ($idx + $size) -le $bytes.Length) {
+                $cabOffset = $idx
+                $cabSize = $size
+                break
             }
         }
+        $start = $idx - 1
     }
-    throw "Unable to locate 14.29 (v142) runtime DLLs in vc_redist payloads"
+    if ($cabOffset -lt 0) {
+        throw "Unable to locate the appended payload cabinet in $installer"
+    }
+    Write-Host "Extracting v142 runtime payload from offset $cabOffset ($cabSize bytes)"
+    $payloadCab = Join-Path $cacheRoot "payload.cab"
+    $cabBytes = New-Object byte[] $cabSize
+    [Array]::Copy($bytes, $cabOffset, $cabBytes, 0, [int]$cabSize)
+    [System.IO.File]::WriteAllBytes($payloadCab, $cabBytes)
+    $payloadDir = Join-Path $cacheRoot "payload"
+    if (Test-Path $payloadDir) { Remove-Item -Recurse -Force $payloadDir }
+    New-Item -ItemType Directory -Force $payloadDir | Out-Null
+    & expand.exe '-F:*' $payloadCab $payloadDir | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "expand.exe failed to unpack the vc_redist payload cabinet" }
+    foreach ($entry in Get-ChildItem -Path $payloadDir -File) {
+        $stream = [System.IO.File]::OpenRead($entry.FullName)
+        try {
+            $magic = New-Object byte[] 4
+            $read = $stream.Read($magic, 0, 4)
+        } finally {
+            $stream.Dispose()
+        }
+        if ($read -lt 4 -or $magic[0] -ne 0x4D -or $magic[1] -ne 0x53 -or $magic[2] -ne 0x43 -or $magic[3] -ne 0x46) {
+            continue
+        }
+        $listing = (& expand.exe -D $entry.FullName 2>$null) -join "`n"
+        if ($LASTEXITCODE -ne 0) { continue }
+        if ($listing -notmatch 'msvcp140\.dll' -or $listing -notmatch 'vcruntime140\.dll') { continue }
+        $target = Join-Path $cacheRoot ("nested-" + $entry.Name)
+        if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+        New-Item -ItemType Directory -Force $target | Out-Null
+        & expand.exe '-F:*' $entry.FullName $target | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "expand.exe failed to unpack nested cabinet $($entry.Name)"
+        }
+        $vcruntime = Join-Path $target "vcruntime140.dll"
+        if (-not (Test-Path $vcruntime)) { continue }
+        $fileVersion = (Get-Item $vcruntime).VersionInfo.FileVersion
+        if (-not ($fileVersion -and $fileVersion.StartsWith("14.29."))) { continue }
+        $peData = [System.IO.File]::ReadAllBytes($vcruntime)
+        $peOffset = [BitConverter]::ToInt32($peData, 0x3C)
+        if ([BitConverter]::ToUInt16($peData, $peOffset + 4) -ne 0x8664) {
+            continue
+        }
+        if (Test-Path $cached) { Remove-Item -Recurse -Force $cached }
+        New-Item -ItemType Directory -Force $cached | Out-Null
+        Get-ChildItem -Path $target -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $cached -Force }
+        Write-Host "Extracted v142 runtime ($fileVersion) from nested cabinet $($entry.Name)"
+        return $cached
+    }
+    throw "Unable to locate x64 14.29 (v142) runtime DLLs in vc_redist payloads"
 }
 
 # Deploy the MSVC runtime from the active toolset so no redistributable
