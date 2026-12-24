@@ -992,6 +992,21 @@ void MapRenderer::clearModels()
     models_.clear();
 }
 
+bool MapRenderer::removeModel(const QString& id)
+{
+    for (int i = 0; i < models_.size(); ++i) {
+        if (models_.at(i).instance.id != id) {
+            continue;
+        }
+        for (GpuMesh& mesh : models_[i].meshes) {
+            destroyMesh(mesh);
+        }
+        models_.removeAt(i);
+        return true;
+    }
+    return false;
+}
+
 void MapRenderer::addModel(const source::ModelInstance& instance,
                            std::shared_ptr<source::ModelAsset> asset)
 {

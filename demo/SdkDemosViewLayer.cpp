@@ -24,10 +24,13 @@
 
 #include <QBuffer>
 #include <QColor>
+#include <QComboBox>
 #include <QImage>
 #include <QPainter>
 #include <QRandomGenerator>
+#include <QSignalBlocker>
 #include <QTimer>
+#include <memory>
 
 void MainWindow::addViewDemos()
 {
@@ -50,7 +53,10 @@ void MainWindow::addViewDemos()
                       b.durationMs = 1100;
                       view->animateSequence({a, b});
                       setStatus(QStringLiteral("VIEW-01: 分段视图动画进行中（北京 → 上海）"));
-                  });
+                  },
+                  QStringLiteral("点击后自动播放「北京 → 上海」两段视图动画；"
+                                 "可随时点击「退出演示」停止动画并停留在当前位置。"),
+                  [this]() { mapWidget_->stopAnimations(); });
 
     addDemoButton(s, QStringLiteral("VIEW-01"), QStringLiteral("平滑飞行动画（flyToAnimated）"),
                   QStringLiteral("MapWidget 相机平滑飞行与倾角过渡动画"),
@@ -65,7 +71,10 @@ void MainWindow::addViewDemos()
                           mapWidget_->flyToAnimated(116.3974, 39.9093, 11.0, 50.0, 1800);
                           setStatus(QStringLiteral("VIEW-01: 正在平滑飞往北京（1800ms）"));
                       }
-                  });
+                  },
+                  QStringLiteral("点击后若当前在北京附近则平滑飞往上海，否则飞回北京；"
+                                 "飞行过程可随时点击「退出演示」立即停止。"),
+                  [this]() { mapWidget_->stopAnimations(); });
 
     addDemoButton(s, QStringLiteral("VIEW-02"), QStringLiteral("视图内边距切换"),
                   QStringLiteral("View::setPadding 为左侧功能面板/控件预留空间，影响范围适配与像素映射"),
@@ -79,6 +88,12 @@ void MainWindow::addViewDemos()
                           setStatus(QStringLiteral(
                               "VIEW-02: 已设置内边距 top24/right180/bottom48/left24"));
                       }
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击在「无内边距」与「上24/右180/下48/左24 内边距」之间切换，"
+                                 "观察范围适配与像素映射偏移；退出演示恢复无内边距。"),
+                  [this]() {
+                      mapWidget_->map()->view()->clearPadding();
                       mapWidget_->update();
                   });
 
@@ -103,6 +118,14 @@ void MainWindow::addViewDemos()
                               "VIEW-02: 已适配当前范围并启用范围约束 + 分辨率约束"));
                       }
                       mapWidget_->update();
+                  },
+                  QStringLiteral("点击在「当前范围约束 + 分辨率约束」与「无约束」之间切换，"
+                                 "可尝试拖动/缩放地图验证边界约束；退出演示清除全部约束。"),
+                  [this]() {
+                      View* view = mapWidget_->map()->view();
+                      view->clearConstrainExtent();
+                      view->setConstrainResolution(false);
+                      mapWidget_->update();
                   });
 
     addDemoButton(s, QStringLiteral("VIEW-03"), QStringLiteral("世界投影切换（Equal Earth / Mollweide）"),
@@ -115,7 +138,19 @@ void MainWindow::addViewDemos()
                       static int idx = 0;
                       idx = (idx + 1) % codes.size();
                       view->setProjection(codes.at(idx));
-                      setStatus(QStringLiteral("VIEW-03: 已切换投影 %1").arg(codes.at(idx)));
+                      setStatus(QStringLiteral(
+                          "VIEW-03: 已切换投影 %1（再次点击继续循环，退出恢复 EPSG:3857）")
+                                    .arg(codes.at(idx)));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("每次点击按 EPSG:3857 → Equal Earth → Mollweide 循环切换世界投影；"
+                                 "退出演示恢复 EPSG:3857 并同步左侧投影下拉框。"),
+                  [this]() {
+                      mapWidget_->map()->view()->setProjection(QStringLiteral("EPSG:3857"));
+                      if (projectionCombo_) {
+                          const QSignalBlocker blocker(projectionCombo_);
+                          projectionCombo_->setCurrentIndex(0);
+                      }
                       mapWidget_->update();
                   });
 
@@ -150,7 +185,10 @@ void MainWindow::addViewDemos()
                       setStatus(QStringLiteral(
                           "VIEW-04: 已添加 512px 自定义瓦片网格图层（缩放查看瓦片编号）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击添加 512px 自定义瓦片网格图层，放大/缩小地图观察 512 像素网格与 "
+                                 "z/x/y 编号；退出演示移除该示例图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-grid512")); });
 
     addDemoButton(s, QStringLiteral("VIEW-04"), QStringLiteral("HiDPI 实际像素比与显示倍率"),
                   QStringLiteral("显示倍率、实际像素比、清晰文字与帧率 HUD 状态查询"),
@@ -168,36 +206,55 @@ void MainWindow::addViewDemos()
                                              : QStringLiteral("关"))
                                     .arg(mapWidget_->currentFps(), 0, 'f', 1)
                                     .arg(mapWidget_->currentFrameTimeMs(), 0, 'f', 2));
-                  });
+                  },
+                  QStringLiteral("点击后在状态栏查看当前显示倍率、实际像素比、清晰文字开关与帧率/帧耗时；"
+                                 "可在「快速控制」中切换显示倍率或勾选帧率 HUD 对比。无需退出。"));
 
+    auto view05Connections = std::make_shared<QVector<QMetaObject::Connection>>();
     addDemoButton(s, QStringLiteral("VIEW-05"), QStringLiteral("视图事件与显式渲染刷新"),
                   QStringLiteral("监听 moveStarted / moveEnded / renderComplete，并调用 requestRender"),
-                  [this]() {
+                  [this, view05Connections]() {
                       View* view = mapWidget_->map()->view();
                       if (!mapWidget_->property("view05Connected").toBool()) {
-                          connect(view, &View::moveStarted, this, [this]() {
-                              mapWidget_->setProperty(
-                                  "view05MoveCount",
-                                  mapWidget_->property("view05MoveCount").toInt() + 1);
-                          });
-                          connect(view, &View::moveEnded, this, [this]() {
-                              mapWidget_->setProperty(
-                                  "view05EndCount",
-                                  mapWidget_->property("view05EndCount").toInt() + 1);
-                          });
-                          connect(mapWidget_, &qt::MapWidget::renderComplete, this, [this]() {
-                              mapWidget_->setProperty(
-                                  "view05RenderCount",
-                                  mapWidget_->property("view05RenderCount").toInt() + 1);
-                          });
+                          view05Connections->append(
+                              connect(view, &View::moveStarted, this, [this]() {
+                                  mapWidget_->setProperty(
+                                      "view05MoveCount",
+                                      mapWidget_->property("view05MoveCount").toInt() + 1);
+                              }));
+                          view05Connections->append(
+                              connect(view, &View::moveEnded, this, [this]() {
+                                  mapWidget_->setProperty(
+                                      "view05EndCount",
+                                      mapWidget_->property("view05EndCount").toInt() + 1);
+                              }));
+                          view05Connections->append(
+                              connect(mapWidget_, &qt::MapWidget::renderComplete, this, [this]() {
+                                  mapWidget_->setProperty(
+                                      "view05RenderCount",
+                                      mapWidget_->property("view05RenderCount").toInt() + 1);
+                              }));
                           mapWidget_->setProperty("view05Connected", true);
                       }
                       mapWidget_->requestRender();
                       setStatus(QStringLiteral(
-                          "VIEW-05: moveStarted %1 / moveEnded %2 / renderComplete %3；已调用 requestRender()")
+                          "VIEW-05: moveStarted %1 / moveEnded %2 / renderComplete %3；"
+                          "拖动或缩放地图观察计数变化，退出取消监听")
                                     .arg(mapWidget_->property("view05MoveCount").toInt())
                                     .arg(mapWidget_->property("view05EndCount").toInt())
                                     .arg(mapWidget_->property("view05RenderCount").toInt()));
+                  },
+                  QStringLiteral("点击后注册 moveStarted / moveEnded / renderComplete 监听并调用 "
+                                 "requestRender()；拖动或缩放地图，再点击按钮查看状态栏计数变化。"),
+                  [this, view05Connections]() {
+                      for (const QMetaObject::Connection& c : *view05Connections) {
+                          QObject::disconnect(c);
+                      }
+                      view05Connections->clear();
+                      mapWidget_->setProperty("view05Connected", false);
+                      mapWidget_->setProperty("view05MoveCount", 0);
+                      mapWidget_->setProperty("view05EndCount", 0);
+                      mapWidget_->setProperty("view05RenderCount", 0);
                   });
 }
 
@@ -242,7 +299,10 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-01: 已添加半透明叠加瓦片图层（透明度 0.55）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击添加半透明橙色自定义叠加瓦片层（z/x/y 编号）；可在右侧图层面板调整透明度，"
+                                 "退出演示移除该叠加层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-overlay")); });
 
     // REQ-LAYER-06 矢量瓦片图层
     addDemoButton(s, QStringLiteral("LAYER-06"), QStringLiteral("矢量瓦片图层示例"),
@@ -301,7 +361,10 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-06: 矢量瓦片图层已添加（MVT 加载/样式渲染/可点击查询）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击添加示例 MVT 矢量瓦片图层，地图上显示蓝色面和橙色点；"
+                                 "可单击要素查询属性，退出演示移除该图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-vt")); });
 
     // REQ-LAYER-02 裁剪/卷帘/放大镜
     addDemoButton(s, QStringLiteral("LAYER-02"), QStringLiteral("图层卷帘对比与放大镜"),
@@ -333,6 +396,14 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-02: 已添加卷帘对比层（左半显示）与指针放大镜"));
                       mapWidget_->update();
+                  },
+                  QStringLiteral("点击添加卷帘对比层（仅左侧显示）并开启中央放大镜；拖动地图或缩放观察卷帘与放大效果。"),
+                  [this]() {
+                      mapWidget_->setMagnifierEnabled(false);
+                      if (mapWidget_->map()->layerById(QStringLiteral("example-swipe"))) {
+                          mapWidget_->clearLayerClipping(QStringLiteral("example-swipe"));
+                      }
+                      removeExampleLayer(QStringLiteral("example-swipe"));
                   });
 
     addDemoButton(s, QStringLiteral("LAYER-02"), QStringLiteral("图层裁剪与范围限制"),
@@ -384,6 +455,16 @@ void MainWindow::addLayerDemos()
                       }
                       refreshLayerPanel();
                       mapWidget_->update();
+                  },
+                  QStringLiteral("点击添加棋盘格示例瓦片层并应用中央多边形裁剪与范围限制；再次点击可切换清除裁剪，"
+                                 "退出演示会清除裁剪并移除示例层。"),
+                  [this]() {
+                      const QString id = QStringLiteral("example-clip");
+                      if (mapWidget_->map()->layerById(id)) {
+                          mapWidget_->clearLayerClipping(id);
+                      }
+                      clipDemoActive_ = false;
+                      removeExampleLayer(id);
                   });
 
     // REQ-LAYER-03 Canvas / 自定义图层 / 网格调试
@@ -422,6 +503,14 @@ void MainWindow::addLayerDemos()
                       refreshLayerPanel();
                       setStatus(QStringLiteral(
                           "LAYER-03: 已添加 Canvas 瓦片图层、网格调试与自定义图层回调"));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击添加 Canvas 程序化瓦片图层、开启瓦片网格与 z/x/y 调试标记，并显示左上角自定义图层回调；"
+                                 "退出演示会移除图层、关闭网格与自定义回调。"),
+                  [this]() {
+                      mapWidget_->setTileGridDebugEnabled(false);
+                      mapWidget_->removeCustomLayerRenderer(QStringLiteral("example-overlay"));
+                      removeExampleLayer(QStringLiteral("example-canvas"));
                       mapWidget_->update();
                   });
 
@@ -463,7 +552,10 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-04: 已添加带权重热力图（80 个随机点，缩放查看半径不变）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击在当前位置添加 80 个带权重的随机热力点；缩放地图观察热力半径保持屏幕像素不变，"
+                                 "退出演示移除热力图。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-heatmap")); });
 
     // REQ-LAYER-05 GPU 批量点
     addDemoButton(s, QStringLiteral("LAYER-05"), QStringLiteral("GPU 批量点图层"),
@@ -495,7 +587,10 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-05: 已添加 400 个 GPU 批量点（GL 着色器渲染，离屏导出为 CPU 回退）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击在视图中心添加 400 个彩色螺旋排列的 GPU 批量点精灵；缩放/平移观察渲染，"
+                                 "退出演示移除该图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-gpu-points")); });
 
     // REQ-LAYER-07 风场
     addDemoButton(s, QStringLiteral("LAYER-07"), QStringLiteral("风场流线与箭头"),
@@ -536,6 +631,14 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-07: 已添加气旋风场图层（流线 + 箭头，按速度着色，动画运行中）"));
                       mapWidget_->update();
+                  },
+                  QStringLiteral("点击在当前位置添加 16×16 气旋风场并自动播放流线动画；观察按速度着色的流线与箭头，"
+                                 "退出演示停止动画并移除风场图层。"),
+                  [this]() {
+                      if (windAnimTimer_) {
+                          windAnimTimer_->stop();
+                      }
+                      removeExampleLayer(QStringLiteral("example-wind"));
                   });
 
     // 图层组（LayerGroup）
@@ -596,5 +699,8 @@ void MainWindow::addLayerDemos()
                       setStatus(QStringLiteral(
                           "LAYER-GROUP: 已添加图层组（含 2 个子图层），在右侧勾选可整组显隐"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击添加包含 2 个子图层的 LayerGroup；在右侧图层面板勾选/取消或调整透明度可整组生效，"
+                                 "退出演示移除整个图层组。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-group")); });
 }

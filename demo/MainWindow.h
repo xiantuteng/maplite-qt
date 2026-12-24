@@ -17,6 +17,7 @@ class LayerListModel;
 
 class QCheckBox;
 class QComboBox;
+class QFrame;
 class QLabel;
 class QLineEdit;
 class QListView;
@@ -65,6 +66,12 @@ private:
         QPushButton* button = nullptr;
         DemoSection* section = nullptr;
         QString haystack;
+        QString code;
+        QString title;
+        QString usage;
+        QString exclusiveGroup;
+        std::function<void()> action;
+        std::function<void()> exitAction;
     };
 
     void buildUi();
@@ -73,7 +80,17 @@ private:
     void buildQuickControls();
     DemoSection* addSection(const QString& title, bool filterable = true);
     QPushButton* addDemoButton(DemoSection* section, const QString& code, const QString& title,
-                               const QString& description, std::function<void()> action);
+                               const QString& description, std::function<void()> action,
+                               const QString& usage = QString(),
+                               std::function<void()> exitAction = {},
+                               const QString& exclusiveGroup = QString());
+    void runDemoEntry(DemoEntry* entry);
+    void exitActiveDemo();
+    void exitAllDemos();
+    void updateDemoHint();
+    int removeDemoFeatures(const QString& tag);
+    void resetVectorLayerStyle();
+    void removeExampleLayer(const QString& id);
     void addSectionDemos();
     void addViewDemos();
     void addLayerDemos();
@@ -111,6 +128,11 @@ private:
     QPushButton* layerRemoveButton_ = nullptr;
     QLineEdit* searchEdit_ = nullptr;
     QLabel* demoCountLabel_ = nullptr;
+    QFrame* demoHintBox_ = nullptr;
+    QLabel* demoHintTitle_ = nullptr;
+    QLabel* demoHintUsage_ = nullptr;
+    QPushButton* exitDemoButton_ = nullptr;
+    QPushButton* exitAllDemosButton_ = nullptr;
     QVBoxLayout* sectionsLayout_ = nullptr;
     QComboBox* baseMapCombo_ = nullptr;
     QComboBox* projectionCombo_ = nullptr;
@@ -139,7 +161,10 @@ private:
 
     QVector<DemoSection*> sections_;
     QVector<DemoEntry*> entries_;
+    QVector<DemoEntry*> activeDemos_;
+    DemoEntry* currentEntry_ = nullptr;
     QTimer* windAnimTimer_ = nullptr;
+    QString lastLoadedModelId_;
 
     std::shared_ptr<maplite::Feature> selectedFeature_;
     int drawCounter_ = 0;

@@ -1428,6 +1428,21 @@ void MapWidget::setProjectionCode(const QString& code)
     requestRender();
 }
 
+void MapWidget::clearTerrain()
+{
+    onlineTerrainEnabled_ = false;
+    if (onlineTerrain_) {
+        onlineTerrain_->setEnabled(false);
+    }
+    terrain_.reset();
+    renderer_.setTerrainSource(nullptr);
+    if (auto layer = map_->terrainLayer()) {
+        layer->setTerrainSource(nullptr);
+    }
+    emit onlineTerrainChanged(false);
+    requestRender();
+}
+
 bool MapWidget::loadTerrainFile(const QString& path)
 {
     auto ascii = std::make_shared<source::AsciiGridTerrainSource>();
@@ -1562,6 +1577,20 @@ bool MapWidget::loadModelFile(const QString& path, double lon, double lat)
         renderer_.addModel(inst, asset);
     }
     emit modelLoaded(inst.id, path);
+    requestRender();
+    return true;
+}
+
+bool MapWidget::removeModel(const QString& id)
+{
+    if (id.isEmpty()) {
+        return false;
+    }
+    auto layer = map_->model3DLayer();
+    if (!layer || !layer->removeInstance(id)) {
+        return false;
+    }
+    renderer_.removeModel(id);
     requestRender();
     return true;
 }

@@ -2,6 +2,7 @@
 
 #include "maplite/interaction/Interaction.h"
 #include "maplite/layer/BaseLayer.h"
+#include "maplite/qt/MapWidget.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -100,6 +101,19 @@ void MainWindow::addSymbolDrawSection()
 
     s->layout->addLayout(grid);
 
+    auto addHint = [this, s](const QString& text) {
+        auto* hint = new QLabel(text, this);
+        hint->setObjectName(QStringLiteral("panelHint"));
+        hint->setWordWrap(true);
+        s->layout->addWidget(hint);
+        return hint;
+    };
+    addHint(QStringLiteral(
+        "符号用法：切换「要素符号」立即应用到矢量图层；单击地图要素后可调整「编辑符号/颜色/尺寸」修改其单独样式。"));
+    addHint(QStringLiteral(
+        "绘制用法：选择点/线/面/圆后在地图上左键落点，双击或回车完成，Esc 取消当前草图；"
+        "选择「浏览」或点击下方「退出绘制模式」可退出绘制。"));
+
     selectedFeatureLabel_ = new QLabel(QStringLiteral("选中: 无"), this);
     selectedFeatureLabel_->setObjectName(QStringLiteral("panelHint"));
     selectedFeatureLabel_->setWordWrap(true);
@@ -114,5 +128,19 @@ void MainWindow::addSymbolDrawSection()
 
     addDemoButton(s, QStringLiteral("STYLE-EDIT"), QStringLiteral("恢复默认样式"),
                   QStringLiteral("清除选中要素的单独样式覆盖，恢复图层默认符号"),
-                  [this]() { onClearFeatureStyle(); });
+                  [this]() { onClearFeatureStyle(); },
+                  QStringLiteral("先单击地图选中一个要素（选中状态显示在按钮上方），再点击本按钮；"
+                                 "未选中时会提示先选择要素。"));
+    addDemoButton(s, QStringLiteral("STYLE-DRAW"), QStringLiteral("退出绘制模式（返回浏览）"),
+                  QStringLiteral("结束绘制交互并恢复鼠标平移浏览"),
+                  [this]() {
+                      if (drawCombo_) {
+                          drawCombo_->setCurrentIndex(0);
+                      } else {
+                          mapWidget_->unsetCursor();
+                      }
+                      setStatus(QStringLiteral("STYLE-DRAW: 已退出绘制模式，恢复浏览"));
+                  },
+                  QStringLiteral("当「绘制模式」为绘制点/线/面/圆时点击返回「浏览」；"
+                                 "也可直接在「绘制模式」下拉中选择「浏览」，Esc 仅取消当前正在绘制的草图。"));
 }

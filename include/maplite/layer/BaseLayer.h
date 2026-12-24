@@ -366,6 +366,21 @@ public:
         assets_.clear();
         emit changed();
     }
+    /** 按 id 移除单个模型实例及其资源；返回是否找到并移除。 */
+    bool removeInstance(const QString& id)
+    {
+        for (int i = 0; i < instances_.size(); ++i) {
+            if (instances_.at(i).id == id) {
+                instances_.removeAt(i);
+                if (i < assets_.size()) {
+                    assets_.removeAt(i);
+                }
+                emit changed();
+                return true;
+            }
+        }
+        return false;
+    }
     const QVector<source::ModelInstance>& instances() const { return instances_; }
     const QVector<std::shared_ptr<source::ModelAsset>>& assets() const { return assets_; }
 

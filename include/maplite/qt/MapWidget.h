@@ -308,7 +308,11 @@ public slots:
     void fitExtent(double minLon, double minLat, double maxLon, double maxLat);
     void setBaseMapPreset(int preset);
     bool loadTerrainFile(const QString& path);
+    /** 清除当前地形数据源（本地/在线）并恢复无地形状态。 */
+    void clearTerrain();
     bool loadModelFile(const QString& path, double lon, double lat);
+    /** 按模型实例 id 移除已加载的模型并释放渲染资源；返回是否找到。 */
+    bool removeModel(const QString& id);
     bool loadGeoJsonFile(const QString& path);
     bool load3DTiles(const QString& urlOrLocalPath,
                      double anchorLon = qQNaN(), double anchorLat = qQNaN(),

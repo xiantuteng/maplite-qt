@@ -174,6 +174,7 @@ public:
     int cachedTerrainMeshCount() const { return terrainMeshCache_.size(); }
 
     void clearModels();
+    bool removeModel(const QString& id);
     void addModel(const source::ModelInstance& instance, std::shared_ptr<source::ModelAsset> asset);
 
     void render(const Map& map, const MapCamera& camera);

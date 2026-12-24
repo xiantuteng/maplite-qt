@@ -35,6 +35,7 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStatusBar>
+#include <QStyle>
 #include <QTimer>
 #include <QToolButton>
 #include <QToolTip>
@@ -372,6 +373,9 @@ QPushButton[demo="true"] {
 }
 QPushButton[demo="true"]:hover { background: #eff6ff; border-color: #60a5fa; color: #1d4ed8; }
 QPushButton[demo="true"]:pressed { background: #dbeafe; }
+QPushButton[demo="true"][activeDemo="true"] {
+    background: #dbeafe; border-color: #3b82f6; color: #1d4ed8; font-weight: 700;
+}
 QPushButton[quick="true"], QPushButton[layerBtn="true"] {
     background: #ffffff; border: 1px solid #cbd5e1; border-radius: 6px;
     padding: 5px 8px; color: #1e293b;
@@ -383,6 +387,19 @@ QPushButton[quick="true"]:disabled, QPushButton[layerBtn="true"]:disabled {
     color: #94a3b8; background: #f1f5f9; border-color: #e2e8f0;
 }
 QFrame#infoBox { background: #ffffff; border: 1px solid #dbe3ee; border-radius: 8px; }
+QFrame#demoHintBox {
+    background: #eef6ff; border: 1px solid #bfdbfe; border-radius: 8px;
+}
+#demoHintBox QLabel#demoHintTitle { font-weight: 700; color: #1e3a8a; font-size: 12px; }
+#demoHintBox QLabel#demoHintUsage { color: #334155; font-size: 11px; }
+QPushButton[exitBtn="true"] {
+    background: #ffffff; border: 1px solid #93c5fd; border-radius: 6px;
+    padding: 4px 8px; color: #1d4ed8; font-size: 11px;
+}
+QPushButton[exitBtn="true"]:hover { background: #dbeafe; border-color: #3b82f6; }
+QPushButton[exitBtn="true"]:disabled {
+    color: #94a3b8; background: #f1f5f9; border-color: #e2e8f0;
+}
 #layerPanel QListView#layerView {
     background: #ffffff; border: 1px solid #dbe3ee; border-radius: 8px;
     padding: 4px; color: #0f172a;
@@ -418,6 +435,11 @@ void MainWindow::buildUi()
     mapWidget_->setOnlineTerrainEnabled(true);
     mapWidget_->loadModelFile(demoAssetPath(QStringLiteral("models/landmark_tower.obj")),
                               116.3974, 39.9093);
+    if (auto models = mapWidget_->map()->model3DLayer()) {
+        if (!models->instances().isEmpty()) {
+            lastLoadedModelId_ = models->instances().last().id;
+        }
+    }
 
     layerModel_ = new maplite::qt::LayerListModel(this);
     layerModel_->setMap(mapWidget_->map());
@@ -464,7 +486,7 @@ void MainWindow::buildUi()
     });
     connect(mapWidget_, &maplite::qt::MapWidget::modelLoaded, this,
             [this](const QString& id, const QString& path) {
-                Q_UNUSED(id);
+                lastLoadedModelId_ = id;
                 setStatus(QStringLiteral("模型已加载: %1").arg(path));
                 refreshLayerPanel();
             });
@@ -555,6 +577,43 @@ QWidget* MainWindow::createLeftPanel()
     root->addWidget(subtitle);
     root->addWidget(demoCountLabel_);
     root->addWidget(searchEdit_);
+
+    demoHintBox_ = new QFrame(panel);
+    demoHintBox_->setObjectName(QStringLiteral("demoHintBox"));
+    auto* hintLayout = new QVBoxLayout(demoHintBox_);
+    hintLayout->setContentsMargins(9, 7, 9, 8);
+    hintLayout->setSpacing(4);
+    auto* hintHeader = new QHBoxLayout();
+    hintHeader->setSpacing(6);
+    demoHintTitle_ = new QLabel(QStringLiteral("用法提示"), demoHintBox_);
+    demoHintTitle_->setObjectName(QStringLiteral("demoHintTitle"));
+    demoHintTitle_->setAccessibleName(QStringLiteral("当前演示"));
+    demoHintTitle_->setWordWrap(true);
+    demoHintTitle_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    exitDemoButton_ = new QPushButton(QStringLiteral("退出演示"), demoHintBox_);
+    exitDemoButton_->setObjectName(QStringLiteral("exitDemoButton"));
+    exitDemoButton_->setProperty("exitBtn", true);
+    exitDemoButton_->setToolTip(QStringLiteral("退出当前演示并恢复演示前状态"));
+    exitDemoButton_->setEnabled(false);
+    exitAllDemosButton_ = new QPushButton(QStringLiteral("全部退出"), demoHintBox_);
+    exitAllDemosButton_->setObjectName(QStringLiteral("exitAllDemosButton"));
+    exitAllDemosButton_->setProperty("exitBtn", true);
+    exitAllDemosButton_->setToolTip(QStringLiteral("退出所有处于激活状态的演示并恢复初始状态"));
+    exitAllDemosButton_->setVisible(false);
+    hintHeader->addWidget(demoHintTitle_, 1);
+    hintHeader->addWidget(exitDemoButton_);
+    hintHeader->addWidget(exitAllDemosButton_);
+    hintLayout->addLayout(hintHeader);
+    demoHintUsage_ = new QLabel(
+        QStringLiteral("点击任意演示按钮开始；进入模式后此处显示用法提示，并可一键退出恢复。"),
+        demoHintBox_);
+    demoHintUsage_->setObjectName(QStringLiteral("demoHintUsage"));
+    demoHintUsage_->setAccessibleName(QStringLiteral("演示用法提示"));
+    demoHintUsage_->setWordWrap(true);
+    hintLayout->addWidget(demoHintUsage_);
+    root->addWidget(demoHintBox_);
+    connect(exitDemoButton_, &QPushButton::clicked, this, &MainWindow::exitActiveDemo);
+    connect(exitAllDemosButton_, &QPushButton::clicked, this, &MainWindow::exitAllDemos);
 
     auto* scroll = new QScrollArea(panel);
     scroll->setWidgetResizable(true);
@@ -876,27 +935,196 @@ MainWindow::DemoSection* MainWindow::addSection(const QString& title, bool filte
 
 QPushButton* MainWindow::addDemoButton(DemoSection* section, const QString& code,
                                        const QString& title, const QString& description,
-                                       std::function<void()> action)
+                                       std::function<void()> action, const QString& usage,
+                                       std::function<void()> exitAction,
+                                       const QString& exclusiveGroup)
 {
+    const QString effectiveUsage = usage.trimmed().isEmpty()
+        ? QStringLiteral("点击按钮执行示例，结果见状态栏。")
+        : usage.trimmed();
     auto* btn = new QPushButton(QStringLiteral("%1  %2").arg(code, title), this);
     btn->setProperty("demo", true);
-    btn->setToolTip(QStringLiteral("%1\n[%2]").arg(description, code));
+    btn->setToolTip(QStringLiteral("%1\n用法：%2\n[%3]").arg(description, effectiveUsage, code));
+    btn->setStatusTip(QStringLiteral("用法：%1").arg(effectiveUsage));
     btn->setAccessibleName(QStringLiteral("%1 %2").arg(code, title));
+    btn->setAccessibleDescription(effectiveUsage);
     btn->setCursor(Qt::PointingHandCursor);
     btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     btn->setMinimumHeight(32);
-    connect(btn, &QPushButton::clicked, this, [action]() {
-        if (action) {
-            action();
-        }
-    });
     section->layout->addWidget(btn);
     auto* entry = new DemoEntry();
     entry->button = btn;
     entry->section = section;
-    entry->haystack = code + QLatin1Char(' ') + title + QLatin1Char(' ') + description;
+    entry->code = code;
+    entry->title = title;
+    entry->usage = effectiveUsage;
+    entry->exclusiveGroup = exclusiveGroup;
+    entry->action = std::move(action);
+    entry->exitAction = std::move(exitAction);
+    entry->haystack = code + QLatin1Char(' ') + title + QLatin1Char(' ') + description
+        + QLatin1Char(' ') + effectiveUsage;
     entries_.append(entry);
+    connect(btn, &QPushButton::clicked, this, [this, entry]() { runDemoEntry(entry); });
     return btn;
+}
+
+void MainWindow::runDemoEntry(DemoEntry* entry)
+{
+    if (!entry) {
+        return;
+    }
+    // 同组互斥演示：进入新演示前先退出同组旧演示，避免交互/控件叠加冲突。
+    if (!entry->exclusiveGroup.isEmpty()) {
+        QVector<DemoEntry*> toExit;
+        for (DemoEntry* other : activeDemos_) {
+            if (other && other != entry && other->exclusiveGroup == entry->exclusiveGroup) {
+                toExit.append(other);
+            }
+        }
+        for (int i = toExit.size() - 1; i >= 0; --i) {
+            DemoEntry* other = toExit.at(i);
+            if (other->exitAction) {
+                other->exitAction();
+            }
+            activeDemos_.removeAll(other);
+        }
+    }
+    if (entry->action) {
+        entry->action();
+    }
+    if (entry->exitAction && !activeDemos_.contains(entry)) {
+        activeDemos_.append(entry);
+    }
+    currentEntry_ = entry;
+    updateDemoHint();
+}
+
+void MainWindow::exitActiveDemo()
+{
+    if (!currentEntry_) {
+        return;
+    }
+    DemoEntry* entry = currentEntry_;
+    const QString label = QStringLiteral("%1 %2").arg(entry->code, entry->title);
+    if (entry->exitAction) {
+        entry->exitAction();
+        activeDemos_.removeAll(entry);
+        currentEntry_ = activeDemos_.isEmpty() ? nullptr : activeDemos_.last();
+        setStatus(QStringLiteral("已退出演示：%1").arg(label));
+    } else {
+        currentEntry_ = activeDemos_.isEmpty() ? nullptr : activeDemos_.last();
+        setStatus(QStringLiteral("已结束演示：%1").arg(label));
+    }
+    updateDemoHint();
+}
+
+void MainWindow::exitAllDemos()
+{
+    const QVector<DemoEntry*> active = activeDemos_;
+    for (int i = active.size() - 1; i >= 0; --i) {
+        if (active.at(i) && active.at(i)->exitAction) {
+            active.at(i)->exitAction();
+        }
+    }
+    const int count = activeDemos_.size();
+    activeDemos_.clear();
+    const bool hadCurrent = currentEntry_ != nullptr;
+    currentEntry_ = nullptr;
+    updateDemoHint();
+    setStatus(count > 0 ? QStringLiteral("已退出全部 %1 个演示").arg(count)
+                        : (hadCurrent ? QStringLiteral("演示提示已关闭")
+                                      : QStringLiteral("当前没有激活的演示")));
+}
+
+void MainWindow::updateDemoHint()
+{
+    if (!demoHintBox_) {
+        return;
+    }
+    for (DemoEntry* entry : entries_) {
+        if (!entry || !entry->button) {
+            continue;
+        }
+        const bool active = entry == currentEntry_;
+        if (entry->button->property("activeDemo").toBool() == active) {
+            continue;
+        }
+        entry->button->setProperty("activeDemo", active);
+        entry->button->style()->unpolish(entry->button);
+        entry->button->style()->polish(entry->button);
+    }
+    if (!currentEntry_) {
+        demoHintTitle_->setText(QStringLiteral("用法提示"));
+        demoHintUsage_->setText(
+            QStringLiteral("点击任意演示按钮开始；进入模式后此处显示用法提示，并可一键退出恢复。"));
+        exitDemoButton_->setEnabled(false);
+        exitAllDemosButton_->setVisible(false);
+        return;
+    }
+    demoHintTitle_->setText(
+        QStringLiteral("当前演示：%1 %2").arg(currentEntry_->code, currentEntry_->title));
+    demoHintUsage_->setText(QStringLiteral("用法：%1").arg(currentEntry_->usage));
+    exitDemoButton_->setEnabled(true);
+    exitDemoButton_->setText(currentEntry_->exitAction ? QStringLiteral("退出演示")
+                                                       : QStringLiteral("结束演示"));
+    const bool otherActive = !activeDemos_.isEmpty()
+        && (activeDemos_.size() > 1
+            || (activeDemos_.first() != currentEntry_));
+    exitAllDemosButton_->setVisible(otherActive);
+    if (otherActive) {
+        exitAllDemosButton_->setText(QStringLiteral("全部退出 (%1)").arg(activeDemos_.size()));
+    }
+}
+
+int MainWindow::removeDemoFeatures(const QString& tag)
+{
+    if (!mapWidget_ || !mapWidget_->demoVectorSource()) {
+        return 0;
+    }
+    auto* source = mapWidget_->demoVectorSource();
+    QStringList ids;
+    for (const auto& feature : source->features()) {
+        if (feature && feature->property(QStringLiteral("example")).toString() == tag) {
+            ids.append(feature->id());
+        }
+    }
+    for (const QString& id : ids) {
+        source->removeFeature(id);
+        if (selectedFeature_ && selectedFeature_->id() == id) {
+            selectedFeature_.reset();
+            if (selectedFeatureLabel_) {
+                selectedFeatureLabel_->setText(QStringLiteral("选中: 无"));
+            }
+        }
+    }
+    if (!ids.isEmpty()) {
+        mapWidget_->update();
+    }
+    return ids.size();
+}
+
+void MainWindow::resetVectorLayerStyle()
+{
+    if (!mapWidget_ || !mapWidget_->map()) {
+        return;
+    }
+    auto layer = std::dynamic_pointer_cast<maplite::layer::VectorLayer>(
+        mapWidget_->map()->layerById(QStringLiteral("vectors")));
+    if (layer) {
+        layer->setFilter({});
+    }
+    onSymbolModeChanged(symbolCombo_ ? symbolCombo_->currentIndex() : 0);
+}
+
+void MainWindow::removeExampleLayer(const QString& id)
+{
+    if (!mapWidget_ || !mapWidget_->map() || id.isEmpty()) {
+        return;
+    }
+    if (mapWidget_->map()->removeLayer(id)) {
+        refreshLayerPanel();
+        mapWidget_->update();
+    }
 }
 
 void MainWindow::updateSectionVisibility(DemoSection* section)
@@ -1271,6 +1499,7 @@ void MainWindow::onSymbolModeChanged(int index)
         return;
     }
     const int mode = symbolCombo_ ? symbolCombo_->itemData(index).toInt() : index;
+    vectorLayer->setFilter({});
     vectorLayer->setStyleFunction({});
     vectorLayer->setMultiStyleFunction({});
     vectorLayer->setStyles({});
@@ -1316,7 +1545,7 @@ void MainWindow::onDrawModeChanged(int index)
     const int drawType = drawCombo_ ? drawCombo_->itemData(index).toInt() : -1;
     if (drawType < 0) {
         mapWidget_->unsetCursor();
-        setStatus(QStringLiteral("浏览模式：可拖拽平移地图"));
+        setStatus(QStringLiteral("浏览模式：已退出绘制，可拖拽平移地图"));
         mapWidget_->update();
         return;
     }
@@ -1353,7 +1582,8 @@ void MainWindow::onDrawModeChanged(int index)
         setStatus(QStringLiteral("已取消当前绘制"));
     });
     mapWidget_->setCursor(Qt::CrossCursor);
-    setStatus(QStringLiteral("绘制模式：左键加顶点，双击/回车完成，Esc 取消"));
+    setStatus(QStringLiteral(
+        "绘制模式：左键加顶点，双击/回车完成，Esc 取消；选择「浏览」或点击「退出绘制模式」退出"));
     mapWidget_->setFocus();
     mapWidget_->update();
 }

@@ -32,8 +32,10 @@
 #include <QLabel>
 #include <QPainter>
 #include <QPixmap>
+#include <QPointer>
 #include <QTimer>
 #include <cmath>
+#include <memory>
 
 namespace {
 
@@ -125,6 +127,7 @@ void MainWindow::addDataDemos()
                                                   QStringLiteral("WKT线"));
                           all.append(wf);
                       }
+                      removeDemoFeatures(QStringLiteral("DATA-01"));
                       for (const auto& f : all) {
                           if (f) {
                               f->properties().insert(QStringLiteral("example"),
@@ -136,7 +139,10 @@ void MainWindow::addDataDemos()
                           "DATA-01: 已解析 KML/GPX/IGC/OSM/TopoJSON/WKB/WKT 示例要素 %1 条")
                                     .arg(all.size()));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击解析内置 KML/GPX/IGC/OSM/TopoJSON/WKB/WKT 示例数据并加入矢量图层，"
+                                 "在地图上查看解析结果；退出演示移除本次新增的示例要素。"),
+                  [this]() { removeDemoFeatures(QStringLiteral("DATA-01")); });
 
     // REQ-DATA-02 几何运算
     addDemoButton(s, QStringLiteral("DATA-02"), QStringLiteral("几何运算（缓冲/平滑/经纬网格）"),
@@ -185,6 +191,7 @@ void MainWindow::addDataDemos()
                               feats.append(f);
                           }
                       }
+                      removeDemoFeatures(QStringLiteral("DATA-02"));
                       for (const auto& f : feats) {
                           if (f) {
                               f->properties().insert(QStringLiteral("example"),
@@ -196,13 +203,23 @@ void MainWindow::addDataDemos()
                           "DATA-02: 已添加点缓冲、Chaikin 平滑线、插值中点与经纬网格要素 %1 条")
                                     .arg(feats.size()));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击在当前视图中心计算点缓冲、Chaikin 平滑线、插值中点与 0.05° 经纬网格并叠加显示；"
+                                 "退出演示移除本次新增的运算要素。"),
+                  [this]() { removeDemoFeatures(QStringLiteral("DATA-02")); });
 
     // REQ-DATA-03 要素动画
+    auto currentAnimator = std::make_shared<QPointer<FeatureAnimator>>();
     addDemoButton(s, QStringLiteral("DATA-03"), QStringLiteral("要素动画（沿路径移动/逐帧）"),
                   QStringLiteral("FeatureAnimator 沿闭合路径移动要素、逐帧更新属性并循环"),
-                  [this]() {
+                  [this, currentAnimator]() {
                       using namespace maplite;
+                      if (*currentAnimator) {
+                          (*currentAnimator)->stop();
+                          (*currentAnimator)->deleteLater();
+                          currentAnimator->clear();
+                      }
+                      removeDemoFeatures(QStringLiteral("DATA-03"));
                       const double lon = mapWidget_->centerLon();
                       const double lat = mapWidget_->centerLat();
                       const Coordinate c = proj::fromLonLat(lon, lat);
@@ -211,6 +228,8 @@ void MainWindow::addDataDemos()
                                                          std::make_shared<geom::Point>(c));
                       f->properties().insert(QStringLiteral("name"),
                                              QStringLiteral("动画帧 0"));
+                      f->properties().insert(QStringLiteral("example"),
+                                             QStringLiteral("DATA-03"));
                       mapWidget_->demoVectorSource()->addFeature(f);
                       auto* anim = new FeatureAnimator(mapWidget_->demoVectorSource(),
                                                        QStringLiteral("example-anim"),
@@ -226,25 +245,39 @@ void MainWindow::addDataDemos()
                           feat.properties().insert(QStringLiteral("name"),
                                                    QStringLiteral("动画帧 %1").arg(frame));
                       });
-                      connect(anim, &QObject::destroyed, this, [this]() {
-                          setStatus(QStringLiteral("DATA-03: 要素动画已结束"));
-                      });
                       QTimer::singleShot(6500, anim, &QObject::deleteLater);
                       anim->start();
+                      *currentAnimator = anim;
                       setStatus(QStringLiteral(
-                          "DATA-03: 已启动要素沿路径移动与逐帧动画（6 秒循环）"));
+                          "DATA-03: 已启动要素沿路径移动与逐帧动画（6 秒后自动结束；可点击退出立即停止）"));
+                  },
+                  QStringLiteral("点击在当前位置添加动画要素并沿闭合方形路径循环移动、逐帧更新名称，约 6 秒后自动结束；"
+                                 "再次点击会重启，点击「退出演示」立即停止动画并移除动画要素。"),
+                  [this, currentAnimator]() {
+                      if (*currentAnimator) {
+                          (*currentAnimator)->stop();
+                          (*currentAnimator)->deleteLater();
+                          currentAnimator->clear();
+                      }
+                      removeDemoFeatures(QStringLiteral("DATA-03"));
                   });
 
     // REQ-DATA-04 点聚合
+    auto clusterSource = std::make_shared<QPointer<source::ClusterSource>>();
     addDemoButton(s, QStringLiteral("DATA-04"), QStringLiteral("点聚合随视图缩放联动"),
                   QStringLiteral("ClusterSource::attachToView 按像素距离聚合，缩放自动重算"),
-                  [this]() {
+                  [this, clusterSource]() {
                       using namespace maplite;
                       mapWidget_->map()->removeLayer(QStringLiteral("example-cluster"));
+                      if (*clusterSource) {
+                          (*clusterSource)->deleteLater();
+                          clusterSource->clear();
+                      }
                       auto* cluster = new source::ClusterSource(mapWidget_);
                       cluster->setSource(mapWidget_->demoVectorSource());
                       cluster->setDistancePx(40.0);
                       cluster->attachToView(mapWidget_->map()->view());
+                      *clusterSource = cluster;
                       auto lyr = std::make_shared<layer::VectorLayer>();
                       lyr->setId(QStringLiteral("example-cluster"));
                       lyr->setName(QStringLiteral("示例点聚合"));
@@ -279,6 +312,15 @@ void MainWindow::addDataDemos()
                       setStatus(QStringLiteral(
                           "DATA-04: 已添加与 View 联动的点聚合图层（缩放自动重算）"));
                       mapWidget_->update();
+                  },
+                  QStringLiteral("点击添加与视图联动的点聚合图层（红色聚合点带计数，橙色为单点）；"
+                                 "缩放地图观察聚合结果自动重算，退出演示移除聚合图层。"),
+                  [this, clusterSource]() {
+                      removeExampleLayer(QStringLiteral("example-cluster"));
+                      if (*clusterSource) {
+                          (*clusterSource)->deleteLater();
+                          clusterSource->clear();
+                      }
                   });
 }
 
@@ -317,7 +359,10 @@ void MainWindow::addStyleDemos()
                       setStatus(QStringLiteral(
                           "STYLE-01: 已应用表达式样式函数与过滤（示例要素可见）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击对矢量图层应用声明式表达式样式（按 weight 计算半径、按 color 着色）与属性过滤；"
+                                 "退出演示恢复图层默认符号样式并清除过滤。"),
+                  [this]() { resetVectorLayerStyle(); });
 
     // REQ-STYLE-02 渐变填充
     addDemoButton(s, QStringLiteral("STYLE-02"), QStringLiteral("渐变填充与图标滤镜示例"),
@@ -350,7 +395,10 @@ void MainWindow::addStyleDemos()
                       lyr->setStyle(st);
                       setStatus(QStringLiteral("STYLE-02: 已应用线性渐变面填充样式"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击将矢量图层样式替换为红→蓝线性渐变面填充并叠加白色圆点；"
+                                 "退出演示恢复图层默认符号样式。"),
+                  [this]() { resetVectorLayerStyle(); });
 
     addDemoButton(s, QStringLiteral("STYLE-02"), QStringLiteral("图标裁切与灰度/反色滤镜"),
                   QStringLiteral("IconStyle crop 精灵表裁切 + grayscale/invert/brightness/contrast 滤镜"),
@@ -418,7 +466,10 @@ void MainWindow::addStyleDemos()
                       setStatus(QStringLiteral(
                           "STYLE-02: 精灵图裁切（左半/右半）+ 灰度/反色/亮度/对比度滤镜"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击在中心左右添加两个示例点：左侧使用精灵图左半原色，右侧裁切右半并应用灰度、反色、"
+                                 "亮度与对比度滤镜；退出演示移除该图标示例图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-icon")); });
 
     // REQ-STYLE-03 标签避让
     addDemoButton(s, QStringLiteral("STYLE-03"), QStringLiteral("注记与标签避让"),
@@ -479,7 +530,10 @@ void MainWindow::addStyleDemos()
                                     .arg(kept.size())
                                     .arg(candidates.size()));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击运行 LabelDeclutterer 布局示例并在中心添加 16 个密集注记点；"
+                                 "结果见状态栏与地图注记，退出演示移除注记示例图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-labels")); });
 
     // REQ-STYLE-04 Mapbox / MapLibre 样式
     addDemoButton(s, QStringLiteral("STYLE-04"), QStringLiteral("Mapbox/MapLibre 样式矢量瓦片"),
@@ -568,6 +622,12 @@ void MainWindow::addStyleDemos()
                       setStatus(QStringLiteral(
                           "STYLE-04: 已添加 Mapbox Style v8 矢量瓦片图层（background/fill/line/symbol）"));
                       mapWidget_->update();
+                  },
+                  QStringLiteral("点击添加使用内联 MVT 数据的 Mapbox Style v8 矢量瓦片图层（水体/道路/注记）；"
+                                 "缩放查看样式渲染，退出演示移除该样式图层。"),
+                  [this]() {
+                      removeExampleLayer(QStringLiteral("example-mapbox"));
+                      mapboxDemoActive_ = false;
                   });
 
     // REQ-STYLE-05 自定义要素渲染回调
@@ -597,7 +657,10 @@ void MainWindow::addStyleDemos()
                       setStatus(QStringLiteral(
                           "STYLE-05: 已设置自定义要素渲染回调（中心十字圆圈）"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击接管矢量图层要素绘制，在地图中心绘制青色圆圈与十字标记；"
+                                 "退出演示清除自定义渲染回调并恢复默认符号样式。"),
+                  [this]() { resetVectorLayerStyle(); });
 
     // REQ-STYLE-06 富文本注记
     addDemoButton(s, QStringLiteral("STYLE-06"), QStringLiteral("富文本注记"),
@@ -621,5 +684,11 @@ void MainWindow::addStyleDemos()
                                                    OverlayPositioning::BottomCenter,
                                                    QPointF(0.0, -20.0));
                       setStatus(QStringLiteral("STYLE-06: 富文本浮层已显示"));
+                  },
+                  QStringLiteral("点击解析 HTML 子集富文本并渲染为浮层图片，以当前中心为锚点弹出；"
+                                 "退出演示移除该富文本浮层。"),
+                  [this]() {
+                      mapWidget_->removeOverlayWidget(QStringLiteral("example-richtext"));
+                      mapWidget_->update();
                   });
 }

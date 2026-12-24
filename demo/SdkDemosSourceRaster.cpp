@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 
 namespace {
 
@@ -95,14 +96,28 @@ void MainWindow::addSourceDemos()
     DemoSection* s = addSection(QStringLiteral("数据源与服务"));
 
     // REQ-SRC-01 数据源加载生命周期 / 进度 / 自定义加载函数
+    struct SavedBaseMapState {
+        source::BaseMapPreset preset = source::BaseMapPreset::OfflineGrid;
+        QString url;
+        bool offline = false;
+    };
+    auto savedBaseMap = std::make_shared<SavedBaseMapState>();
+    auto baseMapCaptured = std::make_shared<bool>(false);
     addDemoButton(s, QStringLiteral("SRC-01"), QStringLiteral("自定义瓦片加载与进度"),
                   QStringLiteral("setTileLoadFunction 自定义加载 + loadStarted/loadProgress/loadEnded 事件"),
-                  [this]() {
+                  [this, savedBaseMap, baseMapCaptured]() {
                       auto* map = mapWidget_->map();
                       if (auto existing = map->layerById(QStringLiteral("basemap"))) {
                           if (auto tl = std::dynamic_pointer_cast<layer::TileLayer>(existing)) {
                               auto* src = dynamic_cast<source::XYZTileSource*>(tl->tileSource());
                               if (src) {
+                                  if (!*baseMapCaptured) {
+                                      savedBaseMap->preset = src->preset();
+                                      savedBaseMap->url = src->urlTemplate();
+                                      savedBaseMap->offline = src->offlineMode();
+                                      *baseMapCaptured = true;
+                                  }
+                                  QObject::disconnect(src, nullptr, this, nullptr);
                                   src->setTileLoadFunction(
                                       [this](const TileCoord& coord, const QString&,
                                              source::TileLoadCallback cb) {
@@ -147,6 +162,26 @@ void MainWindow::addSourceDemos()
                               }
                           }
                       }
+                  },
+                  QStringLiteral("点击将底图改用自定义异步加载函数（模拟 35ms 延迟）并显示加载进度；"
+                                 "缩放或平移地图触发瓦片加载，退出演示恢复原底图数据源与加载方式。"),
+                  [this, savedBaseMap, baseMapCaptured]() {
+                      auto* src = mapWidget_->baseMapSource();
+                      if (!src || !*baseMapCaptured) {
+                          return;
+                      }
+                      *baseMapCaptured = false;
+                      QObject::disconnect(src, nullptr, this, nullptr);
+                      src->setTileLoadFunction({});
+                      src->setPreset(savedBaseMap->preset);
+                      if (!savedBaseMap->url.isEmpty()
+                          && src->urlTemplate() != savedBaseMap->url) {
+                          src->setUrlTemplate(savedBaseMap->url);
+                      }
+                      if (src->offlineMode() != savedBaseMap->offline) {
+                          src->setOfflineMode(savedBaseMap->offline);
+                      }
+                      mapWidget_->update();
                   });
 
     // REQ-SRC-02 WMS
@@ -164,7 +199,10 @@ void MainWindow::addSourceDemos()
                       setStatus(id.isEmpty()
                                     ? QStringLiteral("SRC-02: WMS 图层添加失败")
                                     : QStringLiteral("SRC-02: 已添加 WMS 图层（在线示例服务）"));
-                  });
+                  },
+                  QStringLiteral("点击通过 addWmsLayer 叠加在线 OSM-WMS 图层（在线环境需联网）；"
+                                 "可在右侧图层面板隐藏或调整透明度，退出演示移除该 WMS 图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-wms")); });
 
     addDemoButton(s, QStringLiteral("SRC-02"), QStringLiteral("WMS 能力解析与图例 URL"),
                   QStringLiteral("TileWMSSource::parseCapabilities + getGetMapUrl + getLegendGraphicUrl"),
@@ -191,7 +229,9 @@ void MainWindow::addSourceDemos()
                                     .arg(caps.layers.size())
                                     .arg(getMap.size()));
                       Q_UNUSED(legend);
-                  });
+                  },
+                  QStringLiteral("点击解析示例 WMS GetCapabilities XML 并生成 GetLegendGraphic 与单幅 GetMap URL，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     // REQ-SRC-03 WMTS
     addDemoButton(s, QStringLiteral("SRC-03"), QStringLiteral("WMTS 能力文档与 URL 生成"),
@@ -235,7 +275,9 @@ void MainWindow::addSourceDemos()
                                     .arg(caps.tileMatrixSetList.size())
                                     .arg(gridLevels)
                                     .arg(kvp.left(72)));
-                  });
+                  },
+                  QStringLiteral("点击解析示例 WMTS Capabilities 文档，生成 KVP GetTile URL 与瓦片网格，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     // REQ-SRC-04 ArcGIS REST
     addDemoButton(s, QStringLiteral("SRC-04"), QStringLiteral("ArcGIS REST 瓦片图层"),
@@ -261,7 +303,10 @@ void MainWindow::addSourceDemos()
                       refreshLayerPanel();
                       setStatus(QStringLiteral(
                           "SRC-04: 已添加 ArcGIS REST MapServer 瓦片图层（tile/z/y/x）"));
-                  });
+                  },
+                  QStringLiteral("点击添加 ArcGIS World_Street_Map MapServer 瓦片图层（在线环境需联网）；"
+                                 "缩放/平移查看加载，退出演示移除该图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-arcgis")); });
 
     addDemoButton(s, QStringLiteral("SRC-04"), QStringLiteral("ArcGIS 影像/要素服务接口"),
                   QStringLiteral("exportImageUrl / featureQueryUrl / parseQueryResponse / applyEdits"),
@@ -286,7 +331,9 @@ void MainWindow::addSourceDemos()
                                     "SRC-04: exportImage URL(%1) / query URL(%2) / 解析要素 %3 条")
                                     .arg(exportUrl.left(36), queryUrl.left(36))
                                     .arg(feats.size()));
-                  });
+                  },
+                  QStringLiteral("点击生成 ArcGIS exportImage / featureQuery URL 并解析示例查询响应，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     // REQ-SRC-05 TileJSON / Zoomify / IIIF / Bing
     addDemoButton(s, QStringLiteral("SRC-05"),
@@ -316,7 +363,9 @@ void MainWindow::addSourceDemos()
                                     .arg(source::BingMaps::quadkey(3, 5, 3)));
                       Q_UNUSED(info2);
                       Q_UNUSED(bing);
-                  });
+                  },
+                  QStringLiteral("点击解析 TileJSON、Zoomify 层级、IIIF 瓦片 URL 与 Bing quadkey，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     addDemoButton(s, QStringLiteral("SRC-05"), QStringLiteral("PMTiles 头解析"),
                   QStringLiteral("PmTilesReader::parseHeader / tileId 解析 PMTiles v3 头信息"),
@@ -333,7 +382,9 @@ void MainWindow::addSourceDemos()
                                     .arg(h.minZoom)
                                     .arg(h.maxZoom)
                                     .arg(id));
-                  });
+                  },
+                  QStringLiteral("点击解析内置最小 PMTiles v3 头信息并计算 tileId(1/0/0)，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     // REQ-SRC-06 WFS
     addDemoButton(s, QStringLiteral("SRC-06"), QStringLiteral("WFS 请求与要素解析"),
@@ -354,13 +405,23 @@ void MainWindow::addSourceDemos()
                       auto feats = source::WfsSource::parseGeoJson(
                           geo, QStringLiteral("EPSG:4326"),
                           mapWidget_->map()->view()->projectionCode());
+                      removeDemoFeatures(QStringLiteral("SRC-06"));
+                      for (const auto& f : feats) {
+                          if (f) {
+                              f->properties().insert(QStringLiteral("example"),
+                                                     QStringLiteral("SRC-06"));
+                          }
+                      }
                       mapWidget_->demoVectorSource()->addFeatures(feats);
                       refreshLayerPanel();
                       setStatus(QStringLiteral(
                                     "SRC-06: WFS GetFeature URL 已生成（%1），解析示例要素 %2 条")
                                     .arg(url.left(48))
                                     .arg(feats.size()));
-                  });
+                  },
+                  QStringLiteral("点击生成 WFS GetFeature URL 并解析示例 GeoJSON 响应，"
+                                 "将要素加入矢量数据源；退出演示移除新增的 WFS 示例要素。"),
+                  [this]() { removeDemoFeatures(QStringLiteral("SRC-06")); });
 
     // REQ-SRC-07 UTFGrid
     addDemoButton(s, QStringLiteral("SRC-07"), QStringLiteral("UTFGrid 属性查询"),
@@ -378,7 +439,9 @@ void MainWindow::addSourceDemos()
                                                         : QStringLiteral("road"))
                                     .arg(attr.value(QStringLiteral("name")).toString())
                                     .arg(attr.value(QStringLiteral("lanes")).toInt()));
-                  });
+                  },
+                  QStringLiteral("点击解析示例 UTFGrid 并查询像素 (192,32) 命中属性，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     // 离线目录 / MBTiles 扩展能力
     addDemoButton(s, QStringLiteral("SRC-OFFLINE"), QStringLiteral("离线目录与 MBTiles 数据源"),
@@ -415,7 +478,9 @@ void MainWindow::addSourceDemos()
                                     .arg(created ? QStringLiteral("成功") : QStringLiteral("失败"))
                                     .arg(createdTile.width())
                                     .arg(createdTile.height()));
-                  });
+                  },
+                  QStringLiteral("点击读取离线瓦片目录与 MBTiles 示例库，并在临时目录创建/重开 MBTiles 校验结果，"
+                                 "详见状态栏；临时文件自动清理，无需退出。"));
 }
 
 void MainWindow::addRasterDemos()
@@ -444,7 +509,10 @@ void MainWindow::addRasterDemos()
                                     ? QStringLiteral("RAS-01: 影像图层添加失败")
                                     : QStringLiteral(
                                           "RAS-01: 已添加 EPSG:4326 整幅影像图层（自动重投影）"));
-                  });
+                  },
+                  QStringLiteral("点击以当前中心为基准添加一幅 EPSG:4326 渐变测试影像并自动重投影叠加；"
+                                 "可在右侧调整透明度，退出演示移除该影像图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-image")); });
 
     // REQ-RAS-02 数据模型 / 数据瓦片 / 像元查询
     addDemoButton(s, QStringLiteral("RAS-02"), QStringLiteral("数据瓦片与像元查询"),
@@ -485,7 +553,10 @@ void MainWindow::addRasterDemos()
                                     .arg(sampled, 0, 'f', 1)
                                     .arg(ok ? QStringLiteral("有效")
                                             : QStringLiteral("越界")));
-                  });
+                  },
+                  QStringLiteral("点击合成 64×64 高斯高程 DataTile，查询中心偏移像元值并转为影像图层叠加，"
+                                 "结果见状态栏；退出演示移除该影像图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-datatile")); });
 
     // REQ-RAS-03 栅格样式
     addDemoButton(s, QStringLiteral("RAS-03"), QStringLiteral("栅格样式（色带/拉伸/亮度对比度）"),
@@ -530,7 +601,10 @@ void MainWindow::addRasterDemos()
                                     .arg(stats.min, 0, 'f', 1)
                                     .arg(stats.max, 0, 'f', 1)
                                     .arg(stats.mean, 0, 'f', 1));
-                  });
+                  },
+                  QStringLiteral("点击生成灰度测试栅格，应用色带映射、MinMax 拉伸、亮度/对比度/Gamma 后叠加为影像层，"
+                                 "统计值见状态栏；退出演示移除该影像图层。"),
+                  [this]() { removeExampleLayer(QStringLiteral("example-rasterstyle")); });
 
     // REQ-RAS-04 时序影像
     addDemoButton(s, QStringLiteral("RAS-04"), QStringLiteral("STAC/Sentinel Hub/时序影像"),
@@ -563,7 +637,9 @@ void MainWindow::addRasterDemos()
                                     .arg(body.size())
                                     .arg(dated)
                                     .arg(avg.pixelColor(0, 0).red()));
-                  });
+                  },
+                  QStringLiteral("点击构造 STAC 搜索 URL、Sentinel Hub 处理请求体、按日期瓦片 URL 并做时序均值合成，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
 
     // REQ-RAS-05 GeoZarr
     addDemoButton(s, QStringLiteral("RAS-05"), QStringLiteral("GeoZarr 数组读取"),
@@ -601,7 +677,9 @@ void MainWindow::addRasterDemos()
                                     .arg(row.size())
                                     .arg(dt.width)
                                     .arg(dt.height));
-                  });
+                  },
+                  QStringLiteral("点击在临时目录写入 2×2 Zarr v2 数组，并验证 valueAt / slice / toDataTile 读取，"
+                                 "结果见状态栏；临时文件自动清理，无需退出。"));
 
     // REQ-RAS-06 栅格运算
     addDemoButton(s, QStringLiteral("RAS-06"), QStringLiteral("栅格运算/分形/等高线"),
@@ -645,6 +723,7 @@ void MainWindow::addRasterDemos()
                                                  QStringLiteral("RAS-06"));
                           feats.append(f);
                       }
+                      removeDemoFeatures(QStringLiteral("RAS-06"));
                       mapWidget_->demoVectorSource()->addFeatures(feats);
                       refreshLayerPanel();
                       setStatus(QStringLiteral(
@@ -654,7 +733,10 @@ void MainWindow::addRasterDemos()
                                     .arg(grown)
                                     .arg(feats.size()));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击计算分形栅格、boxblur 滤波与区域生长，提取等高线并转为矢量要素叠加到地图，"
+                                 "结果见状态栏；退出演示移除新增的等高线要素。"),
+                  [this]() { removeDemoFeatures(QStringLiteral("RAS-06")); });
 
     // REQ-RAS-07 山体阴影 / 海平面
     addDemoButton(s, QStringLiteral("RAS-07"), QStringLiteral("山体阴影与海平面模拟"),
@@ -690,5 +772,11 @@ void MainWindow::addRasterDemos()
                       refreshLayerPanel();
                       setStatus(QStringLiteral(
                           "RAS-07: 已添加山体阴影与海平面淹没模拟影像图层"));
+                  },
+                  QStringLiteral("点击生成 64×64 高斯山体，分别应用 hillshade 山体阴影与 300m 水位淹没模拟并叠加为影像层；"
+                                 "可在右侧调整透明度，退出演示移除这两个影像图层。"),
+                  [this]() {
+                      removeExampleLayer(QStringLiteral("example-hillshade"));
+                      removeExampleLayer(QStringLiteral("example-flood"));
                   });
 }

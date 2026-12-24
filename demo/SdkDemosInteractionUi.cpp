@@ -33,6 +33,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLineF>
+#include <QPointer>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QTemporaryDir>
@@ -40,6 +41,7 @@
 #include <QToolTip>
 #include <QVBoxLayout>
 #include <cmath>
+#include <memory>
 
 namespace {
 
@@ -86,6 +88,18 @@ private:
     std::function<void(const QPointF&)> onClick_;
     QPointF downPixel_;
     bool down_ = false;
+};
+
+/** 三维演示退出时用于恢复视图、全局高程与在线地形状态。 */
+struct DemoSceneSnapshot {
+    maplite::ViewMode mode = maplite::ViewMode::Mode2D;
+    double lon = 0.0;
+    double lat = 0.0;
+    double zoom = 0.0;
+    double rotation = 0.0;
+    double pitch = 0.0;
+    double exag = 1.0;
+    bool online = false;
 };
 
 } // namespace
@@ -139,9 +153,17 @@ void MainWindow::addInteractionDemos()
                       auto box = std::make_shared<BoxSelectInteraction>();
                       mapWidget_->map()->addInteraction(box);
                       setStatus(QStringLiteral(
-                          "INT-01: 单击/Shift 加选/Ctrl 切换选择，悬停检测，拖拽框选"));
+                          "INT-01: 单击/Shift 加选/Ctrl 切换选择，悬停检测，拖拽框选；退出演示移除交互"));
                       mapWidget_->update();
-                  });
+                  },
+                  QStringLiteral("点击启用选择/悬停/框选交互：单击要素选择，Shift 追加，Ctrl 切换，拖拽空白区域框选；"
+                                 "悬停要素可观察状态栏反馈。"),
+                  [removeInteractions]() {
+                      removeInteractions(2);
+                      removeInteractions(3);
+                      removeInteractions(4);
+                  },
+                  QStringLiteral("interaction"));
 
     // REQ-INT-02 编辑交互
     addDemoButton(s, QStringLiteral("INT-02"), QStringLiteral("编辑交互（顶点修改/平移/吸附）"),
@@ -161,8 +183,15 @@ void MainWindow::addInteractionDemos()
                       translate->setTolerancePx(10.0);
                       mapWidget_->map()->addInteraction(translate);
                       setStatus(QStringLiteral(
-                          "INT-02: 拖拽要素顶点修改（开启吸附）；先点空白处再拖要素平移"));
-                  });
+                          "INT-02: 拖拽要素顶点修改（开启吸附）；先点空白处再拖要素平移；退出演示移除交互"));
+                  },
+                  QStringLiteral("点击启用修改与平移交互：拖拽已有点/线/面顶点可修改形状（吸附到邻近顶点），"
+                                 "先点击空白处再拖拽要素整体平移。"),
+                  [removeInteractions]() {
+                      removeInteractions(5);
+                      removeInteractions(6);
+                  },
+                  QStringLiteral("interaction"));
 
     // REQ-INT-03 导航交互可配置
     {
@@ -190,6 +219,12 @@ void MainWindow::addInteractionDemos()
             grid->addWidget(navChecks.at(i).first, i / 2, i % 2);
         }
         s->layout->addLayout(grid);
+        auto* navHint = new QLabel(
+            QStringLiteral("用法：勾选/取消即时生效并影响主图导航；点击下方「恢复默认导航配置」可一键恢复全部默认值。"),
+            this);
+        navHint->setObjectName(QStringLiteral("panelHint"));
+        navHint->setWordWrap(true);
+        s->layout->addWidget(navHint);
         dragPanCheck_->setChecked(mapWidget_->dragPanEnabled());
         dragRotateCheck_->setChecked(mapWidget_->dragRotateEnabled());
         wheelZoomCheck_->setChecked(mapWidget_->wheelZoomEnabled());
@@ -225,7 +260,9 @@ void MainWindow::addInteractionDemos()
                       keyboardCheck_->setChecked(true);
                       inertiaCheck_->setChecked(true);
                       setStatus(QStringLiteral("INT-03: 已恢复默认导航交互配置"));
-                  });
+                  },
+                  QStringLiteral("点击将拖拽平移/旋转、滚轮缩放、双击缩放、键盘导航与惯性滑动全部恢复为默认启用；"
+                                 "也可用于退出上方自定义导航开关。"));
 
     // REQ-INT-04 拖放与设备方向/定位
     addDemoButton(s, QStringLiteral("INT-04"), QStringLiteral("定位标记与设备朝向"),
@@ -240,16 +277,26 @@ void MainWindow::addInteractionDemos()
                       mapWidget_->setDeviceOrientation(heading);
                       setStatus(QStringLiteral(
                                     "INT-04: 已显示定位标记并设置设备朝向 %1°；可将 GeoJSON/KML/GPX/"
-                                    "IGC/OSM/WKT 文件拖入地图")
+                                    "IGC/OSM/WKT 文件拖入地图；点击「隐藏定位标记并重置朝向」或退出演示关闭")
                                     .arg(heading, 0, 'f', 0));
-                  });
+                  },
+                  QStringLiteral("每次点击在 0°/45°/90°/180° 间切换设备朝向并在当前中心显示定位标记；"
+                                 "也可将 GeoJSON/KML/GPX/IGC/OSM/WKT 文件拖入地图测试加载。"),
+                  [this]() {
+                      mapWidget_->updateGeolocation(0.0, 0.0, 0.0, 0.0, false);
+                      mapWidget_->setDeviceOrientation(0.0);
+                  },
+                  QStringLiteral("INT-04"));
     addDemoButton(s, QStringLiteral("INT-04"), QStringLiteral("隐藏定位标记并重置朝向"),
                   QStringLiteral("隐藏 Geolocation Overlay 并恢复地图朝向"),
                   [this]() {
                       mapWidget_->updateGeolocation(0.0, 0.0, 0.0, 0.0, false);
                       mapWidget_->setDeviceOrientation(0.0);
                       setStatus(QStringLiteral("INT-04: 已隐藏定位标记并重置设备朝向"));
-                  });
+                  },
+                  QStringLiteral("点击隐藏定位标记并将设备朝向/地图旋转重置为 0°；用于退出「定位标记与设备朝向」演示。"),
+                  {},
+                  QStringLiteral("INT-04"));
 
     // REQ-INT-05 测量交互
     addDemoButton(s, QStringLiteral("INT-05"), QStringLiteral("测量交互（距离）"),
@@ -267,8 +314,12 @@ void MainWindow::addInteractionDemos()
                               });
                       mapWidget_->map()->addInteraction(measure);
                       setStatus(QStringLiteral(
-                          "INT-05: 单击地图加点测距，双击或回车完成，Esc 取消"));
-                  });
+                          "INT-05: 单击地图加点测距，双击或回车完成，Esc 取消当前草图；退出演示移除测量交互"));
+                  },
+                  QStringLiteral("点击启用测距交互：单击地图依次加点并移动预览，双击或回车完成（结果写入矢量源与状态栏），"
+                                 "Backspace 撤销上一点，Esc 取消当前草图。"),
+                  [removeInteractions]() { removeInteractions(1); },
+                  QStringLiteral("interaction"));
     addDemoButton(s, QStringLiteral("INT-05"), QStringLiteral("测量交互（面积）"),
                   QStringLiteral("MeasureInteraction 大地面积测量，结果写入目标矢量源"),
                   [this, removeInteractions]() {
@@ -284,8 +335,12 @@ void MainWindow::addInteractionDemos()
                               });
                       mapWidget_->map()->addInteraction(measure);
                       setStatus(QStringLiteral(
-                          "INT-05: 单击地图加点测面积，双击或回车完成，Esc 取消"));
-                  });
+                          "INT-05: 单击地图加点测面积，双击或回车完成，Esc 取消当前草图；退出演示移除测量交互"));
+                  },
+                  QStringLiteral("点击启用面积测量交互：单击地图依次加点并移动预览，双击或回车完成（结果写入矢量源与状态栏），"
+                                 "Backspace 撤销上一点，Esc 取消当前草图。"),
+                  [removeInteractions]() { removeInteractions(1); },
+                  QStringLiteral("interaction"));
 
     // REQ-INT-06 自定义命中测试
     addDemoButton(s, QStringLiteral("INT-06"), QStringLiteral("自定义命中测试"),
@@ -317,8 +372,20 @@ void MainWindow::addInteractionDemos()
                               });
                           customHitActive_ = true;
                           setStatus(QStringLiteral(
-                              "INT-06: 已启用自定义命中测试（点要素按 3 倍容差命中，其他几何暂不命中）"));
+                              "INT-06: 已启用自定义命中测试（点要素按 3 倍容差命中，其他几何暂不命中）；"
+                              "再次点击或退出演示恢复默认"));
                       }
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击启用/关闭自定义命中测试：启用后仅点要素按 3 倍容差命中；"
+                                 "点击地图上的点要素验证，或点击「退出演示」恢复默认命中测试。"),
+                  [this]() {
+                      auto lyr = std::dynamic_pointer_cast<layer::VectorLayer>(
+                          mapWidget_->map()->layerById(QStringLiteral("vectors")));
+                      if (lyr) {
+                          lyr->setCustomHitTest({});
+                      }
+                      customHitActive_ = false;
                       mapWidget_->update();
                   });
 
@@ -365,14 +432,38 @@ void MainWindow::addInteractionDemos()
                           });
                       mapWidget_->map()->addInteraction(custom);
                       setStatus(QStringLiteral(
-                          "INT-06: 已添加自定义交互（DemoClickInteraction），单击地图任意位置触发"));
-                  });
+                          "INT-06: 已添加自定义交互（DemoClickInteraction），单击地图任意位置触发；"
+                          "再次点击按钮或退出演示移除"));
+                  },
+                  QStringLiteral("点击添加继承 Interaction 的 DemoClickInteraction；在地图任意位置单击（位移 ≤ 6px）"
+                                 "会弹出经纬度浮层；再次点击按钮或点击「退出演示」移除该交互。"),
+                  [removeInteractions]() { removeInteractions(7); },
+                  QStringLiteral("interaction"));
 }
 
 void MainWindow::addControlDemos()
 {
     using namespace maplite;
     DemoSection* s = addSection(QStringLiteral("控件与浮层"));
+
+    auto removeBuiltinControls = [this]() {
+        const QStringList ids = {
+            QStringLiteral("rotate-control"),
+            QStringLiteral("mouse-position-control"),
+            QStringLiteral("attribution-control"),
+            QStringLiteral("legend-control"),
+            QStringLiteral("overview-map-control"),
+            QStringLiteral("fullscreen-control")};
+        int removed = 0;
+        for (const QString& id : ids) {
+            if (QWidget* w = mapWidget_->controlWidget(id)) {
+                if (mapWidget_->removeControlWidget(w)) {
+                    ++removed;
+                }
+            }
+        }
+        return removed;
+    };
 
     // REQ-UI-01 控件宿主
     addDemoButton(s, QStringLiteral("UI-01"), QStringLiteral("控件宿主与缩放滑块"),
@@ -398,11 +489,29 @@ void MainWindow::addControlDemos()
                       }
                       setStatus(QStringLiteral(
                           "UI-01: 已显示缩放滑块、比例尺与自定义按钮控件"));
-                  });
+                  },
+                  QStringLiteral("点击在地图右下角显示缩放滑块与比例尺、右上角显示「示例按钮」自定义控件；"
+                                 "可拖动滑块或点击按钮体验，退出演示移除这三项控件。"),
+                  [this]() {
+                      if (mapWidget_->zoomSliderWidget()) {
+                          mapWidget_->removeZoomSliderControl();
+                      }
+                      if (mapWidget_->scaleLineWidget()) {
+                          mapWidget_->removeScaleLineControl();
+                      }
+                      if (scaleCheck_) {
+                          const QSignalBlocker blocker(scaleCheck_);
+                          scaleCheck_->setChecked(false);
+                      }
+                      if (QWidget* w = mapWidget_->controlWidget(QStringLiteral("example-btn"))) {
+                          mapWidget_->removeControlWidget(w);
+                      }
+                  },
+                  QStringLiteral("ui-controls"));
 
     addDemoButton(s, QStringLiteral("UI-01"), QStringLiteral("移除内置控件"),
                   QStringLiteral("removeControlWidget / removeZoomSliderControl / removeScaleLineControl"),
-                  [this]() {
+                  [this, removeBuiltinControls]() {
                       using namespace maplite;
                       if (mapWidget_->zoomSliderWidget()) {
                           mapWidget_->removeZoomSliderControl();
@@ -414,26 +523,20 @@ void MainWindow::addControlDemos()
                           const QSignalBlocker blocker(scaleCheck_);
                           scaleCheck_->setChecked(false);
                       }
-                      const QStringList ids = {
-                          QStringLiteral("example-btn"),
-                          QStringLiteral("rotate-control"),
-                          QStringLiteral("mouse-position-control"),
-                          QStringLiteral("attribution-control"),
-                          QStringLiteral("legend-control"),
-                          QStringLiteral("overview-map-control"),
-                          QStringLiteral("fullscreen-control")};
-                      int removed = 0;
-                      for (const QString& id : ids) {
-                          if (QWidget* w = mapWidget_->controlWidget(id)) {
-                              if (mapWidget_->removeControlWidget(w)) {
-                                  ++removed;
-                              }
+                      int removed = removeBuiltinControls();
+                      if (QWidget* w = mapWidget_->controlWidget(QStringLiteral("example-btn"))) {
+                          if (mapWidget_->removeControlWidget(w)) {
+                              ++removed;
                           }
                       }
                       setStatus(QStringLiteral(
                                     "UI-01: 已移除缩放滑块、比例尺与 %1 个内置/自定义控件")
                                     .arg(removed));
-                  });
+                  },
+                  QStringLiteral("点击移除缩放滑块、比例尺、示例按钮以及旋转/坐标/版权/图例/鹰眼/全屏等所有内置控件；"
+                                 "用于一键退出控件相关演示。"),
+                  {},
+                  QStringLiteral("ui-controls"));
 
     // REQ-UI-02 内置控件集
     addDemoButton(s, QStringLiteral("UI-02"),
@@ -475,15 +578,24 @@ void MainWindow::addControlDemos()
                       }
                       setStatus(QStringLiteral(
                           "UI-02: 已显示旋转、鼠标坐标、版权、鹰眼、图例与全屏控件"));
-                  });
+                  },
+                  QStringLiteral("点击在地图各角添加旋转指北、鼠标坐标、版权标注、鹰眼图、图例与全屏按钮控件；"
+                                 "移动鼠标/缩放地图查看联动，退出演示移除这六个内置控件。"),
+                  [this, removeBuiltinControls]() { removeBuiltinControls(); });
 
     addDemoButton(s, QStringLiteral("UI-02"), QStringLiteral("全屏切换"),
                   QStringLiteral("toggleFullScreen / isMapFullScreen 切换全屏"),
                   [this]() {
                       mapWidget_->toggleFullScreen();
                       setStatus(mapWidget_->isMapFullScreen()
-                                    ? QStringLiteral("UI-02: 已进入全屏")
+                                    ? QStringLiteral("UI-02: 已进入全屏（再次点击或退出演示返回）")
                                     : QStringLiteral("UI-02: 已退出全屏"));
+                  },
+                  QStringLiteral("点击切换地图全屏：进入全屏后再次点击本按钮或点击「退出演示」返回窗口模式。"),
+                  [this]() {
+                      if (mapWidget_->isMapFullScreen()) {
+                          mapWidget_->toggleFullScreen();
+                      }
                   });
 
     // REQ-UI-03 Overlay 浮层
@@ -506,7 +618,15 @@ void MainWindow::addControlDemos()
                           QStringLiteral("example-tip"),
                           QStringLiteral("悬停提示示例（3 秒后自动隐藏）"), pos, 3000);
                       setStatus(QStringLiteral("UI-03: 已显示坐标锚定弹窗与自动隐藏提示"));
-                  });
+                  },
+                  QStringLiteral("点击在当前中心显示地理坐标锚定弹窗与 3 秒自动隐藏的悬停提示；"
+                                 "拖动/缩放地图观察浮层跟随锚点，退出演示移除这两个浮层。"),
+                  [this]() {
+                      mapWidget_->removeOverlayWidget(QStringLiteral("example-popup"));
+                      mapWidget_->removeOverlayWidget(QStringLiteral("example-tip"));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("overlays"));
 
     addDemoButton(s, QStringLiteral("UI-03"), QStringLiteral("清除所有浮层"),
                   QStringLiteral("removeOverlayWidget 移除当前全部 Overlay 浮层"),
@@ -517,13 +637,24 @@ void MainWindow::addControlDemos()
                       }
                       mapWidget_->updateGeolocation(0.0, 0.0, 0.0, 0.0, false);
                       setStatus(QStringLiteral("UI-03: 已清除 %1 个浮层").arg(ids.size()));
-                  });
+                  },
+                  QStringLiteral("点击移除当前地图上的全部 Overlay 浮层（弹窗、悬停提示、自定义点击浮层、富文本等），"
+                                 "同时隐藏定位标记；用于一键清理浮层。"),
+                  {},
+                  QStringLiteral("overlays"));
 
     // REQ-UI-04 多图联动
+    auto syncDialog = std::make_shared<QPointer<QDialog>>();
     addDemoButton(s, QStringLiteral("UI-04"), QStringLiteral("双图联动示例"),
                   QStringLiteral("MapSyncGroup 同步主图与副图 center/zoom/rotation/pitch/mode/projection"),
-                  [this]() {
+                  [this, syncDialog]() {
                       using namespace maplite;
+                      if (*syncDialog) {
+                          syncDialog->data()->raise();
+                          syncDialog->data()->activateWindow();
+                          setStatus(QStringLiteral("UI-04: 联动副图窗口已存在，拖动/缩放主图同步副图"));
+                          return;
+                      }
                       auto* dlg = new QDialog(this);
                       dlg->setAttribute(Qt::WA_DeleteOnClose, true);
                       dlg->setWindowTitle(QStringLiteral("UI-04 双图联动（同步视图）"));
@@ -536,9 +667,18 @@ void MainWindow::addControlDemos()
                       auto* group = new qt::MapSyncGroup(dlg);
                       group->addMap(mapWidget_);
                       group->addMap(second);
+                      *syncDialog = dlg;
                       dlg->show();
                       setStatus(QStringLiteral(
-                          "UI-04: 已打开联动副图，拖动/缩放主图将同步副图"));
+                          "UI-04: 已打开联动副图，拖动/缩放主图将同步副图；关闭窗口或退出演示结束"));
+                  },
+                  QStringLiteral("点击打开 520×380 联动副图窗口；拖动、缩放、旋转主图观察副图同步，"
+                                 "直接关闭副图窗口或点击「退出演示」关闭联动窗口。"),
+                  [syncDialog]() {
+                      if (*syncDialog) {
+                          (*syncDialog)->close();
+                          syncDialog->clear();
+                      }
                   });
 
     // REQ-UI-05 无障碍
@@ -546,7 +686,9 @@ void MainWindow::addControlDemos()
                   QStringLiteral("accessibleSummary 输出视图/图层/要素摘要，供读屏播报"),
                   [this]() {
                       setStatus(QStringLiteral("UI-05: %1").arg(mapWidget_->accessibleSummary()));
-                  });
+                  },
+                  QStringLiteral("点击生成当前投影/缩放/中心/图层数/要素数/比例尺的无障碍摘要并显示在状态栏；"
+                                 "纯查询演示无需退出。"));
 }
 
 void MainWindow::addExportDemos()
@@ -575,7 +717,9 @@ void MainWindow::addExportDemos()
                                          okPdf ? QStringLiteral("成功")
                                                : QStringLiteral("失败"),
                                          pdf));
-                  });
+                  },
+                  QStringLiteral("点击将当前地图按 2 倍像素比导出 PNG 并按 A4 导出 PDF 到临时目录，"
+                                 "状态栏会显示文件路径；纯导出演示无需退出。"));
 
     addDemoButton(s, QStringLiteral("EXP-01"), QStringLiteral("按比例尺与 DPI 出图"),
                   QStringLiteral("exportImageAtScale(1:300000 @ 96 DPI) 并按范围自动计算像素尺寸"),
@@ -593,7 +737,9 @@ void MainWindow::addExportDemos()
                                     .arg(qt::MapWidget::groundResolutionForScale(300000.0, 96.0),
                                          0, 'f', 2)
                                     .arg(path));
-                  });
+                  },
+                  QStringLiteral("点击按 1:300000 比例尺、96 DPI 自动计算像素尺寸并导出 PNG 到临时目录，"
+                                 "状态栏显示路径与地面分辨率；纯导出演示无需退出。"));
 
     // REQ-EXP-02 状态 / 书签 / 链接
     addDemoButton(s, QStringLiteral("EXP-02"), QStringLiteral("保存视角书签"),
@@ -602,14 +748,18 @@ void MainWindow::addExportDemos()
                       const bool ok = mapWidget_->addBookmark(QStringLiteral("示例书签"));
                       setStatus(ok ? QStringLiteral("EXP-02: 已保存视角书签「示例书签」")
                                    : QStringLiteral("EXP-02: 书签保存失败"));
-                  });
+                  },
+                  QStringLiteral("点击将当前视角保存为命名书签「示例书签」；随后可移动地图并点击「恢复视角书签」验证。"),
+                  [this]() { mapWidget_->removeBookmark(QStringLiteral("示例书签")); });
     addDemoButton(s, QStringLiteral("EXP-02"), QStringLiteral("恢复视角书签"),
                   QStringLiteral("gotoBookmark 恢复命名视角书签"),
                   [this]() {
                       const bool ok = mapWidget_->gotoBookmark(QStringLiteral("示例书签"));
                       setStatus(ok ? QStringLiteral("EXP-02: 已恢复视角书签")
                                    : QStringLiteral("EXP-02: 未找到视角书签"));
-                  });
+                  },
+                  QStringLiteral("点击跳转到已保存的「示例书签」视角；需先执行「保存视角书签」，"
+                                 "否则状态栏提示未找到；纯跳转操作无需退出。"));
     addDemoButton(s, QStringLiteral("EXP-02"), QStringLiteral("复制视图状态链接"),
                   QStringLiteral("stateToUrlQuery + restoreFromUrlQuery 往返验证视图链接"),
                   [this]() {
@@ -621,7 +771,9 @@ void MainWindow::addExportDemos()
                                     "EXP-02: 已复制视图链接到剪贴板，URL 查询参数恢复%1")
                                     .arg(restored ? QStringLiteral("成功")
                                                   : QStringLiteral("失败: ") + error));
-                  });
+                  },
+                  QStringLiteral("点击将当前视图状态编码为 URL 查询参数并复制到剪贴板，同时往返恢复验证，"
+                                 "结果见状态栏；纯接口演示无需退出。"));
     addDemoButton(s, QStringLiteral("EXP-02"), QStringLiteral("状态序列化与书签文件持久化"),
                   QStringLiteral("saveState/restoreState + saveBookmarks/loadBookmarks 文件往返"),
                   [this]() {
@@ -650,7 +802,10 @@ void MainWindow::addExportDemos()
                                     .arg(gotoOk ? QStringLiteral("成功")
                                                 : QStringLiteral("失败")));
                       Q_UNUSED(added);
-                  });
+                  },
+                  QStringLiteral("点击演示 saveState/restoreState 往返（短暂跳转后恢复）以及书签保存/加载/跳转流程，"
+                                 "结果见状态栏；退出演示移除新增的「持久化书签」。"),
+                  [this]() { mapWidget_->removeBookmark(QStringLiteral("持久化书签")); });
 }
 
 void MainWindow::add3DDemos()
@@ -666,6 +821,45 @@ void MainWindow::add3DDemos()
         }
         mapWidget_->setOnlineTerrainEnabled(false);
         mapWidget_->setViewMode(ViewMode::Mode2D);
+    };
+
+    auto captureScene = [this]() {
+        auto snap = std::make_shared<DemoSceneSnapshot>();
+        snap->mode = mapWidget_->viewMode();
+        snap->lon = mapWidget_->centerLon();
+        snap->lat = mapWidget_->centerLat();
+        snap->zoom = mapWidget_->zoom();
+        snap->rotation = mapWidget_->rotationDeg();
+        snap->pitch = mapWidget_->pitchDeg();
+        snap->exag = mapWidget_->verticalExaggeration();
+        snap->online = mapWidget_->onlineTerrainEnabled();
+        return snap;
+    };
+    auto restoreScene = [this](const std::shared_ptr<DemoSceneSnapshot>& snap) {
+        if (!snap) {
+            return;
+        }
+        mapWidget_->stopAnimations();
+        mapWidget_->clear3DTiles();
+        mapWidget_->setVerticalExaggeration(snap->exag);
+        if (exagCombo_) {
+            const QSignalBlocker blocker(exagCombo_);
+            for (int i = 0; i < exagCombo_->count(); ++i) {
+                if (std::abs(exagCombo_->itemData(i).toDouble() - snap->exag) < 1e-6) {
+                    exagCombo_->setCurrentIndex(i);
+                    break;
+                }
+            }
+        }
+        mapWidget_->setOnlineTerrainEnabled(snap->online);
+        mapWidget_->setViewMode(snap->mode);
+        mapWidget_->setCenterLon(snap->lon);
+        mapWidget_->setCenterLat(snap->lat);
+        mapWidget_->setZoom(snap->zoom);
+        mapWidget_->setRotationDeg(snap->rotation);
+        mapWidget_->setPitchDeg(snap->pitch);
+        refreshLayerPanel();
+        mapWidget_->update();
     };
 
     auto flyToLoadedTiles = [this]() {
@@ -695,22 +889,58 @@ void MainWindow::add3DDemos()
     };
 
     // 地形
+    auto terrainWasOnline = std::make_shared<bool>(true);
+    auto terrainCaptured = std::make_shared<bool>(false);
+    auto captureTerrainState = [this, terrainWasOnline, terrainCaptured]() {
+        if (!*terrainCaptured) {
+            *terrainWasOnline = mapWidget_->onlineTerrainEnabled();
+            *terrainCaptured = true;
+        }
+    };
+    auto exitTerrainDemo = [this, terrainWasOnline, terrainCaptured]() {
+        if (!*terrainCaptured) {
+            return;
+        }
+        *terrainCaptured = false;
+        if (*terrainWasOnline) {
+            mapWidget_->setOnlineTerrainEnabled(true);
+        } else {
+            mapWidget_->clearTerrain();
+        }
+        refreshLayerPanel();
+        mapWidget_->update();
+    };
     addDemoButton(s, QStringLiteral("3D-TERRAIN"), QStringLiteral("加载本地示例地形（DEM）"),
                   QStringLiteral("loadTerrainFile 加载 assets/terrain/demo_mountain.asc 并参与 2D/3D 渲染"),
-                  [this]() {
+                  [this, captureTerrainState]() {
+                      captureTerrainState();
                       const QString path =
                           demoAssetPath(QStringLiteral("terrain/demo_mountain.asc"));
                       const bool ok = mapWidget_->loadTerrainFile(path);
                       if (!ok) {
                           setStatus(QStringLiteral("3D-TERRAIN: 地形加载失败 %1").arg(path));
                       }
-                  });
+                  },
+                  QStringLiteral("点击加载本地示例高山 DEM（demo_mountain.asc），可切换 2D/3D 或「切换地形渲染模式」查看起伏；"
+                                 "退出演示恢复演示前的在线高程/无地形状态。"),
+                  exitTerrainDemo,
+                  QStringLiteral("terrain"));
     addDemoButton(s, QStringLiteral("3D-TERRAIN"), QStringLiteral("选择地形文件..."),
                   QStringLiteral("文件对话框选择 DEM ASCII Grid (.asc) 加载"),
-                  [this]() { onLoadTerrain(); });
+                  [this, captureTerrainState]() {
+                      captureTerrainState();
+                      onLoadTerrain();
+                  },
+                  QStringLiteral("点击打开文件对话框选择本地 DEM ASCII Grid (.asc) 地形并加载；"
+                                 "加载后可切换 3D 查看，退出演示恢复演示前的地形状态。"),
+                  exitTerrainDemo,
+                  QStringLiteral("terrain"));
+    auto previousTerrainMode = std::make_shared<int>(
+        static_cast<int>(maplite::TerrainRenderMode::ImageryDrape));
+    auto terrainModeCaptured = std::make_shared<bool>(false);
     addDemoButton(s, QStringLiteral("3D-TERRAIN"), QStringLiteral("切换地形渲染模式"),
                   QStringLiteral("TerrainLayer::setRenderMode 在影像贴地/高程分层/山体阴影间切换"),
-                  [this]() {
+                  [this, previousTerrainMode, terrainModeCaptured]() {
                       using namespace maplite;
                       auto terrain = mapWidget_->map()->terrainLayer();
                       if (!terrain || !terrain->terrainSource()
@@ -718,6 +948,10 @@ void MainWindow::add3DDemos()
                           setStatus(QStringLiteral(
                               "3D-TERRAIN: 尚未加载有效地形，请先加载地形或勾选在线高程"));
                           return;
+                      }
+                      if (!*terrainModeCaptured) {
+                          *previousTerrainMode = static_cast<int>(terrain->renderMode());
+                          *terrainModeCaptured = true;
                       }
                       QString name;
                       switch (terrain->renderMode()) {
@@ -736,27 +970,96 @@ void MainWindow::add3DDemos()
                       }
                       mapWidget_->update();
                       setStatus(QStringLiteral("3D-TERRAIN: 地形渲染模式切换为 %1").arg(name));
+                  },
+                  QStringLiteral("点击在「影像贴地 → 高程分层设色 → 山体阴影」间循环切换地形渲染模式；"
+                                 "需先加载地形或勾选在线高程，退出演示恢复进入前的渲染模式。"),
+                  [this, previousTerrainMode, terrainModeCaptured]() {
+                      if (!*terrainModeCaptured) {
+                          return;
+                      }
+                      *terrainModeCaptured = false;
+                      auto terrain = mapWidget_->map()->terrainLayer();
+                      if (terrain) {
+                          terrain->setRenderMode(
+                              static_cast<maplite::TerrainRenderMode>(*previousTerrainMode));
+                          mapWidget_->update();
+                      }
                   });
 
     // 模型
+    auto addedModelId = std::make_shared<QString>();
+    auto previousModelId = std::make_shared<QString>();
+    auto prepareModelLoad = [this, addedModelId, previousModelId]() {
+        if (addedModelId->isEmpty()) {
+            *previousModelId = lastLoadedModelId_;
+            return;
+        }
+        mapWidget_->removeModel(*addedModelId);
+        addedModelId->clear();
+    };
+    auto finishModelLoad = [this, addedModelId, previousModelId]() {
+        if (!lastLoadedModelId_.isEmpty() && lastLoadedModelId_ != *previousModelId) {
+            *addedModelId = lastLoadedModelId_;
+        }
+    };
+    auto exitModelDemo = [this, addedModelId, previousModelId]() {
+        if (!addedModelId->isEmpty()) {
+            mapWidget_->removeModel(*addedModelId);
+            addedModelId->clear();
+        }
+        if (!previousModelId->isEmpty()) {
+            lastLoadedModelId_ = *previousModelId;
+        }
+        refreshLayerPanel();
+        mapWidget_->update();
+    };
     addDemoButton(s, QStringLiteral("3D-MODEL"), QStringLiteral("加载示例三维模型"),
                   QStringLiteral("loadModelFile 加载地标塔 OBJ 模型并贴合地形"),
-                  [this]() {
+                  [this, prepareModelLoad, finishModelLoad]() {
+                      prepareModelLoad();
                       const bool ok = mapWidget_->loadModelFile(
                           demoAssetPath(QStringLiteral("models/landmark_tower.obj")),
                           mapWidget_->centerLon(), mapWidget_->centerLat());
                       if (!ok) {
                           setStatus(QStringLiteral("3D-MODEL: 模型加载失败"));
+                      } else {
+                          finishModelLoad();
                       }
-                  });
+                  },
+                  QStringLiteral("点击在当前中心再加载一座地标塔 OBJ 模型并贴合地形，可切到 3D 拖动查看或单击拾取；"
+                                 "退出演示移除本次加载的模型实例（保留原有模型）。"),
+                  exitModelDemo,
+                  QStringLiteral("model3d"));
     addDemoButton(s, QStringLiteral("3D-MODEL"), QStringLiteral("选择三维模型..."),
                   QStringLiteral("文件对话框选择 OBJ/GLB/glTF/FBX 模型加载"),
-                  [this]() { onLoadModel(); });
+                  [this, prepareModelLoad, finishModelLoad]() {
+                      prepareModelLoad();
+                      onLoadModel();
+                      finishModelLoad();
+                  },
+                  QStringLiteral("点击打开文件对话框选择本地 OBJ/GLB/glTF/FBX 模型并在当前中心加载；"
+                                 "加载后可切到 3D 查看，退出演示移除本次加载的模型实例。"),
+                  exitModelDemo,
+                  QStringLiteral("model3d"));
 
     // 3D Tiles
+    auto tilesSnapshot = std::make_shared<std::shared_ptr<DemoSceneSnapshot>>();
+    auto captureTilesScene = [this, tilesSnapshot, captureScene]() {
+        if (!*tilesSnapshot) {
+            *tilesSnapshot = captureScene();
+        }
+    };
+    auto exitTilesDemo = [this, tilesSnapshot, restoreScene]() {
+        if (!*tilesSnapshot) {
+            return;
+        }
+        restoreScene(*tilesSnapshot);
+        tilesSnapshot->reset();
+    };
     addDemoButton(s, QStringLiteral("3D-TILES"), QStringLiteral("加载本地 3D Tiles"),
                   QStringLiteral("load3DTiles 加载 assets/tiles3d/demo/tileset.json 并定位"),
-                  [this, resetFor3DTiles]() {
+                  [this, resetFor3DTiles, captureTilesScene]() {
+                      captureTilesScene();
                       mapWidget_->clear3DTiles();
                       resetFor3DTiles();
                       mapWidget_->flyTo(116.3974, 39.9093, 16.0, 45.0);
@@ -767,10 +1070,14 @@ void MainWindow::add3DDemos()
                           setStatus(QStringLiteral(
                               "3D-TILES: 正在加载本地示例建筑 tileset.json"));
                       }
-                  });
+                  },
+                  QStringLiteral("点击清除已有 3D Tiles 后加载本地示例建筑 tileset.json，自动定位并俯仰 50° 观察；"
+                                 "可用鼠标旋转/缩放，退出演示清除 3D Tiles 并恢复原视图与高程设置。"),
+                  exitTilesDemo,
+                  QStringLiteral("tiles3d"));
     addDemoButton(s, QStringLiteral("3D-TILES"), QStringLiteral("选择 tileset.json..."),
                   QStringLiteral("文件对话框选择本地 3D Tiles 目录或 tileset.json"),
-                  [this, resetFor3DTiles, flyToLoadedTiles]() {
+                  [this, resetFor3DTiles, flyToLoadedTiles, captureTilesScene]() {
                       const QString path = QFileDialog::getOpenFileName(
                           this, QStringLiteral("选择 tileset.json"),
                           demoAssetPath(QStringLiteral("tiles3d/demo")),
@@ -778,6 +1085,7 @@ void MainWindow::add3DDemos()
                       if (path.isEmpty()) {
                           return;
                       }
+                      captureTilesScene();
                       mapWidget_->clear3DTiles();
                       resetFor3DTiles();
                       if (mapWidget_->load3DTiles(path)) {
@@ -785,10 +1093,15 @@ void MainWindow::add3DDemos()
                           setStatus(QStringLiteral(
                               "3D-TILES: 正在加载本地 %1").arg(path));
                       }
-                  });
+                  },
+                  QStringLiteral("点击打开文件对话框选择本地 tileset.json 或目录，加载后自动定位到根范围中心并俯仰 50°；"
+                                 "退出演示清除 3D Tiles 并恢复原视图与高程设置。"),
+                  exitTilesDemo,
+                  QStringLiteral("tiles3d"));
     addDemoButton(s, QStringLiteral("3D-TILES"), QStringLiteral("在线 3D Tiles（Cesium 示例）"),
                   QStringLiteral("加载 Cesium Sandcastle 公共示例 tileset 并自动定位"),
-                  [this, resetFor3DTiles]() {
+                  [this, resetFor3DTiles, captureTilesScene]() {
+                      captureTilesScene();
                       mapWidget_->clear3DTiles();
                       resetFor3DTiles();
                       mapWidget_->flyTo(-75.6121, 40.0425, 17.0, 45.0);
@@ -798,10 +1111,14 @@ void MainWindow::add3DDemos()
                           "Tileset/tileset.json"));
                       setStatus(ok ? QStringLiteral("3D-TILES: 正在加载在线示例 3D Tiles…")
                                    : QStringLiteral("3D-TILES: 在线 3D Tiles 加载失败"));
-                  });
+                  },
+                  QStringLiteral("点击加载 Cesium Sandcastle 公共示例 tileset（在线环境需联网），自动定位并俯仰 50°；"
+                                 "退出演示清除 3D Tiles 并恢复原视图与高程设置。"),
+                  exitTilesDemo,
+                  QStringLiteral("tiles3d"));
     addDemoButton(s, QStringLiteral("3D-TILES"), QStringLiteral("自定义 URL 与请求头..."),
                   QStringLiteral("输入 tileset.json URL 与 Name: Value 请求头（Authorization/Cookie）"),
-                  [this, resetFor3DTiles, flyToLoadedTiles]() {
+                  [this, resetFor3DTiles, flyToLoadedTiles, captureTilesScene]() {
                       bool ok = false;
                       const QString url = QInputDialog::getText(
                           this, QStringLiteral("加载 3D Tiles"),
@@ -819,6 +1136,7 @@ void MainWindow::add3DDemos()
                               return;
                           }
                       }
+                      captureTilesScene();
                       QHash<QString, QString> headers;
                       for (const QString& rawLine :
                            headerText.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
@@ -836,14 +1154,21 @@ void MainWindow::add3DDemos()
                               "3D-TILES: 正在加载自定义 URL（%1 个请求头）")
                                         .arg(headers.size()));
                       }
-                  });
+                  },
+                  QStringLiteral("点击依次输入 tileset.json URL 与每行一个 Name: Value 请求头（可留空，也可用环境变量 "
+                                 "MLQT_TILES3D_HEADERS）；加载后自动定位，退出演示清除 3D Tiles 并恢复原视图。"),
+                  exitTilesDemo,
+                  QStringLiteral("tiles3d"));
     addDemoButton(s, QStringLiteral("3D-TILES"), QStringLiteral("清除所有 3D Tiles"),
                   QStringLiteral("clear3DTiles 移除全部 3D Tiles 图层并释放数据源"),
                   [this]() {
                       mapWidget_->clear3DTiles();
                       refreshLayerPanel();
                       setStatus(QStringLiteral("3D-TILES: 已清除所有 3D Tiles 图层"));
-                  });
+                  },
+                  QStringLiteral("点击移除地图上全部 3D Tiles 图层并释放数据源；用于立即退出 3D Tiles 演示内容。"),
+                  {},
+                  QStringLiteral("tiles3d"));
 
     // 星空 / 星系
     {
@@ -858,6 +1183,13 @@ void MainWindow::add3DDemos()
         grid->addWidget(starFieldCheck_, 0, 0);
         grid->addWidget(starInteractiveCheck_, 0, 1);
         s->layout->addLayout(grid);
+        auto* starHint = new QLabel(
+            QStringLiteral("用法：勾选即时切换星空/星系交互（仅 3D 地球模式可见）；点击下方按钮进入 3D 星空，"
+                           "退出演示恢复进入前的模式、俯仰角与勾选状态。"),
+            this);
+        starHint->setObjectName(QStringLiteral("panelHint"));
+        starHint->setWordWrap(true);
+        s->layout->addWidget(starHint);
         starFieldCheck_->setChecked(mapWidget_->starFieldEnabled());
         starInteractiveCheck_->setChecked(mapWidget_->starFieldInteractive());
         connect(starFieldCheck_, &QCheckBox::toggled, this, [this](bool on) {
@@ -873,9 +1205,24 @@ void MainWindow::add3DDemos()
                          : QStringLiteral("3D-SPACE: 星系交互已关闭"));
         });
     }
+    struct SpaceSnapshot {
+        ViewMode mode = ViewMode::Mode2D;
+        bool starField = false;
+        bool starInteractive = false;
+        double pitch = 0.0;
+    };
+    auto spaceSnapshot = std::make_shared<SpaceSnapshot>();
+    auto spaceCaptured = std::make_shared<bool>(false);
     addDemoButton(s, QStringLiteral("3D-SPACE"), QStringLiteral("进入 3D 星空与星系交互"),
                   QStringLiteral("切换到 3D 地球模式并开启星空/星系悬停与点击反馈"),
-                  [this]() {
+                  [this, spaceSnapshot, spaceCaptured]() {
+                      if (!*spaceCaptured) {
+                          spaceSnapshot->mode = mapWidget_->viewMode();
+                          spaceSnapshot->starField = mapWidget_->starFieldEnabled();
+                          spaceSnapshot->starInteractive = mapWidget_->starFieldInteractive();
+                          spaceSnapshot->pitch = mapWidget_->pitchDeg();
+                          *spaceCaptured = true;
+                      }
                       mapWidget_->setViewMode(ViewMode::Mode3D);
                       if (starFieldCheck_) {
                           starFieldCheck_->setChecked(true);
@@ -885,6 +1232,27 @@ void MainWindow::add3DDemos()
                       }
                       mapWidget_->setPitchDeg(25.0);
                       setStatus(QStringLiteral(
-                          "3D-SPACE: 已进入 3D 地球星空模式；悬停/点击星系将显示名称与信息"));
+                          "3D-SPACE: 已进入 3D 地球星空模式；悬停/点击星系将显示名称与信息；退出演示恢复"));
+                  },
+                  QStringLiteral("点击切换到 3D 地球模式、开启星空背景与星系交互并将俯仰角设为 25°；"
+                                 "在 3D 模式下悬停/点击星系查看名称与信息，按住左键拖动旋转地球，退出演示恢复原视图状态。"),
+                  [this, spaceSnapshot, spaceCaptured]() {
+                      if (!*spaceCaptured) {
+                          return;
+                      }
+                      *spaceCaptured = false;
+                      mapWidget_->setStarFieldEnabled(spaceSnapshot->starField);
+                      mapWidget_->setStarFieldInteractive(spaceSnapshot->starInteractive);
+                      if (starFieldCheck_) {
+                          const QSignalBlocker blocker(starFieldCheck_);
+                          starFieldCheck_->setChecked(spaceSnapshot->starField);
+                      }
+                      if (starInteractiveCheck_) {
+                          const QSignalBlocker blocker(starInteractiveCheck_);
+                          starInteractiveCheck_->setChecked(spaceSnapshot->starInteractive);
+                      }
+                      mapWidget_->setViewMode(spaceSnapshot->mode);
+                      mapWidget_->setPitchDeg(spaceSnapshot->pitch);
+                      mapWidget_->update();
                   });
 }
