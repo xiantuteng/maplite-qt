@@ -229,10 +229,8 @@ private:
     GpuTexture uploadTexture(const QImage& image);
     void destroyTexture(GpuTexture& tex);
     void destroyMesh(GpuMesh& mesh);
-    /** 运动期/淡入关闭时瓦片是否执行淡入动画。 */
-    bool tileFadeEnabled() const { return tileFadeDurationMs_ > 0 && !motionActive_; }
-    /** 立即结束所有进行中的瓦片淡入（释放 prevId 备份纹理）。 */
-    void cancelTileFades();
+    /** 瓦片是否执行淡入/交叉淡入动画。 */
+    bool tileFadeEnabled() const { return tileFadeDurationMs_ > 0; }
     /** 共享占位网格纹理（懒加载，单张复用于所有未加载瓦片）。 */
     GpuTexture* ensurePlaceholderTexture();
     /** 绘制期临时内存瓦片上传预算：每帧少量、超预算推迟到下一帧。 */

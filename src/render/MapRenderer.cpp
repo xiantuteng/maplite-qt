@@ -629,20 +629,6 @@ bool MapRenderer::consumeInlineUploadBudget()
     return true;
 }
 
-void MapRenderer::cancelTileFades()
-{
-    for (auto it = textureCache_.begin(); it != textureCache_.end(); ++it) {
-        GpuTexture& tex = it.value();
-        if (tex.prevId) {
-            if (gl_) {
-                gl_->glDeleteTextures(1, &tex.prevId);
-            }
-            tex.prevId = 0;
-        }
-        tex.fading = false;
-    }
-}
-
 void MapRenderer::destroyTexture(GpuTexture& tex)
 {
     if (gl_ && tex.prevId) {
@@ -707,25 +693,27 @@ void MapRenderer::updateTileTexture(const QString& layerId, const TileCoord& coo
     next.isPlaceholder = false;
     next.lastUsed = ++useClock_;
     auto it = textureCache_.find(key);
-    if (it != textureCache_.end()) {
-        if (tileFadeEnabled() && it.value().id != 0) {
-            if (it.value().prevId) {
-                gl_->glDeleteTextures(1, &it.value().prevId);
-            }
-            next.prevId = it.value().id;
+    const bool hasOld = it != textureCache_.end() && it.value().id != 0;
+    if (hasOld && tileFadeEnabled()) {
+        // 替换旧纹理：保留旧纹理做交叉淡入。
+        if (it.value().prevId) {
+            gl_->glDeleteTextures(1, &it.value().prevId);
+        }
+        next.prevId = it.value().id;
+        next.fading = true;
+        next.fadeStartMs = fadeTimer_.elapsed();
+        it.value() = next;
+    } else {
+        if (!hasOld && tileFadeEnabled()) {
             next.fading = true;
             next.fadeStartMs = fadeTimer_.elapsed();
-            it.value() = next;
-        } else {
+        }
+        if (it != textureCache_.end()) {
             destroyTexture(it.value());
             it.value() = next;
+        } else {
+            textureCache_.insert(key, next);
         }
-    } else {
-        if (tileFadeEnabled()) {
-            next.fading = true;
-            next.fadeStartMs = fadeTimer_.elapsed();
-        }
-        textureCache_.insert(key, next);
     }
 }
 
@@ -1934,8 +1922,13 @@ void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
                 if (t < 1.f) {
                     activeTileFades_ = true;
                     const bool hadPreview = usePreview && drawGlobeCachedPreview(tc, *mesh, segs);
-                    if (!hadPreview && tex->prevId != 0) {
-                        drawGlobeMesh(*mesh, tex->prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
+                    if (!hadPreview) {
+                        if (tex->prevId != 0) {
+                            drawGlobeMesh(*mesh, tex->prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        } else if (GpuTexture* ph = ensurePlaceholderTexture()) {
+                            // 无旧纹理/预览时用共享占位网格垫底，避免淡入时透出天空白闪。
+                            drawGlobeMesh(*mesh, ph->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        }
                     }
                     drawGlobeMesh(*mesh, tex->id, 0.f, 0.f, 1.f, 1.f, opacity);
                     return;
@@ -3080,8 +3073,14 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
                 const float alpha = 1.f - inv * inv * inv;
                 if (t < 1.f) {
                     activeTileFades_ = true;
-                    if (!drawCachedPreview(tc, te, wrapOffsetX) && curTex.prevId != 0) {
-                        drawQuad(te, curTex.prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
+                    const bool hadPreview = drawCachedPreview(tc, te, wrapOffsetX);
+                    if (!hadPreview) {
+                        if (curTex.prevId != 0) {
+                            drawQuad(te, curTex.prevId, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        } else if (GpuTexture* ph = ensurePlaceholderTexture()) {
+                            // 无旧纹理/预览时用共享占位网格垫底，避免淡入时透出天空白闪。
+                            drawQuad(te, ph->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                        }
                     }
                     drawQuad(te, curTex.id, 0.f, 0.f, 1.f, 1.f, alpha);
                     continue;
@@ -3360,10 +3359,6 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
     deferredTileUploads_ = false;
     inlineUploadsThisFrame_ = 0;
     inlineUploadBudgetTimer_.start();
-    if (motionActive_) {
-        // 运动降级：立即结束遗留淡入，释放备份纹理，避免运动帧额外双绘。
-        cancelTileFades();
-    }
     const bool mode3d = map.view()->mode() == ViewMode::Mode3D;
     gl_->glClearColor(mode3d ? 0.01f : 0.08f, mode3d ? 0.02f : 0.12f,
                       mode3d ? 0.05f : 0.18f, 1.f);
