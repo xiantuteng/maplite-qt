@@ -41,13 +41,14 @@ ctest --test-dir build-qt5 --output-on-failure
 
 | 平台 | 架构 | 产物 | 最低系统要求 |
 | :--- | :--- | :--- | :--- |
-| Windows | x86_64 | `MapLiteQtDemo-<版本>-windows-x86_64.zip` | Windows 7 SP1+（Qt 5.15.2 + MSVC 2019 v142 运行时） |
+| Windows | x86_64 | `MapLiteQtDemo-<版本>-windows-x86_64.zip` | Windows 7 SP1+（Qt 5.15.2 + MSVC 2019 v142 运行时、OpenSSL 1.1.1w） |
 | Linux | x86_64 | `.AppImage`、`.deb`、`.rpm` | Ubuntu 20.04+（glibc 2.31） |
 | Linux | aarch64 | `.AppImage`、`.deb`、`.rpm` | Ubuntu 20.04 arm64+（glibc 2.31） |
 | macOS | x86_64 | `MapLiteQtDemo-<版本>-macos-x86_64.zip`（`.app`） | macOS 15+ |
 | macOS | arm64 | `MapLiteQtDemo-<版本>-macos-arm64.zip`（`.app`） | macOS 15+ |
 
 - 安装包内置 Qt 运行时、平台插件与 `assets/` 示例数据；资源目录按可执行文件位置自动定位，也可用环境变量 `MAPLITE_ASSETS_DIR` 覆盖。
+- Windows 示例以 MSVC `/utf-8` 编译，界面中文不再乱码；压缩包内附带 OpenSSL 1.1.1w 的 `libssl-1_1-x64.dll` 与 `libcrypto-1_1-x64.dll`，供 Qt 5 的 OpenSSL 后端加载 HTTPS 在线地图服务。
 - Linux 包在 Debian 11（glibc 2.31、Qt 5.15.2）容器中构建，并随包附带 `libstdc++`/`libgcc_s`，兼容 Ubuntu 20.04 及以上；DEB/RPM 安装到 `/opt/maplite-qt`，注册 `/usr/bin/demo-maplite-qt` 与桌面入口。
 - 发布包不启用 GDAL/Assimp/PROJ/Draco 等可选依赖，保持开箱即用；如需启用可在本地构建时传入对应选项。
 - Windows ARM64 未生成：Qt 官方 Windows ARM64 套件不提供 `Qt6OpenGL`/`Qt6OpenGLWidgets`，Windows on ARM 也没有可用的桌面 OpenGL 3.3 驱动，无法运行依赖 OpenGL 3.3 Core 的 `QOpenGLWidget`（Qt 5.15 官方亦无 Windows ARM64 套件）；按需求“不涉及 ARM64 则不生成”处理。

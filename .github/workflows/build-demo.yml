@@ -182,7 +182,15 @@ jobs:
           if (-not (Test-Path (Join-Path $verify "ucrtbase.dll"))) {
             throw "Universal CRT DLLs missing from zip"
           }
+          foreach ($name in @("libssl-1_1-x64.dll", "libcrypto-1_1-x64.dll")) {
+            if (-not (Test-Path (Join-Path $verify $name))) {
+              throw "OpenSSL runtime DLL missing from zip: $name"
+            }
+          }
           $pe = [System.IO.File]::ReadAllBytes($exe)
+          if (-not [System.Text.Encoding]::Unicode.GetString($pe).Contains("图层")) {
+            throw "Chinese UI strings were not compiled as UTF-16; check the MSVC /utf-8 option"
+          }
           $peOffset = [BitConverter]::ToInt32($pe, 0x3C)
           $subsystemMajor = [BitConverter]::ToUInt16($pe, $peOffset + 24 + 48)
           $subsystemMinor = [BitConverter]::ToUInt16($pe, $peOffset + 24 + 50)

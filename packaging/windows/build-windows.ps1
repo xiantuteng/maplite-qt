@@ -11,6 +11,8 @@
 #   BUILD_DIR   CMake build directory (default build-windows-<arch>)
 #   DIST_DIR    output directory (default dist)
 #   ZLIB_ROOT   zlib installation prefix (include/zlib.h + lib/zlib.lib)
+#   OPENSSL_ROOT OpenSSL 1.1.1 install root (x64\bin\libssl-1_1-x64.dll and
+#               libcrypto-1_1-x64.dll); downloaded when omitted for Qt 5 builds
 #   WIN7_COMPAT "1" to target Windows 7 SP1+ (Qt 5 x64 builds)
 param(
     [string]$Arch = $(if ($env:ARCH) { $env:ARCH } else { "x64" }),
@@ -20,6 +22,7 @@ param(
     [string]$BuildDir = $(if ($env:BUILD_DIR) { $env:BUILD_DIR } else { "build-windows-$env:ARCH" }),
     [string]$DistDir = $(if ($env:DIST_DIR) { $env:DIST_DIR } else { "dist" }),
     [string]$ZlibRoot = $env:ZLIB_ROOT,
+    [string]$OpenSslRoot = $env:OPENSSL_ROOT,
     [string]$Win7Compat = $env:WIN7_COMPAT
 )
 
@@ -103,6 +106,54 @@ if (-not (Test-Path $windeployqt)) {
 Write-Host "== Deploying Qt runtime with $windeployqt =="
 & $windeployqt --release --dir $stage (Join-Path $stage "demo-maplite-qt.exe")
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+
+# Qt 5 on Windows loads OpenSSL 1.1 dynamically for HTTPS/TLS. Locate an
+# app-local OpenSSL 1.1.1 runtime (from OPENSSL_ROOT or a cached download of
+# the FireDaemon OpenSSL 1.1.1w Windows build).
+function Resolve-OpenSslRuntime {
+    param([string]$ArchName)
+
+    if ($ArchName -ne "x64") {
+        throw "OpenSSL 1.1 runtime is only configured for x64 Windows builds"
+    }
+    if ($OpenSslRoot) {
+        foreach ($candidate in @((Join-Path $OpenSslRoot "x64\bin"), (Join-Path $OpenSslRoot "bin"), $OpenSslRoot)) {
+            if ((Test-Path (Join-Path $candidate "libssl-1_1-x64.dll")) -and
+                (Test-Path (Join-Path $candidate "libcrypto-1_1-x64.dll"))) {
+                return $candidate
+            }
+        }
+        throw "OPENSSL_ROOT does not contain libssl-1_1-x64.dll and libcrypto-1_1-x64.dll: $OpenSslRoot"
+    }
+    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+    $cacheRoot = Join-Path $tempRoot "openssl-1.1.1w"
+    $extractDir = Join-Path $cacheRoot "extract"
+    $cached = Join-Path $extractDir "openssl-1.1\x64\bin"
+    if ((Test-Path (Join-Path $cached "libssl-1_1-x64.dll")) -and
+        (Test-Path (Join-Path $cached "libcrypto-1_1-x64.dll"))) {
+        return $cached
+    }
+    Write-Host "Downloading OpenSSL 1.1.1w runtime..."
+    New-Item -ItemType Directory -Force $cacheRoot | Out-Null
+    $zip = Join-Path $cacheRoot "openssl-1.1.1w.zip"
+    Invoke-WebRequest -Uri "https://download.firedaemon.com/FireDaemon-OpenSSL/openssl-1.1.1w.zip" -OutFile $zip -UseBasicParsing
+    if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+    New-Item -ItemType Directory -Force $extractDir | Out-Null
+    Expand-Archive -Path $zip -DestinationPath $extractDir -Force
+    if (-not ((Test-Path (Join-Path $cached "libssl-1_1-x64.dll")) -and
+              (Test-Path (Join-Path $cached "libcrypto-1_1-x64.dll")))) {
+        throw "OpenSSL 1.1.1w runtime DLLs not found after extracting $zip"
+    }
+    return $cached
+}
+
+if ($QtMajor -eq "5") {
+    $openSslDir = Resolve-OpenSslRuntime -ArchName $CrtArch
+    foreach ($sslDll in @("libssl-1_1-x64.dll", "libcrypto-1_1-x64.dll")) {
+        Copy-Item (Join-Path $openSslDir $sslDll) $stage -Force
+    }
+    Write-Host "Copied OpenSSL runtime DLLs from $openSslDir"
+}
 
 # Fetch the VS2019 (v142) CRT DLLs for the Windows 7 compatible build when the
 # runner image only ships the newer v143 redistributable. The standalone VS2019
