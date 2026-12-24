@@ -206,7 +206,7 @@ jobs:
       matrix:
         include:
           - arch: arm64
-            runner: macos-26
+            runner: macos-15-intel
           - arch: x86_64
             runner: macos-15-intel
     steps:
@@ -253,16 +253,23 @@ jobs:
           echo "$archs" | grep -qw "$ARCH"
           # Verify the minimum OS load command too.
           otool -l "$APP/Contents/MacOS/demo-maplite-qt" | grep -A3 LC_BUILD_VERSION | grep -q 'minos 15.0'
-          QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/demo-maplite-qt" >/tmp/maplite-smoke.log 2>&1 &
-          pid=$!
-          sleep 5
-          if ! kill -0 "$pid" 2>/dev/null; then
-            echo "macOS demo exited unexpectedly during smoke test" >&2
-            cat /tmp/maplite-smoke.log || true
-            exit 1
+          codesign --verify --deep --strict "$APP"
+          host_arch="$(uname -m)"
+          if [ "$host_arch" = "$ARCH" ]; then
+            QT_QPA_PLATFORM=offscreen "$APP/Contents/MacOS/demo-maplite-qt" >/tmp/maplite-smoke.log 2>&1 &
+            pid=$!
+            sleep 5
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "macOS demo exited unexpectedly during smoke test" >&2
+              cat /tmp/maplite-smoke.log || true
+              exit 1
+            fi
+            kill "$pid"
+            wait "$pid" 2>/dev/null || true
+            echo "Smoke test OK (${ARCH} on ${host_arch})"
+          else
+            echo "Skipping runtime smoke test for ${ARCH} build on ${host_arch} host (cross-compiled)"
           fi
-          kill "$pid"
-          wait "$pid" 2>/dev/null || true
           ls -lh dist
 
       - uses: actions/upload-artifact@v4

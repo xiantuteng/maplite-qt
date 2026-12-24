@@ -49,6 +49,12 @@ if [ ! -d "$PLUGIN_DIR" ] && [ -x "$QT_ROOT/bin/qmake" ]; then
     PLUGIN_DIR="$("$QT_ROOT/bin/qmake" -query QT_INSTALL_PLUGINS 2>/dev/null || true)"
 fi
 
+# Qt 6's FindWrapOpenGL links the legacy AGL framework unconditionally. AGL has
+# no binary in recent SDKs and only ships x86_64 on some releases, which breaks
+# cross-architecture builds. Pointing the cache entry at OpenGL keeps the
+# relocatable -framework flag without requiring AGL.
+OPENGL_AGL_OVERRIDE="/System/Library/Frameworks/OpenGL.framework"
+
 cmake -S . -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DMLQT_QT_VERSION="$QT_MAJOR" \
@@ -61,7 +67,8 @@ cmake -S . -B "$BUILD_DIR" \
     -DMLQT_DEMO_MACOS_BUNDLE=ON \
     -DCMAKE_PREFIX_PATH="$QT_ROOT" \
     -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
+    -DWrapOpenGL_AGL="$OPENGL_AGL_OVERRIDE"
 cmake --build "$BUILD_DIR" --parallel
 
 APP="$BUILD_DIR/demo-maplite-qt.app"

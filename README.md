@@ -51,7 +51,7 @@ ctest --test-dir build-qt5 --output-on-failure
 - Linux 包在 Debian 11（glibc 2.31、Qt 5.15.2）容器中构建，并随包附带 `libstdc++`/`libgcc_s`，兼容 Ubuntu 20.04 及以上；DEB/RPM 安装到 `/opt/maplite-qt`，注册 `/usr/bin/demo-maplite-qt` 与桌面入口。
 - 发布包不启用 GDAL/Assimp/PROJ/Draco 等可选依赖，保持开箱即用；如需启用可在本地构建时传入对应选项。
 - Windows ARM64 未生成：Qt 官方 Windows ARM64 套件不提供 `Qt6OpenGL`/`Qt6OpenGLWidgets`，Windows on ARM 也没有可用的桌面 OpenGL 3.3 驱动，无法运行依赖 OpenGL 3.3 Core 的 `QOpenGLWidget`（Qt 5.15 官方亦无 Windows ARM64 套件）；按需求“不涉及 ARM64 则不生成”处理。
-- macOS 产物为已做 ad-hoc 签名的 `.app`（`LSMinimumSystemVersion=15.0`），解压后直接运行。
+- macOS 产物为已做 ad-hoc 签名的 `.app`（`LSMinimumSystemVersion=15.0`），解压后直接运行。因 GitHub 托管 macOS arm64 运行器容量受限，arm64 产物使用 Qt 通用框架在 macOS 15 Intel 运行器上交叉构建，并校验 Mach-O 架构、最低系统版本与代码签名；x86_64 产物在原生 Intel 运行器上额外执行离屏启动冒烟测试。
 - 本地复现打包：Linux 执行 `packaging/linux/build-linux.sh`（Debian 11/Ubuntu 20.04 容器），macOS 执行 `QT_ROOT=<Qt> packaging/macos/build-macos.sh`，Windows 在已初始化 MSVC 环境的终端中设置 `QT_ROOT=<Qt>` 后执行 `packaging/windows/build-windows.ps1`。
 
 ## 功能验证程序
