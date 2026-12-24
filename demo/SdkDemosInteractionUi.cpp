@@ -1206,7 +1206,7 @@ void MainWindow::add3DDemos()
         });
     }
     struct SpaceSnapshot {
-        ViewMode mode = ViewMode::Mode2D;
+        maplite::ViewMode mode = maplite::ViewMode::Mode2D;
         bool starField = false;
         bool starInteractive = false;
         double pitch = 0.0;

@@ -97,7 +97,7 @@ void MainWindow::addSourceDemos()
 
     // REQ-SRC-01 数据源加载生命周期 / 进度 / 自定义加载函数
     struct SavedBaseMapState {
-        source::BaseMapPreset preset = source::BaseMapPreset::OfflineGrid;
+        maplite::source::BaseMapPreset preset = maplite::source::BaseMapPreset::OfflineGrid;
         QString url;
         bool offline = false;
     };
