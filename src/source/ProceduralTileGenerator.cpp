@@ -46,5 +46,27 @@ QImage ProceduralTileGenerator::generate(const TileCoord& coord, int tileSize, d
     return image;
 }
 
+QImage ProceduralTileGenerator::generateGrid(int tileSize)
+{
+    tileSize = std::max(32, tileSize);
+    const double pixelScale = static_cast<double>(tileSize) / 256.0;
+    QImage image(tileSize, tileSize, QImage::Format_RGBA8888);
+    image.fill(QColor(132, 150, 170));
+
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing, false);
+    const double lineWidth = std::max(1.0, pixelScale);
+    p.setPen(QPen(QColor(255, 255, 255, 60), lineWidth));
+    const int step = std::max(1, tileSize / 8);
+    for (int i = 0; i <= tileSize; i += step) {
+        p.drawLine(i, 0, i, tileSize);
+        p.drawLine(0, i, tileSize, i);
+    }
+    p.setPen(QPen(QColor(30, 40, 60, 160), lineWidth));
+    p.drawRect(0, 0, tileSize - 1, tileSize - 1);
+    p.end();
+    return image;
+}
+
 } // namespace source
 } // namespace maplite

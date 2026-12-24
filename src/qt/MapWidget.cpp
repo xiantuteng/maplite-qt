@@ -33,6 +33,7 @@
 #include <QFileInfo>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
@@ -45,6 +46,7 @@
 #include <QOpenGLFramebufferObject>
 #include <QPainter>
 #include <QPainterPath>
+#include <QScreen>
 #include <QToolButton>
 #include <QGridLayout>
 #include <QResizeEvent>
@@ -52,6 +54,7 @@
 #include <QSaveFile>
 #include <QSignalBlocker>
 #include <QSurfaceFormat>
+#include <QWindow>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QWheelEvent>
@@ -342,6 +345,7 @@ MapWidget::MapWidget(QWidget* parent)
     fmt.setVersion(3, 3);
     fmt.setProfile(QSurfaceFormat::CoreProfile);
     fmt.setDepthBufferSize(24);
+    fmt.setSwapInterval(1);
     setFormat(fmt);
     setContextMenuPolicy(Qt::PreventContextMenu);
     setMouseTracking(true);
@@ -384,21 +388,33 @@ MapWidget::MapWidget(QWidget* parent)
     }
     map_->addLayer(vectorLayer);
 
-    connect(map_->view(), &View::viewChanged, this, QOverload<>::of(&MapWidget::update));
+    connect(map_->view(), &View::viewChanged, this, &MapWidget::requestRender);
     connect(map_->view(), &View::viewChanged, this, &MapWidget::updateOverlayWidgets);
     connect(map_->view(), &View::viewChanged, this, &MapWidget::viewChanged);
     connect(map_->view(), &View::modeChanged, this, &MapWidget::modeChanged);
-    connect(map_, &Map::renderRequest, this, QOverload<>::of(&MapWidget::update));
+    connect(map_, &Map::renderRequest, this, &MapWidget::requestRender);
     connect(map_, &Map::overlaysChanged, this, &MapWidget::updateOverlayWidgets);
     connect(map_, &Map::overlayAdded, this, [this](const QString&) { updateOverlayWidgets(); });
     connect(map_, &Map::overlayRemoved, this, [this](const QString&) { updateOverlayWidgets(); });
     watchTileSource(baseMap_);
 
+    // 统一帧调度：单次 PreciseTimer 对齐显示刷新周期，避免事件洪峰驱动突发重绘。
+    frameCadenceClock_.start();
+    frameTimer_.setSingleShot(true);
+    frameTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&frameTimer_, &QTimer::timeout, this, &MapWidget::onFrameTimer);
+
+    motionSettleTimer_.setSingleShot(true);
+    motionSettleTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&motionSettleTimer_, &QTimer::timeout, this, &MapWidget::onMotionSettled);
+
     animTimer_.setInterval(16);
+    animTimer_.setTimerType(Qt::PreciseTimer);
     connect(&animTimer_, &QTimer::timeout, this, &MapWidget::onAnimationTick);
     terrainRepaintTimer_.setSingleShot(true);
     terrainRepaintTimer_.setInterval(60);
-    connect(&terrainRepaintTimer_, &QTimer::timeout, this, QOverload<>::of(&MapWidget::update));
+    terrainRepaintTimer_.setTimerType(Qt::PreciseTimer);
+    connect(&terrainRepaintTimer_, &QTimer::timeout, this, &MapWidget::requestRender);
     lastEffectivePixelRatio_ = effectivePixelRatio();
     frameClock_.start();
     applyDisplayOptions();
@@ -424,6 +440,95 @@ MapWidget::~MapWidget()
     makeCurrent();
     renderer_.release();
     doneCurrent();
+}
+
+double MapWidget::currentRefreshRate() const
+{
+    QScreen* scr = nullptr;
+    if (QWindow* w = const_cast<MapWidget*>(this)->windowHandle()) {
+        scr = w->screen();
+    }
+    if (!scr) {
+        scr = QGuiApplication::primaryScreen();
+    }
+    if (!scr) {
+        return 60.0;
+    }
+    const double rate = scr->refreshRate();
+    if (!std::isfinite(rate) || rate < 20.0 || rate > 360.0) {
+        return 60.0;
+    }
+    return rate;
+}
+
+void MapWidget::updateFrameInterval()
+{
+    const double rate = currentRefreshRate();
+    frameIntervalNs_ = std::max<qint64>(1, static_cast<qint64>(std::llround(1e9 / rate)));
+    if (animTimer_.isActive()) {
+        animTimer_.setInterval(
+            std::clamp(static_cast<int>(std::lround(1000.0 / rate)), 4, 33));
+    }
+}
+
+void MapWidget::requestRender()
+{
+    framePending_ = true;
+    if (!painting_) {
+        scheduleFrame();
+    }
+}
+
+void MapWidget::scheduleFrame()
+{
+    if (frameScheduled_ || !framePending_) {
+        return;
+    }
+    qint64 delayNs = 0;
+    if (lastFrameStartNs_ >= 0) {
+        const qint64 now = frameCadenceClock_.nsecsElapsed();
+        const qint64 next = lastFrameStartNs_ + frameIntervalNs_;
+        if (next > now) {
+            delayNs = next - now;
+        }
+        // 长时间空闲后的首帧立即绘制，不按旧节拍等待。
+        if (delayNs > frameIntervalNs_ * 2) {
+            delayNs = 0;
+        }
+    }
+    frameScheduled_ = true;
+    const int delayMs = static_cast<int>((delayNs + 999999) / 1000000);
+    frameTimer_.start(std::max(0, delayMs));
+}
+
+void MapWidget::onFrameTimer()
+{
+    frameScheduled_ = false;
+    if (!framePending_) {
+        return;
+    }
+    framePending_ = false;
+    update();
+}
+
+void MapWidget::markMotion()
+{
+    if (!motionActive_) {
+        motionActive_ = true;
+        renderer_.setMotionActive(true);
+    }
+    motionSettleTimer_.start(kMotionSettleMs);
+}
+
+void MapWidget::onMotionSettled()
+{
+    if (!motionActive_) {
+        return;
+    }
+    motionActive_ = false;
+    renderer_.setMotionActive(false);
+    // 停手后补一帧以恢复完整质量（标签/淡入/地形/矢量网格按需重建）。
+    requestRender();
 }
 
 ViewMode MapWidget::viewMode() const
@@ -473,6 +578,7 @@ double MapWidget::zoom() const
 
 void MapWidget::setZoom(double z)
 {
+    markMotion();
     map_->view()->setZoom(z);
 }
 
@@ -483,6 +589,7 @@ double MapWidget::rotationDeg() const
 
 void MapWidget::setRotationDeg(double deg)
 {
+    markMotion();
     map_->view()->setRotation(deg * proj::kPi / 180.0);
 }
 
@@ -493,6 +600,7 @@ double MapWidget::pitchDeg() const
 
 void MapWidget::setPitchDeg(double deg)
 {
+    markMotion();
     map_->view()->setPitch(deg);
 }
 
@@ -507,7 +615,7 @@ void MapWidget::setVerticalExaggeration(double v)
         t->setVerticalExaggeration(v);
     }
     emit viewChanged();
-    update();
+    requestRender();
 }
 
 bool MapWidget::tilePreviewEnabled() const
@@ -521,7 +629,7 @@ void MapWidget::setTilePreviewEnabled(bool enabled)
         return;
     }
     renderer_.setTilePreviewEnabled(enabled);
-    update();
+    requestRender();
 }
 
 int MapWidget::tileFadeDurationMs() const
@@ -571,7 +679,7 @@ void MapWidget::setDisplayScaleMode(DisplayScaleMode mode)
     }
     displayScaleMode_ = mode;
     applyDisplayOptions();
-    update();
+    requestRender();
 }
 
 void MapWidget::setDisplayScalePercent(int percent)
@@ -633,7 +741,7 @@ void MapWidget::setScreenSpaceLabelsEnabled(bool enabled)
     }
     baseMap_->setScreenSpaceLabelsEnabled(enabled);
     renderer_.setScreenLabelsEnabled(enabled);
-    update();
+    requestRender();
 }
 
 double MapWidget::tileZoomBiasForSource() const
@@ -729,7 +837,9 @@ void MapWidget::drawVectorFeatures()
                 return true;
             };
         }
-        render::VectorStyleRenderer::paintSymbols(p, *map_, camera_, symbolElevation);
+        if (!motionActive_) {
+            render::VectorStyleRenderer::paintSymbols(p, *map_, camera_, symbolElevation);
+        }
     } else {
         render::VectorStyleRenderer::paint(p, *map_, camera_);
     }
@@ -987,7 +1097,7 @@ bool MapWidget::hasActiveDrawPreview() const
 void MapWidget::drawScreenLabels()
 {
     QVector<render::MapRenderer::ScreenLabel> labels = renderer_.takeScreenLabels();
-    if (labels.isEmpty()) {
+    if (motionActive_ || labels.isEmpty()) {
         return;
     }
     std::sort(labels.begin(), labels.end(),
@@ -1119,11 +1229,13 @@ void MapWidget::toggleViewMode()
 
 void MapWidget::zoomIn()
 {
+    markMotion();
     setZoom(zoom() + 1.0);
 }
 
 void MapWidget::zoomOut()
 {
+    markMotion();
     setZoom(zoom() - 1.0);
 }
 
@@ -1135,7 +1247,7 @@ bool MapWidget::starFieldEnabled() const
 void MapWidget::setStarFieldEnabled(bool enabled)
 {
     renderer_.setStarFieldEnabled(enabled);
-    update();
+    requestRender();
 }
 
 bool MapWidget::starFieldInteractive() const
@@ -1150,7 +1262,7 @@ void MapWidget::setStarFieldInteractive(bool enabled)
         renderer_.setHoveredCelestialId(QString());
         unsetCursor();
     }
-    update();
+    requestRender();
 }
 
 void MapWidget::setInertiaEnabled(bool enabled)
@@ -1165,7 +1277,7 @@ void MapWidget::setInertiaEnabled(bool enabled)
             animTimer_.stop();
         }
         if (wasInertia) {
-            update();
+            requestRender();
         }
     }
 }
@@ -1182,20 +1294,24 @@ void MapWidget::stopAnimations()
     flyActive_ = false;
     animTimer_.stop();
     if (wasInertia) {
-        update();
+        requestRender();
     }
 }
 
 void MapWidget::ensureAnimTimerRunning()
 {
+    updateFrameInterval();
     if (!animTimer_.isActive()) {
         animTickTimer_.restart();
+        animTimer_.setInterval(
+            std::clamp(static_cast<int>(std::lround(1000.0 / currentRefreshRate())), 4, 33));
         animTimer_.start();
     }
 }
 
 void MapWidget::onAnimationTick()
 {
+    markMotion();
     const double dt = std::clamp(animTickTimer_.restart() / 1000.0, 0.001, 0.05);
 
     if (flyActive_) {
@@ -1238,7 +1354,7 @@ void MapWidget::onAnimationTick()
             inertiaActive_ = false;
             inertiaVelX_ = 0.0;
             inertiaVelY_ = 0.0;
-            update();
+            requestRender();
         }
     }
 
@@ -1284,6 +1400,7 @@ void MapWidget::flyToAnimated(double lon, double lat, double z, double pitch, in
 
     flyActive_ = true;
     flyTimer_.restart();
+    markMotion();
     ensureAnimTimerRunning();
 }
 
@@ -1302,13 +1419,13 @@ void MapWidget::setBaseMapPreset(int preset)
     baseMap_->setPreset(static_cast<source::BaseMapPreset>(preset));
     // 切换到栅格/矢量源后需要同步缩放偏移与高分屏内容参数。
     applyDisplayOptions(true);
-    update();
+    requestRender();
 }
 
 void MapWidget::setProjectionCode(const QString& code)
 {
     map_->view()->setProjection(code);
-    update();
+    requestRender();
 }
 
 bool MapWidget::loadTerrainFile(const QString& path)
@@ -1345,7 +1462,7 @@ bool MapWidget::loadTerrainFile(const QString& path)
     renderer_.setTerrainSource(terrain_);
     emit terrainLoaded(path);
     emit onlineTerrainChanged(false);
-    update();
+    requestRender();
     return true;
 }
 
@@ -1398,7 +1515,7 @@ void MapWidget::setOnlineTerrainEnabled(bool enabled)
         }
     }
     emit onlineTerrainChanged(enabled);
-    update();
+    requestRender();
 }
 
 void MapWidget::setOnlineTerrainUrlTemplate(const QString& urlTemplate)
@@ -1414,7 +1531,7 @@ void MapWidget::setOnlineTerrainUrlTemplate(const QString& urlTemplate)
     }
     onlineTerrain_->setUrlTemplate(urlTemplate);
     if (onlineTerrainEnabled_) {
-        update();
+        requestRender();
     }
 }
 
@@ -1445,7 +1562,7 @@ bool MapWidget::loadModelFile(const QString& path, double lon, double lat)
         renderer_.addModel(inst, asset);
     }
     emit modelLoaded(inst.id, path);
-    update();
+    requestRender();
     return true;
 }
 
@@ -1465,7 +1582,7 @@ bool MapWidget::loadGeoJsonFile(const QString& path)
         return false;
     }
     vectorSource_->addFeatures(features);
-    update();
+    requestRender();
     return true;
 }
 
@@ -1528,21 +1645,21 @@ bool MapWidget::load3DTiles(const QString& urlOrLocalPath, double anchorLon, dou
                     }
                 }
                 emit tiles3DLoaded(source->url(), nodeCount);
-                update();
+                requestRender();
             });
     connect(source, &source::Tile3DSource::tilesetLoadFailed, this,
             [this](const QString& error) {
                 emit tiles3DLoadFailed(error);
-                update();
+                requestRender();
             });
     connect(source, &source::Tile3DSource::tileContentReady, this,
-            [this](const QString&) { update(); });
+            [this](const QString&) { requestRender(); });
     connect(source, &source::Tile3DSource::tileRetryRequested, this,
-            [this]() { update(); });
+            [this]() { requestRender(); });
 
     map_->addLayer(layer);
     source->load();
-    update();
+    requestRender();
     return true;
 }
 
@@ -1558,7 +1675,7 @@ void MapWidget::clear3DTiles()
         }
         map_->removeLayer(layer->id());
     }
-    update();
+    requestRender();
 }
 
 source::Tile3DSource* MapWidget::tile3DSource() const
@@ -1607,21 +1724,20 @@ void MapWidget::watchTileSource(source::TileSource* source)
     connect(source, &source::TileSource::sourceChanged, this, [this]() {
         tileTexturesDirty_ = true;
         pendingTileTextures_.clear();
-        update();
+        requestRender();
     });
     connect(source, &source::TileSource::renderOptionsChanged, this, [this]() {
         // 像素比/字号变化后旧纹理与位图缓存全部失效。
         tileTexturesDirty_ = true;
         pendingTileTextures_.clear();
-        update();
+        requestRender();
     });
     connect(source, &source::TileSource::tileReady, this,
             [this, source](TileCoord coord, QImage img) {
                 enqueueTileTexture(source, coord, img);
             });
     // 失败瓦片退避冷却结束后重绘，让渲染器对仍在视野内的占位瓦片重新发起请求。
-    connect(source, &source::TileSource::tileRetryRequested, this,
-            QOverload<>::of(&MapWidget::update));
+    connect(source, &source::TileSource::tileRetryRequested, this, &MapWidget::requestRender);
     connect(source, &QObject::destroyed, this, [this, source]() {
         watchedTileSources_.remove(source);
     });
@@ -1645,10 +1761,17 @@ void MapWidget::enqueueTileTexture(source::TileSource* source, const TileCoord& 
                                    const QImage& image)
 {
     const QString layerId = tileLayerIdForSource(source);
+    // 当前渲染层级已知且与到达瓦片不一致：这是缩放/飞行途中残留的旧层级瓦片，
+    // 不再占用上传预算（数据源内存缓存仍保留，回到该层级时按需取用）。
+    const int currentZ = renderer_.layerTileZoom(layerId);
+    if (currentZ >= 0 && coord.z != currentZ) {
+        return;
+    }
     const QString key = layerId + QLatin1Char('/')
         + QStringLiteral("%1/%2/%3").arg(coord.z).arg(coord.x).arg(coord.y);
-    pendingTileTextures_.insert(key, PendingTile{layerId, coord, image});
-    update();
+    pendingTileTextures_.insert(
+        key, PendingTile{layerId, key, coord, image, ++pendingTileSeq_});
+    requestRender();
 }
 
 void MapWidget::syncRendererSources()
@@ -1708,6 +1831,9 @@ void MapWidget::initializeGL()
     }
     gl_->initializeOpenGLFunctions();
     glReady_ = renderer_.initialize(gl_);
+    updateFrameInterval();
+    frameCadenceClock_.restart();
+    lastFrameStartNs_ = -1;
     syncRendererSources();
     applyDisplayOptions(true);
     if (auto models = map_->model3DLayer()) {
@@ -1777,13 +1903,9 @@ void MapWidget::syncCamera()
                 step = gap;
             }
             cameraElevation_ += step;
-            if (std::abs(targetElevation - cameraElevation_) > kElevEpsilon
-                && !elevationSettleScheduled_) {
-                elevationSettleScheduled_ = true;
-                QTimer::singleShot(16, this, [this]() {
-                    elevationSettleScheduled_ = false;
-                    update();
-                });
+            if (std::abs(targetElevation - cameraElevation_) > kElevEpsilon) {
+                // 在帧调度器节拍上继续逼近，避免额外的 16ms singleShot 竞争。
+                requestRender();
             }
         }
     }
@@ -1796,6 +1918,9 @@ void MapWidget::paintGL()
     if (!glReady_ || !gl_) {
         return;
     }
+    painting_ = true;
+    framePending_ = false;
+    lastFrameStartNs_ = frameCadenceClock_.nsecsElapsed();
     if (fpsDisplayEnabled_) {
         if (!frameClock_.isValid()) {
             frameClock_.start();
@@ -1808,10 +1933,50 @@ void MapWidget::paintGL()
         tileTexturesDirty_ = false;
     }
     if (!pendingTileTextures_.isEmpty()) {
-        for (auto it = pendingTileTextures_.begin(); it != pendingTileTextures_.end(); ++it) {
-            renderer_.updateTileTexture(it.value().layerId, it.value().coord, it.value().image);
+        // 每帧限额上传，优先当前层级瓦片；旧层级/当前图层已不必需的瓦片直接丢弃
+        // （数据源内存缓存仍保留，必要时由绘制路径按需取用）。
+        QVector<PendingTile> candidates;
+        candidates.reserve(pendingTileTextures_.size());
+        for (auto it = pendingTileTextures_.constBegin(); it != pendingTileTextures_.constEnd();
+             ++it) {
+            const PendingTile& tile = it.value();
+            if (tile.image.isNull()) {
+                continue;
+            }
+            const int currentZ = renderer_.layerTileZoom(tile.layerId);
+            if (currentZ >= 0 && tile.coord.z != currentZ) {
+                continue;
+            }
+            candidates.append(tile);
         }
         pendingTileTextures_.clear();
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const PendingTile& a, const PendingTile& b) { return a.order < b.order; });
+
+        const int maxUploads = motionActive_ ? 2 : 4;
+        const qint64 budgetNs = static_cast<qint64>((motionActive_ ? 2.0 : 3.0) * 1e6);
+        QElapsedTimer uploadTimer;
+        uploadTimer.start();
+        int uploaded = 0;
+        for (int i = 0; i < candidates.size(); ++i) {
+            if (uploaded > 0
+                && (uploaded >= maxUploads || uploadTimer.nsecsElapsed() >= budgetNs)) {
+                for (int j = i; j < candidates.size(); ++j) {
+                    const PendingTile& rest = candidates.at(j);
+                    if (!pendingTileTextures_.contains(rest.key)) {
+                        pendingTileTextures_.insert(rest.key, rest);
+                    }
+                }
+                break;
+            }
+            const PendingTile& tile = candidates.at(i);
+            renderer_.updateTileTexture(tile.layerId, tile.coord, tile.image);
+            ++uploaded;
+        }
+        if (!pendingTileTextures_.isEmpty()) {
+            // 余量留到后续帧节流上传，避免单帧集中上传造成尖峰。
+            requestRender();
+        }
     }
     syncCamera();
     if (map_) {
@@ -1827,20 +1992,25 @@ void MapWidget::paintGL()
     }
     renderer_.render(*map_, camera_);
     if (renderer_.tile3DRenderer().hasPendingUploads()) {
-        QTimer::singleShot(0, this, [this]() { update(); });
+        requestRender();
+    }
+    if (renderer_.hasDeferredTileUploads()) {
+        // 绘制期内存缓存瓦片受上传预算限制：下一帧继续逐张上传。
+        requestRender();
     }
     drawVectorFeatures();
     drawScreenLabels();
     drawScaleLineHud();
     drawFpsHud();
-    if (renderer_.hasActiveTileFades() && !fadeRepaintScheduled_) {
-        fadeRepaintScheduled_ = true;
-        QTimer::singleShot(16, this, [this]() {
-            fadeRepaintScheduled_ = false;
-            update();
-        });
+    if (renderer_.hasActiveTileFades()) {
+        // 淡入期间按刷新节拍续帧；运动期 renderer 已关闭淡入，不会触发。
+        requestRender();
     }
     emit renderComplete();
+    painting_ = false;
+    if (framePending_) {
+        scheduleFrame();
+    }
 }
 
 bool MapWidget::dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseButton button,
@@ -1899,7 +2069,7 @@ void MapWidget::setScaleLineEnabled(bool enabled)
     } else {
         removeScaleLineControl();
     }
-    update();
+    requestRender();
 }
 
 void MapWidget::setFpsDisplayEnabled(bool enabled)
@@ -1912,7 +2082,7 @@ void MapWidget::setFpsDisplayEnabled(bool enabled)
         frameRateMonitor_.reset();
         frameClock_.restart();
     }
-    update();
+    requestRender();
 }
 
 void MapWidget::drawFpsHud()
@@ -2074,7 +2244,7 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
     stopAnimations();
     lastMouse_ = mousePos(event);
     if (dispatchInteractionsPointerDown(lastMouse_, event->button(), event->modifiers())) {
-        update();
+        requestRender();
         return;
     }
     const bool orbitGesture = dragRotateEnabled_
@@ -2086,6 +2256,7 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
     if (orbitGesture) {
         rotating_ = true;
         dragging_ = false;
+        markMotion();
         return;
     }
 
@@ -2097,13 +2268,16 @@ void MapWidget::mousePressEvent(QMouseEvent* event)
         if (!cid.isEmpty()) {
             renderer_.setHoveredCelestialId(cid);
             emit celestialClicked(cid, cName, cInfo);
-            update();
+            requestRender();
             return;
         }
     }
 
     dragging_ = dragPanEnabled_;
     rotating_ = false;
+    if (dragging_) {
+        markMotion();
+    }
     inertiaVelX_ = 0.0;
     inertiaVelY_ = 0.0;
     dragTimer_.restart();
@@ -2164,8 +2338,11 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
 {
     const QPointF p = mousePos(event);
     const bool interactionConsumed = dispatchInteractionsPointerMove(p, event->modifiers());
+    if (interactionConsumed || hasActiveDrawPreview() || rotating_ || dragging_) {
+        markMotion();
+    }
     if (interactionConsumed || hasActiveDrawPreview()) {
-        update();
+        requestRender();
     }
     if (rotating_) {
         const double dx = p.x() - lastMouse_.x();
@@ -2218,7 +2395,7 @@ void MapWidget::mouseMoveEvent(QMouseEvent* event)
                 unsetCursor();
             }
             emit celestialHovered(cid, cName, cInfo);
-            update();
+            requestRender();
         }
     }
     if (viewMode() == ViewMode::Mode3D) {
@@ -2241,8 +2418,10 @@ void MapWidget::mouseReleaseEvent(QMouseEvent* event)
     dispatchInteractionsPointerUp(mousePos(event), event->button(), event->modifiers());
     if (rotating_) {
         rotating_ = false;
+        markMotion();
         return;
     }
+    markMotion();
     if (dragging_ && inertiaEnabled_ && dragTimer_.isValid() && dragTimer_.elapsed() < 120) {
         const double speed = std::hypot(inertiaVelX_, inertiaVelY_);
         const double minSpeed = 5.0 * map_->view()->resolution();
@@ -2252,7 +2431,7 @@ void MapWidget::mouseReleaseEvent(QMouseEvent* event)
         }
     }
     dragging_ = false;
-    update();
+    requestRender();
 }
 
 void MapWidget::mouseDoubleClickEvent(QMouseEvent* event)
@@ -2272,11 +2451,11 @@ void MapWidget::mouseDoubleClickEvent(QMouseEvent* event)
         && event->button() == Qt::LeftButton && map_->view()) {
         zoomAroundPixel(mousePos(event), map_->view()->zoom() + 1.0);
         event->accept();
-        update();
+        requestRender();
         return;
     }
     if (handled) {
-        update();
+        requestRender();
     }
 }
 
@@ -2285,6 +2464,7 @@ void MapWidget::zoomAroundPixel(const QPointF& pixel, double zoomValue)
     if (!map_ || !map_->view()) {
         return;
     }
+    markMotion();
     View* view = map_->view();
     const double clamped = std::clamp(zoomValue, view->minZoom(), view->maxZoom());
     const Coordinate before = map_->getCoordinateFromPixel(pixel);
@@ -2307,7 +2487,7 @@ void MapWidget::keyPressEvent(QKeyEvent* event)
             if (interaction && interaction->active()
                 && interaction->handleKey(event->key(), event->modifiers())) {
                 event->accept();
-                update();
+                requestRender();
                 return;
             }
         }
@@ -2329,16 +2509,17 @@ void MapWidget::keyPressEvent(QKeyEvent* event)
                 const QPointF centerPx = map_->getPixelFromCoordinate(map_->view()->center());
                 const Coordinate target = map_->getCoordinateFromPixel(centerPx + delta);
                 if (target.isFinite()) {
+                    markMotion();
                     map_->view()->setCenter(target);
                     event->accept();
-                    update();
+                    requestRender();
                     return;
                 }
             } else if (zoomDelta != 0.0) {
                 const QPointF centerPx = map_->getPixelFromCoordinate(map_->view()->center());
                 zoomAroundPixel(centerPx, map_->view()->zoom() + zoomDelta);
                 event->accept();
-                update();
+                requestRender();
                 return;
             }
         }
@@ -2356,6 +2537,7 @@ void MapWidget::wheelEvent(QWheelEvent* event)
     // Proportional zoom: smooth for high-res trackpads and gentle for discrete wheel notches.
     const double steps = static_cast<double>(angleY) / 120.0;
     const double delta = std::clamp(steps * 0.15, -0.25, 0.25);
+    markMotion();
     zoomAroundPixel(maplite::qt::wheelPos(event), map_->view()->zoom() + delta);
     event->accept();
 }
@@ -2541,7 +2723,17 @@ QImage MapWidget::renderToImage(const QSize& logicalSize, double pixelRatio,
                 renderer_.setLabelScale(userDisplayScale());
                 renderer_.setScreenLabelsEnabled(screenSpaceLabelsEnabled());
                 syncRendererSources();
+                // 导出是离屏一次性任务：关闭运动降级并放开上传预算，保证单帧补齐纹理。
+                const bool savedMotion = renderer_.motionActive();
+                if (savedMotion) {
+                    renderer_.setMotionActive(false);
+                }
+                renderer_.setInlineUploadUnlimited(true);
                 renderer_.render(*map_, cam);
+                renderer_.setInlineUploadUnlimited(false);
+                if (savedMotion) {
+                    renderer_.setMotionActive(true);
+                }
                 result = fbo.toImage();
                 renderer_.setPixelRatio(savedPr);
                 renderer_.setLabelScale(savedLs);
@@ -2813,7 +3005,7 @@ bool MapWidget::exportImageAtScale(const QString& path, double scaleDenominator,
     if (img.isNull()) {
         return false;
     }
-    update();
+    requestRender();
     return img.save(path);
 }
 
@@ -3051,7 +3243,7 @@ bool MapWidget::restoreState(const QJsonObject& state, QString* error)
     if (error) {
         error->clear();
     }
-    update();
+    requestRender();
     return true;
 }
 
@@ -3640,7 +3832,7 @@ QString MapWidget::addImageLayer(const QImage& image, const Extent& extent,
     layer->setZIndex(2);
     map_->addLayer(layer);
     map_->setViewportSize(width(), height());
-    update();
+    requestRender();
     return id;
 }
 
@@ -3685,7 +3877,7 @@ QString MapWidget::addWmsLayer(const QString& url, const QVariantMap& params, do
     layer->setOpacity(opacity);
     layer->setZIndex(3);
     map_->addLayer(layer);
-    update();
+    requestRender();
     return id;
 }
 
@@ -3746,7 +3938,7 @@ void MapWidget::dropEvent(QDropEvent* event)
                 vectorSource_->addFeatures(features);
                 emit fileDropped(QStringLiteral("<text>"));
                 event->acceptProposedAction();
-                update();
+                requestRender();
             } else {
                 emit fileDropFailed(QStringLiteral("<text>"), QStringLiteral("无法解析拖放文本"));
             }
@@ -3807,7 +3999,7 @@ void MapWidget::dropEvent(QDropEvent* event)
     emit fileDropped(path);
     map_->setViewportSize(width(), height());
     event->acceptProposedAction();
-    update();
+    requestRender();
 }
 
 // ---------------------------------------------------------------------------
@@ -3833,7 +4025,7 @@ QString MapWidget::addCanvasTileLayer(const QString& layerId, CanvasTileFunction
     layer->setOpacity(opacity);
     layer->setZIndex(zIndex);
     map_->addLayer(layer);
-    update();
+    requestRender();
     return id;
 }
 
@@ -3843,14 +4035,14 @@ bool MapWidget::setCustomLayerRenderer(const QString& id, CustomLayerRenderer re
         return false;
     }
     customLayerRenderers_.insert(id, std::move(renderer));
-    update();
+    requestRender();
     return true;
 }
 
 bool MapWidget::removeCustomLayerRenderer(const QString& id)
 {
     const bool removed = customLayerRenderers_.remove(id) > 0;
-    if (removed) update();
+    if (removed) requestRender();
     return removed;
 }
 
@@ -3858,7 +4050,7 @@ void MapWidget::setTileGridDebugEnabled(bool enabled)
 {
     if (gridDebugEnabled_ == enabled) return;
     gridDebugEnabled_ = enabled;
-    update();
+    requestRender();
 }
 
 // ---------------------------------------------------------------------------
@@ -3871,7 +4063,7 @@ bool MapWidget::setLayerViewportClip(const QString& layerId, const QRectF& norma
     auto layer = map_->layerById(layerId);
     if (!layer) return false;
     layer->setViewportClip(normalizedClip);
-    update();
+    requestRender();
     return true;
 }
 
@@ -3890,7 +4082,7 @@ bool MapWidget::setLayerClipGeometry(const QString& layerId, std::shared_ptr<geo
     auto layer = map_->layerById(layerId);
     if (!layer) return false;
     layer->setClipGeometry(std::move(clip));
-    update();
+    requestRender();
     return true;
 }
 
@@ -3900,7 +4092,7 @@ bool MapWidget::setLayerExtentLimit(const QString& layerId, const Extent& extent
     auto layer = map_->layerById(layerId);
     if (!layer) return false;
     layer->setExtentLimit(extent);
-    update();
+    requestRender();
     return true;
 }
 
@@ -3912,7 +4104,7 @@ bool MapWidget::clearLayerClipping(const QString& layerId)
     layer->clearViewportClip();
     layer->clearClipGeometry();
     layer->clearExtentLimit();
-    update();
+    requestRender();
     return true;
 }
 

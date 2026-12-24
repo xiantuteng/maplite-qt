@@ -368,6 +368,10 @@ XYZTileSource::XYZTileSource(QObject* parent)
     connect(retryTimer_, &QTimer::timeout, this, [this]() {
         emit tileRetryRequested();
     });
+    fallbackTimer_ = new QTimer(this);
+    fallbackTimer_->setSingleShot(true);
+    fallbackTimer_->setTimerType(Qt::PreciseTimer);
+    connect(fallbackTimer_, &QTimer::timeout, this, &XYZTileSource::processFallbackTiles);
     setPreset(BaseMapPreset::OpenStreetMap);
 }
 
@@ -741,6 +745,11 @@ void XYZTileSource::resetCacheForSourceChange()
     pendingDiskQueue_.clear();
     pendingDiskKeys_.clear();
     diskTimerScheduled_ = false;
+    fallbackQueue_.clear();
+    fallbackQueued_.clear();
+    if (fallbackTimer_) {
+        fallbackTimer_->stop();
+    }
     failedRequests_.clear();
     if (retryTimer_) {
         retryTimer_->stop();
@@ -1054,14 +1063,37 @@ void XYZTileSource::reprioritizePending()
 
 void XYZTileSource::setFocusTile(int z, double centerTileX, double centerTileY)
 {
-    if (focusZ_ == z && std::abs(focusTileX_ - centerTileX) < 1e-3
-        && std::abs(focusTileY_ - centerTileY) < 1e-3) {
-        return;
-    }
+    const bool changed = focusZ_ != z || std::abs(focusTileX_ - centerTileX) >= 1e-3
+        || std::abs(focusTileY_ - centerTileY) >= 1e-3;
     focusZ_ = z;
     focusTileX_ = centerTileX;
     focusTileY_ = centerTileY;
-    reprioritizePending();
+    // 视野层级变化后剪枝待处理队列：其他层级的排队请求已过期，避免占用网络/磁盘与解码预算。
+    if (focusZ_ >= 0) {
+        for (int i = pendingQueue_.size() - 1; i >= 0; --i) {
+            if (pendingQueue_.at(i).coord.z != focusZ_) {
+                const PendingRequest dropped = pendingQueue_.takeAt(i);
+                pendingKeys_.remove(dropped.key);
+                notifyLoadDropped(dropped.key);
+            }
+        }
+        for (int i = pendingDiskQueue_.size() - 1; i >= 0; --i) {
+            if (pendingDiskQueue_.at(i).coord.z != focusZ_) {
+                const PendingRequest dropped = pendingDiskQueue_.takeAt(i);
+                pendingDiskKeys_.remove(dropped.key);
+                notifyLoadDropped(dropped.key);
+            }
+        }
+        for (int i = fallbackQueue_.size() - 1; i >= 0; --i) {
+            if (fallbackQueue_.at(i).z != focusZ_) {
+                const TileCoord dropped = fallbackQueue_.takeAt(i);
+                fallbackQueued_.remove(cacheKey(dropped));
+            }
+        }
+    }
+    if (changed) {
+        reprioritizePending();
+    }
 }
 
 void XYZTileSource::scheduleDiskLoad()
@@ -1149,6 +1181,10 @@ void XYZTileSource::processNextDiskTile()
             notifyLoadDropped(req.key);
             continue;
         }
+        if (focusZ_ >= 0 && req.coord.z != focusZ_) {
+            notifyLoadDropped(req.key);
+            continue;
+        }
         if (isVectorTileSource() && screenSpaceLabelsEnabled_ && ensureCacheOpen()) {
             const QByteArray raw = mbtilesCache_.getRawTile(req.coord);
             if (!raw.isEmpty()) {
@@ -1184,6 +1220,31 @@ void XYZTileSource::processNextDiskTile()
     }
 }
 
+void XYZTileSource::processFallbackTiles()
+{
+    constexpr int kMaxPerTick = 2;
+    constexpr qint64 kBudgetNs = 2000000; // 2ms
+    QElapsedTimer budget;
+    budget.start();
+    int processed = 0;
+    while (!fallbackQueue_.isEmpty() && processed < kMaxPerTick
+           && budget.nsecsElapsed() < kBudgetNs) {
+        const TileCoord coord = fallbackQueue_.takeFirst();
+        const QString key = cacheKey(coord);
+        fallbackQueued_.remove(key);
+        if (memoryCache_.contains(key)) {
+            continue;
+        }
+        const QImage fallback = makeFallback(coord);
+        memoryCache_.insert(key, new QImage(fallback));
+        emit tileReady(coord, fallback);
+        ++processed;
+    }
+    if (!fallbackQueue_.isEmpty() && fallbackTimer_) {
+        fallbackTimer_->start(0);
+    }
+}
+
 void XYZTileSource::requestTile(const TileCoord& coord, double priority)
 {
     const QString key = cacheKey(coord);
@@ -1194,9 +1255,19 @@ void XYZTileSource::requestTile(const TileCoord& coord, double priority)
         || (apiKey_.isEmpty() && urlTemplate_.contains(QStringLiteral("{key}")))) {
         if (preset_ == BaseMapPreset::OfflineGrid || urlTemplate_.isEmpty()
             || (apiKey_.isEmpty() && urlTemplate_.contains(QStringLiteral("{key}")))) {
-            const QImage fallback = makeFallback(coord);
-            memoryCache_.insert(key, new QImage(fallback));
-            emit tileReady(coord, fallback);
+            if (focusZ_ >= 0 && coord.z != focusZ_) {
+                return;
+            }
+            if (inflight_.contains(key) || fallbackQueued_.contains(key)
+                || decoding_.contains(key)) {
+                return;
+            }
+            // 占位兜底瓦片改为事件循环内按预算逐张生成，避免在渲染帧内集中光栅化。
+            fallbackQueued_.insert(key);
+            fallbackQueue_.append(coord);
+            if (fallbackTimer_ && !fallbackTimer_->isActive()) {
+                fallbackTimer_->start(0);
+            }
         }
         return;
     }
@@ -1294,6 +1365,11 @@ void XYZTileSource::cancelPendingLoads()
     inflight_.clear();
     decoding_.clear();
     diskTimerScheduled_ = false;
+    fallbackQueue_.clear();
+    fallbackQueued_.clear();
+    if (fallbackTimer_) {
+        fallbackTimer_->stop();
+    }
     notifyLoadsCleared();
 }
 
@@ -1403,6 +1479,43 @@ void XYZTileSource::onNetworkFinished()
                      networkError);
 }
 
+void XYZTileSource::dispatchRasterDecode(const TileCoord& coord, const QString& key,
+                                         const QByteArray& rawData)
+{
+    const uint64_t gen = generation_;
+    decoding_.insert(key);
+    QPointer<XYZTileSource> self(this);
+    QThreadPool::globalInstance()->start([self, coord, key, rawData, gen]() {
+        QImage image;
+        const bool ok = !rawData.isEmpty() && image.loadFromData(rawData);
+        if (!self) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, coord, key, rawData, gen, image, ok]() {
+                if (!self || self->generation_ != gen) {
+                    return;
+                }
+                self->decoding_.remove(key);
+                if (!ok) {
+                    self->noteTileFailure(key);
+                    emit self->tileFailed(coord, QStringLiteral("decode failed"));
+                    self->notifyLoadCompleted(key, coord);
+                    self->drainPendingQueue();
+                    return;
+                }
+                self->saveToDisk(coord, rawData);
+                self->failedRequests_.remove(key);
+                self->memoryCache_.insert(key, new QImage(image));
+                emit self->tileReady(coord, image);
+                self->notifyLoadCompleted(key, coord);
+                self->drainPendingQueue();
+            },
+            Qt::QueuedConnection);
+    });
+}
+
 void XYZTileSource::completeTileLoad(const TileCoord& coord, const QString& key,
                                      const QByteArray& rawData, const QString& networkError)
 {
@@ -1410,6 +1523,13 @@ void XYZTileSource::completeTileLoad(const TileCoord& coord, const QString& key,
         // 临时性失败（超时 / 限流 / 网络抖动）按退避重试，而不是永久拉黑该瓦片。
         noteTileFailure(key);
         emit tileFailed(coord, networkError);
+        notifyLoadCompleted(key, coord);
+        drainPendingQueue();
+        return;
+    }
+    if (focusZ_ >= 0 && coord.z != focusZ_) {
+        // 已切换到其它渲染层级：旧层级回包只落盘缓存，不再消耗解码与上传资源。
+        saveToDisk(coord, rawData);
         notifyLoadCompleted(key, coord);
         drainPendingQueue();
         return;
@@ -1441,14 +1561,10 @@ void XYZTileSource::completeTileLoad(const TileCoord& coord, const QString& key,
         // 磁盘缓存保存原始 PBF，切换 DPR 时可重新光栅化。
         saveToDisk(coord, rawData);
     } else {
-        if (rawData.isEmpty() || !image.loadFromData(rawData)) {
-            noteTileFailure(key);
-            emit tileFailed(coord, QStringLiteral("decode failed"));
-            notifyLoadCompleted(key, coord);
-            drainPendingQueue();
-            return;
-        }
-        saveToDisk(coord, rawData);
+        // 栅格瓦片解码（PNG/JPEG 等）放到线程池，避免 UI 线程集中解码卡顿。
+        dispatchRasterDecode(coord, key, rawData);
+        drainPendingQueue();
+        return;
     }
 
     failedRequests_.remove(key);

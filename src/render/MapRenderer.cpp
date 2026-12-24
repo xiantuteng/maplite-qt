@@ -460,12 +460,17 @@ bool MapRenderer::initialize(QOpenGLFunctions_3_3_Core* gl)
     initCelestialCatalog();
     // 检测各向异性过滤扩展，供高分屏倾斜视角下保持文字/纹理清晰。
     anisotropySupported_ = false;
+    maxAnisotropy_ = 0.0f;
     GLint numExtensions = 0;
     gl_->glGetIntegerv(GL_NUM_EXTENSIONS, &numExtensions);
     for (GLint i = 0; i < numExtensions; ++i) {
         const auto* ext = reinterpret_cast<const char*>(gl_->glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
         if (ext && std::strstr(ext, "GL_EXT_texture_filter_anisotropic")) {
             anisotropySupported_ = true;
+            // 只查询一次最大各向异性值，避免每张瓦片上传时触发同步状态查询。
+            GLfloat maxAniso = 1.f;
+            gl_->glGetFloatv(0x84FF /*GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT*/, &maxAniso);
+            maxAnisotropy_ = std::min<GLfloat>(8.f, maxAniso);
             break;
         }
     }
@@ -509,6 +514,13 @@ void MapRenderer::release()
     destroyMesh(atmosphereMesh_);
     destroyMesh(northCapMesh_);
     destroyMesh(southCapMesh_);
+    if (placeholderTexture_.id) {
+        destroyTexture(placeholderTexture_);
+    }
+    placeholderTexture_ = {};
+    deferredTileUploads_ = false;
+    inlineUploadsThisFrame_ = 0;
+    motionBaseZooms_.clear();
     if (starVbo_) {
         gl_->glDeleteBuffers(1, &starVbo_);
         starVbo_ = 0;
@@ -564,6 +576,71 @@ void MapRenderer::release()
 
     ready_ = false;
     gl_ = nullptr;
+    maxAnisotropy_ = 0.0f;
+    anisotropySupported_ = false;
+}
+
+void MapRenderer::setMotionActive(bool active)
+{
+    if (motionActive_ == active) {
+        return;
+    }
+    if (active) {
+        // 记录进入运动期的当前层级：放大方向运动期间锁定该层级，
+        // 仅在离开静止窗口后切换到目标层级，避免飞行途中逐层请求瓦片。
+        motionBaseZooms_ = layerTileZooms_;
+    } else {
+        motionBaseZooms_.clear();
+    }
+    motionActive_ = active;
+    vectorGl_.setMotionActive(active);
+}
+
+MapRenderer::GpuTexture* MapRenderer::ensurePlaceholderTexture()
+{
+    if (!gl_) {
+        return nullptr;
+    }
+    if (placeholderTexture_.id == 0) {
+        const int size = std::clamp(
+            static_cast<int>(std::lround(256.0 * std::min(pixelRatio_, 2.0))), 256, 512);
+        GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generateGrid(size));
+        tex.isPlaceholder = true;
+        placeholderTexture_ = tex;
+    }
+    return placeholderTexture_.id ? &placeholderTexture_ : nullptr;
+}
+
+bool MapRenderer::consumeInlineUploadBudget()
+{
+    if (inlineUploadUnlimited_) {
+        ++inlineUploadsThisFrame_;
+        return true;
+    }
+    const int maxUploads = motionActive_ ? 1 : 2;
+    if (inlineUploadsThisFrame_ >= maxUploads) {
+        return false;
+    }
+    const qint64 budgetNs = motionActive_ ? 1500000 : 2500000;
+    if (inlineUploadsThisFrame_ > 0 && inlineUploadBudgetTimer_.nsecsElapsed() >= budgetNs) {
+        return false;
+    }
+    ++inlineUploadsThisFrame_;
+    return true;
+}
+
+void MapRenderer::cancelTileFades()
+{
+    for (auto it = textureCache_.begin(); it != textureCache_.end(); ++it) {
+        GpuTexture& tex = it.value();
+        if (tex.prevId) {
+            if (gl_) {
+                gl_->glDeleteTextures(1, &tex.prevId);
+            }
+            tex.prevId = 0;
+        }
+        tex.fading = false;
+    }
 }
 
 void MapRenderer::destroyTexture(GpuTexture& tex)
@@ -631,7 +708,7 @@ void MapRenderer::updateTileTexture(const QString& layerId, const TileCoord& coo
     next.lastUsed = ++useClock_;
     auto it = textureCache_.find(key);
     if (it != textureCache_.end()) {
-        if (tileFadeDurationMs_ > 0 && it.value().id != 0) {
+        if (tileFadeEnabled() && it.value().id != 0) {
             if (it.value().prevId) {
                 gl_->glDeleteTextures(1, &it.value().prevId);
             }
@@ -644,7 +721,7 @@ void MapRenderer::updateTileTexture(const QString& layerId, const TileCoord& coo
             it.value() = next;
         }
     } else {
-        if (tileFadeDurationMs_ > 0) {
+        if (tileFadeEnabled()) {
             next.fading = true;
             next.fadeStartMs = fadeTimer_.elapsed();
         }
@@ -654,6 +731,8 @@ void MapRenderer::updateTileTexture(const QString& layerId, const TileCoord& coo
 
 void MapRenderer::clearTileTextures()
 {
+    layerTileZooms_.clear();
+    motionBaseZooms_.clear();
     if (!gl_) {
         textureCache_.clear();
         return;
@@ -686,7 +765,7 @@ void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, con
                                       const QSize& vp, const Coordinate& origin, double priority,
                                       const QString& dstProjection)
 {
-    if (!activeSource_ || !screenLabelsEnabled_) {
+    if (!activeSource_ || !screenLabelsEnabled_ || motionActive_) {
         return;
     }
     const QVector<source::TileLabel> labels = activeSource_->labelsForTile(tc);
@@ -742,7 +821,7 @@ void MapRenderer::collectTileLabels2D(const TileCoord& tc, const Extent& te, con
 void MapRenderer::collectTileLabels3D(const TileCoord& tc, const Extent& te, const QMatrix4x4& mvp,
                                       const QSize& vp, const QVector3D& eye, double priority)
 {
-    if (!activeSource_ || !screenLabelsEnabled_) {
+    if (!activeSource_ || !screenLabelsEnabled_ || motionActive_) {
         return;
     }
     const QVector<source::TileLabel> labels = activeSource_->labelsForTile(tc);
@@ -906,13 +985,9 @@ MapRenderer::GpuTexture MapRenderer::uploadTexture(const QImage& image)
     gl_->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, img.width(), img.height(), 0, GL_RGBA,
                       GL_UNSIGNED_BYTE, img.constBits());
     gl_->glGenerateMipmap(GL_TEXTURE_2D);
-    if (anisotropySupported_) {
-        GLfloat maxAniso = 1.f;
-        gl_->glGetFloatv(0x84FF /*GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT*/, &maxAniso);
-        const GLfloat aniso = std::min<GLfloat>(8.f, maxAniso);
-        if (aniso > 1.f) {
-            gl_->glTexParameterf(GL_TEXTURE_2D, 0x84FE /*GL_TEXTURE_MAX_ANISOTROPY_EXT*/, aniso);
-        }
+    if (anisotropySupported_ && maxAnisotropy_ > 1.f) {
+        gl_->glTexParameterf(GL_TEXTURE_2D, 0x84FE /*GL_TEXTURE_MAX_ANISOTROPY_EXT*/,
+                             maxAnisotropy_);
     }
     t.w = img.width();
     t.h = img.height();
@@ -1574,6 +1649,7 @@ void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
         fadeTimer_.start();
     }
     const qint64 nowMs = fadeTimer_.elapsed();
+    const bool fadeEnabled = tileFadeEnabled();
 
     const View* view = map.view();
     const Coordinate ll = proj::transform(view->center(), view->projectionCode(),
@@ -1619,7 +1695,15 @@ void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
 
     // 2. Textured globe tiles (aligned with View::kMaxZoom / TileGrid maxZoom = 22)
     // 栅格底图可通过缩放偏移请求更低层级瓦片，放大显示以获得更大的注记文字。
-    const int z = std::clamp(visibleZoom(map) - static_cast<int>(std::lround(tileZoomBias_)), 1, 22);
+    int z = std::clamp(visibleZoom(map) - static_cast<int>(std::lround(tileZoomBias_)), 1, 22);
+    if (motionActive_) {
+        auto baseIt = motionBaseZooms_.find(activeLayerKey_);
+        if (baseIt == motionBaseZooms_.end()) {
+            motionBaseZooms_.insert(activeLayerKey_, z);
+        } else if (z > baseIt.value()) {
+            z = baseIt.value();
+        }
+    }
     const TileGrid grid = TileGrid::createForProjection(QStringLiteral("EPSG:3857"));
     const int maxTileIdx = (1 << z) - 1;
     const Coordinate merc = proj::fromLonLat(ll.x, ll.y);
@@ -1630,6 +1714,7 @@ void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
     if (activeSource_) {
         activeSource_->setFocusTile(z, centerTileX, centerTileY);
     }
+    layerTileZooms_.insert(activeLayerKey_, z);
 
     const bool hasTerrain = terrain_ && terrain_->isValid() && view->pitch() > 10.0;
     if (hasTerrain) {
@@ -1767,55 +1852,60 @@ void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
     // plus detailed patches around the camera center.
     auto ensureTileTexture = [&](const TileCoord& tc, double dist2) -> GpuTexture* {
         const QString tKey = textureKeyFor(tc, activeLayerKey_);
-        if (activeSource_) {
-            auto it = textureCache_.find(tKey);
-            if (it == textureCache_.end()) {
-                QImage img = activeSource_->getMemoryCachedTile(tc);
-                if (!img.isNull()) {
-                    GpuTexture tex = uploadTexture(img);
-                    tex.isPlaceholder = false;
-                    tex.lastUsed = ++useClock_;
-                    if (tileFadeDurationMs_ > 0) {
-                        tex.fading = true;
-                        tex.fadeStartMs = nowMs;
-                    }
-                    textureCache_.insert(tKey, tex);
-                } else {
-                    GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(
-                        tc, tilePixelSize(), labelScale_));
-                    tex.isPlaceholder = true;
-                    tex.lastUsed = ++useClock_;
-                    textureCache_.insert(tKey, tex);
-                    activeSource_->requestTile(tc, dist2);
-                }
-            } else if (it->isPlaceholder) {
-                it->lastUsed = ++useClock_;
-                QImage img = activeSource_->getMemoryCachedTile(tc);
-                if (!img.isNull()) {
-                    GpuTexture& cur = it.value();
-                    GpuTexture next = uploadTexture(img);
-                    next.isPlaceholder = false;
-                    next.lastUsed = ++useClock_;
-                    if (tileFadeDurationMs_ > 0 && cur.id != 0) {
-                        if (cur.prevId) {
-                            gl_->glDeleteTextures(1, &cur.prevId);
-                        }
-                        next.prevId = cur.id;
-                        next.fading = true;
-                        next.fadeStartMs = nowMs;
-                        cur = next;
-                    } else {
-                        destroyTexture(cur);
-                        cur = next;
-                    }
-                } else {
-                    activeSource_->requestTile(tc, dist2);
-                }
-            } else {
-                it->lastUsed = ++useClock_;
-            }
+        if (!activeSource_) {
+            return nullptr;
         }
         auto it = textureCache_.find(tKey);
+        if (it == textureCache_.end()) {
+            QImage img = activeSource_->getMemoryCachedTile(tc);
+            if (!img.isNull() && consumeInlineUploadBudget()) {
+                GpuTexture tex = uploadTexture(img);
+                tex.isPlaceholder = false;
+                tex.lastUsed = ++useClock_;
+                if (fadeEnabled) {
+                    tex.fading = true;
+                    tex.fadeStartMs = nowMs;
+                }
+                it = textureCache_.insert(tKey, tex);
+            } else {
+                if (!img.isNull()) {
+                    deferredTileUploads_ = true;
+                } else {
+                    activeSource_->requestTile(tc, dist2);
+                }
+                return ensurePlaceholderTexture();
+            }
+        } else if (it->isPlaceholder) {
+            it->lastUsed = ++useClock_;
+            QImage img = activeSource_->getMemoryCachedTile(tc);
+            if (!img.isNull() && consumeInlineUploadBudget()) {
+                GpuTexture& cur = it.value();
+                GpuTexture next = uploadTexture(img);
+                next.isPlaceholder = false;
+                next.lastUsed = ++useClock_;
+                if (fadeEnabled && cur.id != 0) {
+                    if (cur.prevId) {
+                        gl_->glDeleteTextures(1, &cur.prevId);
+                    }
+                    next.prevId = cur.id;
+                    next.fading = true;
+                    next.fadeStartMs = nowMs;
+                    cur = next;
+                } else {
+                    destroyTexture(cur);
+                    cur = next;
+                }
+            } else {
+                if (!img.isNull()) {
+                    deferredTileUploads_ = true;
+                } else {
+                    activeSource_->requestTile(tc, dist2);
+                }
+            }
+        } else {
+            it->lastUsed = ++useClock_;
+        }
+        it = textureCache_.find(tKey);
         return (it != textureCache_.end()) ? &it.value() : nullptr;
     };
 
@@ -1834,7 +1924,7 @@ void MapRenderer::drawGlobe3DForLayer(const Map& map, const MapCamera& camera)
         }
 
         if (!tex->isPlaceholder) {
-            if (tex->fading && tileFadeDurationMs_ > 0) {
+            if (tex->fading && fadeEnabled) {
                 const float t = std::clamp(
                     static_cast<float>(nowMs - tex->fadeStartMs)
                         / static_cast<float>(tileFadeDurationMs_),
@@ -2013,6 +2103,7 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
         fadeTimer_.start();
     }
     const qint64 nowMs = fadeTimer_.elapsed();
+    const bool fadeEnabled = tileFadeEnabled();
     const View* view = map.view();
     const QString viewProj = view->projectionCode();
     const QString mercProj = activeLayerProjection_.trimmed().isEmpty()
@@ -2139,6 +2230,17 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
         }
     }
 
+    if (motionActive_) {
+        // 放大方向运动期锁定进入运动时的层级：复用已有瓦片 GL 放大，
+        // 不随连续缩放逐层请求新瓦片；离开静止窗口后再切换目标层级。
+        auto baseIt = motionBaseZooms_.find(activeLayerKey_);
+        if (baseIt == motionBaseZooms_.end()) {
+            motionBaseZooms_.insert(activeLayerKey_, z);
+        } else if (z > baseIt.value()) {
+            z = baseIt.value();
+        }
+    }
+
     int minX = 0, maxX = 0, minY = 0, maxY = 0;
     grid.tileRangeForExtent(srcExt, z, minX, maxX, minY, maxY);
 
@@ -2195,6 +2297,7 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
         }
     }
     activeSource_->setFocusTile(z, focusTileX, centerTileY);
+    layerTileZooms_.insert(activeLayerKey_, z);
 
     struct PrioritizedTile {
         TileCoord coord; // canonical tile coord for fetching / cache keys
@@ -2682,6 +2785,9 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
                                  .arg(isReprojected ? viewProj : QString());
         auto it = terrain2DMeshCache_.find(mKey);
         if (it == terrain2DMeshCache_.end()) {
+            if (motionActive_) {
+                return nullptr; // 运动期不新建地形网格，回退到平面四边形，停手后补全
+            }
             if (terrainMeshBuildBudgetMs_ > 0.0 && terrainMeshesBuiltThisFrame > 0
                 && static_cast<double>(terrainMeshBuildNanos) * 1e-6
                     >= terrainMeshBuildBudgetMs_) {
@@ -2899,32 +3005,44 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
         auto texIt = textureCache_.find(key);
         if (texIt == textureCache_.end()) {
             QImage img = activeSource_->getMemoryCachedTile(tc);
-            if (!img.isNull()) {
+            if (!img.isNull() && consumeInlineUploadBudget()) {
                 GpuTexture tex = uploadTexture(img);
                 tex.isPlaceholder = false;
                 tex.lastUsed = ++useClock_;
-                if (tileFadeDurationMs_ > 0) {
+                if (fadeEnabled) {
                     tex.fading = true;
                     tex.fadeStartMs = nowMs;
                 }
                 texIt = textureCache_.insert(key, tex);
             } else {
-                GpuTexture tex = uploadTexture(source::ProceduralTileGenerator::generate(
-                    tc, tilePixelSize(), labelScale_));
-                tex.isPlaceholder = true;
-                tex.lastUsed = ++useClock_;
-                texIt = textureCache_.insert(key, tex);
-                activeSource_->requestTile(tc, item.dist2);
+                if (!img.isNull()) {
+                    // 内存缓存已有数据但本帧上传预算已用完：下一帧继续（调用方续帧）。
+                    deferredTileUploads_ = true;
+                } else {
+                    activeSource_->requestTile(tc, item.dist2);
+                }
+                if (screenLabelsEnabled_ && activeSource_) {
+                    collectTileLabels2D(tc, te, mvp, vp, c, item.dist2, viewProj);
+                }
+                // 不再在渲染线程逐瓦片生成占位位图：优先祖先/子瓦片预览，否则共享占位网格。
+                const bool drewPreview =
+                    tilePreviewEnabled_ && drawCachedPreview(tc, te, wrapOffsetX);
+                if (!drewPreview) {
+                    if (GpuTexture* ph = ensurePlaceholderTexture()) {
+                        drawQuad(te, ph->id, 0.f, 0.f, 1.f, 1.f, 1.f);
+                    }
+                }
+                continue;
             }
         } else if (texIt->isPlaceholder) {
             texIt->lastUsed = ++useClock_;
             QImage img = activeSource_->getMemoryCachedTile(tc);
-            if (!img.isNull()) {
+            if (!img.isNull() && consumeInlineUploadBudget()) {
                 GpuTexture& cur = texIt.value();
                 GpuTexture next = uploadTexture(img);
                 next.isPlaceholder = false;
                 next.lastUsed = ++useClock_;
-                if (tileFadeDurationMs_ > 0 && cur.id != 0) {
+                if (fadeEnabled && cur.id != 0) {
                     if (cur.prevId) {
                         gl_->glDeleteTextures(1, &cur.prevId);
                     }
@@ -2937,8 +3055,12 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
                     cur = next;
                 }
             } else {
-                // Re-prioritize still-loading tiles toward the current map center.
-                activeSource_->requestTile(tc, item.dist2);
+                if (!img.isNull()) {
+                    deferredTileUploads_ = true;
+                } else {
+                    // Re-prioritize still-loading tiles toward the current map center.
+                    activeSource_->requestTile(tc, item.dist2);
+                }
             }
         } else {
             texIt->lastUsed = ++useClock_;
@@ -2948,7 +3070,7 @@ void MapRenderer::drawTiles2DForLayer(const Map& map, const MapCamera& camera)
         }
         GpuTexture& curTex = texIt.value();
         if (!curTex.isPlaceholder) {
-            if (curTex.fading && tileFadeDurationMs_ > 0) {
+            if (curTex.fading && fadeEnabled) {
                 const float t = std::clamp(
                     static_cast<float>(nowMs - curTex.fadeStartMs)
                         / static_cast<float>(tileFadeDurationMs_),
@@ -3235,6 +3357,13 @@ void MapRenderer::render(const Map& map, const MapCamera& camera)
     }
     frameStartClock_ = useClock_;
     screenLabels_.clear();
+    deferredTileUploads_ = false;
+    inlineUploadsThisFrame_ = 0;
+    inlineUploadBudgetTimer_.start();
+    if (motionActive_) {
+        // 运动降级：立即结束遗留淡入，释放备份纹理，避免运动帧额外双绘。
+        cancelTileFades();
+    }
     const bool mode3d = map.view()->mode() == ViewMode::Mode3D;
     gl_->glClearColor(mode3d ? 0.01f : 0.08f, mode3d ? 0.02f : 0.12f,
                       mode3d ? 0.05f : 0.18f, 1.f);

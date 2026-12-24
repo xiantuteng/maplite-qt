@@ -313,6 +313,7 @@ void VectorGlRenderer::clearCaches()
         }
     }
     meshCache_.clear();
+    motionKeyMap_.clear();
     clearPatternTextures();
 }
 
@@ -827,18 +828,41 @@ VectorGlRenderer::MeshEntry& VectorGlRenderer::ensureMesh(
 {
     Q_UNUSED(map);
     Q_UNUSED(feature);
-    QString key = featureKey;
-    key += QLatin1Char('|');
-    key += QString::number(styleIndex);
-    key += QLatin1Char('|');
-    key += QString::number(reinterpret_cast<quintptr>(&geometry), 16);
-    key += QLatin1Char('|');
+    QString prefix = featureKey;
+    prefix += QLatin1Char('|');
+    prefix += QString::number(styleIndex);
+    prefix += QLatin1Char('|');
+    prefix += QString::number(reinterpret_cast<quintptr>(&geometry), 16);
+    prefix += QLatin1Char('|');
+    if (motionActive_) {
+        // 运动期：复用同一要素已缓存的任意 LOD，避免随连续缩放步长每帧重建。
+        auto m = motionKeyMap_.constFind(prefix);
+        if (m != motionKeyMap_.constEnd()) {
+            auto cached = meshCache_.find(m.value());
+            if (cached != meshCache_.end()) {
+                cached.value().lastUsed = ++useClock_;
+                return cached.value();
+            }
+            motionKeyMap_.erase(m);
+        }
+        for (auto it = meshCache_.begin(); it != meshCache_.end(); ++it) {
+            if (it.key().startsWith(prefix)) {
+                it.value().lastUsed = ++useClock_;
+                motionKeyMap_.insert(prefix, it.key());
+                return it.value();
+            }
+        }
+    }
+    QString key = prefix;
     key += QString::number(std::llround(ctx.fillStep * 100.0));
     key += QLatin1Char('|');
     key += QString::number(ctx.terrainRevision);
     auto it = meshCache_.find(key);
     if (it != meshCache_.end()) {
         it.value().lastUsed = ++useClock_;
+        if (motionActive_) {
+            motionKeyMap_.insert(prefix, key);
+        }
         return it.value();
     }
     MeshEntry entry;
@@ -848,6 +872,9 @@ VectorGlRenderer::MeshEntry& VectorGlRenderer::ensureMesh(
     buildFillMesh(entry, style, geometry, ctx, anchorX, anchorY);
     buildLineMesh(entry, style, geometry, ctx, anchorX, anchorY);
     auto inserted = meshCache_.insert(key, entry);
+    if (motionActive_) {
+        motionKeyMap_.insert(prefix, key);
+    }
     return inserted.value();
 }
 

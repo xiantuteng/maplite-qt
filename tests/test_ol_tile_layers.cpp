@@ -95,9 +95,10 @@ void TestOlTileLayers::mapWidgetCompilesLayerConfigs()
     QCOMPARE(cfg.at(1).minZoom, 5.0);
     QCOMPARE(cfg.at(1).maxZoom, 12.0);
     // Shared source requested once even if both layers ask for the same tile.
+    // 栅格解码在线程池中异步完成。
     overlaySource->requestTile(TileCoord{2, 1, 1});
-    QCoreApplication::processEvents();
-    QVERIFY(!overlaySource->getMemoryCachedTile(TileCoord{2, 1, 1}).isNull());
+    QTRY_VERIFY_WITH_TIMEOUT(!overlaySource->getMemoryCachedTile(TileCoord{2, 1, 1}).isNull(),
+                             2000);
 
     w.map()->removeLayer(QStringLiteral("shared"));
     QCOMPARE(w.tileLayerConfigs().size(), 2);

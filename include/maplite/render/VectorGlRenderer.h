@@ -56,6 +56,19 @@ public:
     }
     void setEnabled(bool enabled) { enabled_ = enabled; }
     bool enabled() const { return enabled_; }
+    /**
+     * 交互/动画期冻结网格重建：复用已缓存网格（忽略连续变化的细分步长与地形版本），
+     * 停手后恢复按最新参数重建。
+     */
+    void setMotionActive(bool active)
+    {
+        if (motionActive_ == active) {
+            return;
+        }
+        motionActive_ = active;
+        motionKeyMap_.clear();
+    }
+    bool motionActive() const { return motionActive_; }
 
     /** 本帧是否由 GL 绘制了线/面几何（MapWidget 据此仅叠加点符号与注记）。 */
     bool drawnThisFrame() const { return drawnThisFrame_; }
@@ -124,8 +137,11 @@ private:
     bool ready_ = false;
     bool enabled_ = true;
     bool drawnThisFrame_ = false;
+    bool motionActive_ = false;
     std::shared_ptr<source::TerrainSource> terrain_;
     double verticalExaggeration_ = 1.5;
+    /** 运动期 feature/style/geometry 前缀 → 复用的 meshCache_ key。 */
+    QHash<QString, QString> motionKeyMap_;
 
     GLuint progFill_ = 0;
     GLuint progLine_ = 0;

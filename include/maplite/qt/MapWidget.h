@@ -73,8 +73,10 @@ public:
     render::MapRenderer* renderer() { return &renderer_; }
     /** 按 Map 图层栈（含 LayerGroup 递归）编译出的瓦片图层渲染配置。 */
     QVector<render::MapRenderer::TileLayerConfig> tileLayerConfigs() const;
-    /** 请求下一帧重绘（多次调用由 Qt 合并到一次 paintGL）。 */
-    void requestRender() { update(); }
+    /** 请求下一帧重绘：合并脏标记并按显示刷新节拍调度，至多每刷新周期绘制一次。 */
+    void requestRender();
+    /** 当前是否处于交互/动画降级状态（拖拽、惯性、飞行动画或停手后的短暂稳定窗口）。 */
+    bool isMotionActive() const { return motionActive_; }
 
     // ---- 无障碍辅助（REQ-UI-05）------------------------------------------
     /** 可在状态栏/屏幕阅读器播报的地图摘要（视图、图层数、要素数）。 */
@@ -374,6 +376,14 @@ private:
     float sampleElevation(double lon, double lat) const;
     void onAnimationTick();
     void ensureAnimTimerRunning();
+    // 帧调度
+    void scheduleFrame();
+    void onFrameTimer();
+    void updateFrameInterval();
+    double currentRefreshRate() const;
+    // 交互/动画运动降级
+    void markMotion();
+    void onMotionSettled();
 
     Map* map_ = nullptr;
     bool scaleLineEnabled_ = false;
@@ -395,13 +405,15 @@ private:
     qreal lastEffectivePixelRatio_ = -1.0;
     bool glReady_ = false;
     bool tileTexturesDirty_ = false;
-    bool fadeRepaintScheduled_ = false;
     struct PendingTile {
         QString layerId;
+        QString key;
         TileCoord coord;
         QImage image;
+        quint64 order = 0;
     };
     QHash<QString, PendingTile> pendingTileTextures_;
+    quint64 pendingTileSeq_ = 0;
     QSet<const source::TileSource*> watchedTileSources_;
     ControlHost* controlHost_ = nullptr;
     ScaleLineWidget* scaleLineWidget_ = nullptr;
@@ -431,7 +443,6 @@ private:
     bool inertiaActive_ = false;
     double cameraElevation_ = 0.0; // 倾斜 2D 相机离地高度；拖拽/惯性期间冻结，空闲时平滑逼近
     double dragGroundZ_ = 0.0;     // 本次拖拽锁定的地面拾取高度，避免拖动中平面抖动
-    bool elevationSettleScheduled_ = false;
     double inertiaVelX_ = 0.0;
     double inertiaVelY_ = 0.0;
     QElapsedTimer dragTimer_;
@@ -449,6 +460,18 @@ private:
 
     QTimer animTimer_;
     QElapsedTimer animTickTimer_;
+    // 统一帧调度：脏请求合并且对齐显示刷新周期，避免事件洪峰驱动突发重绘。
+    QTimer frameTimer_;
+    QElapsedTimer frameCadenceClock_;
+    qint64 frameIntervalNs_ = 16666667;
+    qint64 lastFrameStartNs_ = -1;
+    bool framePending_ = false;
+    bool frameScheduled_ = false;
+    bool painting_ = false;
+    // 交互/动画降级状态：停止交互后延迟 kMotionSettleMs 再恢复完整质量。
+    static constexpr int kMotionSettleMs = 150;
+    bool motionActive_ = false;
+    QTimer motionSettleTimer_;
     QOpenGLFunctions_3_3_Core* gl_ = nullptr;
 };
 

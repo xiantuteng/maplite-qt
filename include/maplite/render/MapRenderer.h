@@ -90,6 +90,19 @@ public:
     int tileFadeDurationMs() const { return tileFadeDurationMs_; }
     bool hasActiveTileFades() const { return activeTileFades_; }
 
+    /**
+     * 交互/动画期运动降级开关：关闭瓦片淡入、暂停屏幕空间注记收集、
+     * 冻结贴地矢量网格重建、不再新建 2D 地形网格。恢复后自动补全质量。
+     */
+    void setMotionActive(bool active);
+    bool motionActive() const { return motionActive_; }
+    /** 指定图层最近一次渲染使用的瓦片层级（未渲染时为 -1），用于过滤过期瓦片。 */
+    int layerTileZoom(const QString& layerId) const { return layerTileZooms_.value(layerId, -1); }
+    /** 上一帧是否因上传预算而推迟了纹理上传（调用方据此续帧）。 */
+    bool hasDeferredTileUploads() const { return deferredTileUploads_; }
+    /** 离屏导出等一次性渲染可关闭绘制期上传预算，保证单帧内补齐缓存瓦片纹理。 */
+    void setInlineUploadUnlimited(bool unlimited) { inlineUploadUnlimited_ = unlimited; }
+
     /** Replace or insert the cached GPU texture for a tile (must be called with GL context current). */
     void updateTileTexture(const TileCoord& coord, const QImage& image);
     /** 按图层 id 更新瓦片纹理（多瓦片图层栈使用）。 */
@@ -216,6 +229,14 @@ private:
     GpuTexture uploadTexture(const QImage& image);
     void destroyTexture(GpuTexture& tex);
     void destroyMesh(GpuMesh& mesh);
+    /** 运动期/淡入关闭时瓦片是否执行淡入动画。 */
+    bool tileFadeEnabled() const { return tileFadeDurationMs_ > 0 && !motionActive_; }
+    /** 立即结束所有进行中的瓦片淡入（释放 prevId 备份纹理）。 */
+    void cancelTileFades();
+    /** 共享占位网格纹理（懒加载，单张复用于所有未加载瓦片）。 */
+    GpuTexture* ensurePlaceholderTexture();
+    /** 绘制期临时内存瓦片上传预算：每帧少量、超预算推迟到下一帧。 */
+    bool consumeInlineUploadBudget();
 
     struct CelestialObject {
         QString id;
@@ -308,7 +329,16 @@ private:
     double labelScale_ = 1.0;
     double tileZoomBias_ = 0.0;
     bool screenLabelsEnabled_ = true;
+    bool motionActive_ = false;
+    QHash<QString, int> layerTileZooms_;
+    QHash<QString, int> motionBaseZooms_;
+    bool deferredTileUploads_ = false;
+    bool inlineUploadUnlimited_ = false;
+    int inlineUploadsThisFrame_ = 0;
+    QElapsedTimer inlineUploadBudgetTimer_;
+    GpuTexture placeholderTexture_;
     bool anisotropySupported_ = false;
+    GLfloat maxAnisotropy_ = 0.0f;
     QVector<ScreenLabel> screenLabels_;
 
     QHash<QString, GpuTexture> textureCache_;

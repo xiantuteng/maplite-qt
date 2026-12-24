@@ -8,8 +8,10 @@
 #include <QFile>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QThreadPool>
 #include <QUrl>
 #include <QtMath>
 #include <algorithm>
@@ -753,14 +755,15 @@ void OnlineTerrainSource::onNetworkFinished()
     };
     const quint64 key = tileKey(tc);
     const uint64_t replyGen = reply->property("mlqt_gen").toULongLong();
-    inflight_.remove(key);
 
     if (replyGen != generation_) {
+        inflight_.remove(key);
         drainPendingQueue();
         return;
     }
 
     if (reply->error() != QNetworkReply::NoError) {
+        inflight_.remove(key);
         failedKeys_.insert(key);
         emit tileFailed(tc, reply->errorString());
         drainPendingQueue();
@@ -768,20 +771,36 @@ void OnlineTerrainSource::onNetworkFinished()
     }
 
     const QByteArray data = reply->readAll();
-    QImage img = QImage::fromData(data, "PNG");
-    if (img.isNull()) {
-        failedKeys_.insert(key);
-        emit tileFailed(tc, QStringLiteral("Invalid terrain PNG data"));
-        drainPendingQueue();
-        return;
-    }
-
-    storeDecodedTile(tc, img);
-    if (ensureCacheOpen()) {
-        mbtilesCache_.putRawTile(tc, data);
-    }
-    emit tileReady(tc);
-    drainPendingQueue();
+    const uint64_t gen = generation_;
+    QPointer<OnlineTerrainSource> self(this);
+    // PNG 解码放到线程池，避免多块地形同时返回时在 UI 线程连续解压卡顿。
+    QThreadPool::globalInstance()->start([self, tc, key, data, gen]() {
+        const QImage img = QImage::fromData(data, "PNG");
+        if (!self) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, tc, key, data, gen, img]() {
+                if (!self || self->generation_ != gen) {
+                    return;
+                }
+                self->inflight_.remove(key);
+                if (img.isNull()) {
+                    self->failedKeys_.insert(key);
+                    emit self->tileFailed(tc, QStringLiteral("Invalid terrain PNG data"));
+                    self->drainPendingQueue();
+                    return;
+                }
+                self->storeDecodedTile(tc, img);
+                if (self->ensureCacheOpen()) {
+                    self->mbtilesCache_.putRawTile(tc, data);
+                }
+                emit self->tileReady(tc);
+                self->drainPendingQueue();
+            },
+            Qt::QueuedConnection);
+    });
 }
 
 const OnlineTerrainSource::CachedTerrainTile* OnlineTerrainSource::cachedTile(int z, int x, int y) const

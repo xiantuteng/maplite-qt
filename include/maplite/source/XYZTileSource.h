@@ -144,6 +144,7 @@ public:
 private slots:
     void onNetworkFinished();
     void processNextDiskTile();
+    void processFallbackTiles();
 
 private:
     struct PendingRequest {
@@ -174,6 +175,8 @@ private:
     void storeLabels(const TileCoord& coord, const format::MvtTile& tile);
     void dispatchVectorDecode(const TileCoord& coord, const QString& key,
                               const QByteArray& rawData, bool saveRawToDisk);
+    void dispatchRasterDecode(const TileCoord& coord, const QString& key,
+                              const QByteArray& rawData);
     QString styleCachePath(const QString& resolvedUrl) const;
     void cancelStyleFetch();
     void fetchStyleIfNeeded();
@@ -210,6 +213,9 @@ private:
     QList<PendingRequest> pendingDiskQueue_;
     QSet<QString> pendingDiskKeys_;
     bool diskTimerScheduled_ = false;
+    QList<TileCoord> fallbackQueue_;
+    QSet<QString> fallbackQueued_;
+    QTimer* fallbackTimer_ = nullptr;
     int focusZ_ = -1;
     double focusTileX_ = 0.0;
     double focusTileY_ = 0.0;
