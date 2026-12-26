@@ -238,6 +238,8 @@ public:
     double snapTolerancePx() const { return snapTolerancePx_; }
     bool isDragging() const { return dragging_; }
     QString activeFeatureId() const { return activeId_; }
+    int activeRingIndex() const { return activeRing_; }
+    int activePointIndex() const { return activePoint_; }
 
     bool handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
                            Qt::KeyboardModifiers modifiers) override;
@@ -252,6 +254,9 @@ signals:
 
 private:
     bool findVertex(const QPointF& pixel, QString* featureId, int* ringIndex, int* pointIndex) const;
+    bool insertVertexAtMidpoint(const QPointF& pixel, QString* featureId, int* ringIndex,
+                                int* pointIndex);
+    bool deleteVertex(const QString& featureId, int ringIndex, int pointIndex);
     QPointer<source::VectorSource> target_;
     QPointer<source::VectorSource> snapSource_;
     double tolerancePx_ = 6.0;

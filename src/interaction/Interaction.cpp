@@ -875,24 +875,182 @@ bool ModifyInteraction::findVertex(const QPointF& pixel, QString* featureId, int
     return found;
 }
 
-bool ModifyInteraction::handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
-                                          Qt::KeyboardModifiers)
+bool ModifyInteraction::insertVertexAtMidpoint(const QPointF& pixel, QString* featureId,
+                                               int* ringIndex, int* pointIndex)
 {
-    if (!this->active() || !map_ || !target_ || button != Qt::LeftButton) {
+    if (!map_ || !target_) {
+        return false;
+    }
+    const double tolPx = std::max(6.0, tolerancePx_ * 0.85);
+    double bestDist = tolPx + 1e-9;
+    std::shared_ptr<Feature> bestFeature;
+    int bestRing = -1;
+    int bestInsertIdx = -1;
+    Coordinate bestMid;
+
+    auto testSegment = [&](const std::shared_ptr<Feature>& f, int ring, int insertIdx,
+                           const Coordinate& a, const Coordinate& b) {
+        const Coordinate mid((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
+        const QPointF mp = map_->getPixelFromCoordinate(mid);
+        const double d = std::hypot(mp.x() - pixel.x(), mp.y() - pixel.y());
+        if (d < bestDist) {
+            bestDist = d;
+            bestFeature = f;
+            bestRing = ring;
+            bestInsertIdx = insertIdx;
+            bestMid = mid;
+        }
+    };
+
+    for (const auto& f : target_->features()) {
+        if (!f || !f->geometry()) {
+            continue;
+        }
+        const geom::Geometry& g = *f->geometry();
+        if (g.type() == GeometryType::LineString) {
+            const auto& coords = static_cast<const geom::LineString&>(g).coordinates();
+            for (int i = 0; i + 1 < coords.size(); ++i) {
+                testSegment(f, -1, i + 1, coords.at(i), coords.at(i + 1));
+            }
+        } else if (g.type() == GeometryType::Polygon) {
+            const auto& rings = static_cast<const geom::Polygon&>(g).rings();
+            for (int r = 0; r < rings.size(); ++r) {
+                const auto& ring = rings.at(r);
+                const bool closed = ring.size() >= 3
+                    && ring.first().distance2D(ring.last()) <= 1e-9;
+                const int segCount = closed ? (ring.size() - 1) : (ring.size() - 1);
+                for (int i = 0; i < segCount; ++i) {
+                    testSegment(f, r, i + 1, ring.at(i), ring.at(i + 1));
+                }
+            }
+        }
+    }
+
+    if (!bestFeature || !bestFeature->geometry()) {
+        return false;
+    }
+    geom::Geometry& geom = *bestFeature->geometry();
+    if (geom.type() == GeometryType::LineString) {
+        auto& ls = static_cast<geom::LineString&>(geom);
+        auto coords = ls.coordinates();
+        if (bestInsertIdx < 0 || bestInsertIdx > coords.size()) {
+            return false;
+        }
+        coords.insert(bestInsertIdx, bestMid);
+        ls.setCoordinates(coords);
+    } else if (geom.type() == GeometryType::Polygon) {
+        auto& poly = static_cast<geom::Polygon&>(geom);
+        auto rings = poly.rings();
+        if (bestRing < 0 || bestRing >= rings.size()) {
+            return false;
+        }
+        auto& ring = rings[bestRing];
+        if (bestInsertIdx < 0 || bestInsertIdx > ring.size()) {
+            return false;
+        }
+        ring.insert(bestInsertIdx, bestMid);
+        poly.setRings(rings);
+    } else {
+        return false;
+    }
+
+    *featureId = bestFeature->id();
+    *ringIndex = bestRing;
+    *pointIndex = bestInsertIdx;
+    return true;
+}
+
+bool ModifyInteraction::deleteVertex(const QString& featureId, int ringIndex, int pointIndex)
+{
+    if (!target_) {
+        return false;
+    }
+    auto f = target_->featureById(featureId);
+    if (!f || !f->geometry()) {
+        return false;
+    }
+    geom::Geometry& geom = *f->geometry();
+    if (geom.type() == GeometryType::LineString) {
+        auto& ls = static_cast<geom::LineString&>(geom);
+        auto coords = ls.coordinates();
+        if (coords.size() <= 2 || pointIndex < 0 || pointIndex >= coords.size()) {
+            return false;
+        }
+        coords.removeAt(pointIndex);
+        ls.setCoordinates(coords);
+    } else if (geom.type() == GeometryType::Polygon) {
+        auto& poly = static_cast<geom::Polygon&>(geom);
+        auto rings = poly.rings();
+        if (ringIndex < 0 || ringIndex >= rings.size()) {
+            return false;
+        }
+        auto& ring = rings[ringIndex];
+        const bool wasClosed = ring.size() >= 3
+            && ring.first().distance2D(ring.last()) <= 1e-9;
+        const int distinctCount = wasClosed ? (ring.size() - 1) : ring.size();
+        if (distinctCount <= 3 || pointIndex < 0 || pointIndex >= ring.size()) {
+            return false;
+        }
+        if (wasClosed && (pointIndex == 0 || pointIndex == ring.size() - 1)) {
+            ring.removeAt(ring.size() - 1);
+            ring.removeAt(0);
+            ring.append(ring.first());
+        } else {
+            ring.removeAt(pointIndex);
+        }
+        poly.setRings(rings);
+    } else {
+        return false;
+    }
+    target_->notifyFeatureChanged(featureId);
+    emit modifyChanged(featureId);
+    emit modifyEnd(featureId);
+    return true;
+}
+
+bool ModifyInteraction::handlePointerDown(const QPointF& pixel, Qt::MouseButton button,
+                                          Qt::KeyboardModifiers modifiers)
+{
+    if (!this->active() || !map_ || !target_) {
+        return false;
+    }
+    if (button == Qt::RightButton) {
+        QString id;
+        int ring = -1;
+        int index = -1;
+        if (findVertex(pixel, &id, &ring, &index)) {
+            return deleteVertex(id, ring, index);
+        }
+        return false;
+    }
+    if (button != Qt::LeftButton) {
         return false;
     }
     QString id;
     int ring = -1;
     int index = -1;
-    if (!findVertex(pixel, &id, &ring, &index)) {
-        return false;
+    if (findVertex(pixel, &id, &ring, &index)) {
+        if (modifiers.testFlag(Qt::AltModifier)) {
+            return deleteVertex(id, ring, index);
+        }
+        activeId_ = id;
+        activeRing_ = ring;
+        activePoint_ = index;
+        dragging_ = true;
+        emit modifyStart(activeId_);
+        return true;
     }
-    activeId_ = id;
-    activeRing_ = ring;
-    activePoint_ = index;
-    dragging_ = true;
-    emit modifyStart(activeId_);
-    return true;
+    if (insertVertexAtMidpoint(pixel, &id, &ring, &index)) {
+        activeId_ = id;
+        activeRing_ = ring;
+        activePoint_ = index;
+        dragging_ = true;
+        target_->notifyFeatureChanged(activeId_);
+        emit modifyStart(activeId_);
+        emit modifyChanged(activeId_);
+        return true;
+    }
+    return false;
 }
 
 bool ModifyInteraction::handlePointerMove(const QPointF& pixel, Qt::KeyboardModifiers)
@@ -959,7 +1117,17 @@ bool ModifyInteraction::handlePointerMove(const QPointF& pixel, Qt::KeyboardModi
         auto rings = p.rings();
         if (activeRing_ >= 0 && activeRing_ < rings.size() && activePoint_ >= 0
             && activePoint_ < rings[activeRing_].size()) {
-            rings[activeRing_][activePoint_] = target;
+            auto& ring = rings[activeRing_];
+            const bool wasClosed = ring.size() >= 3
+                && ring.first().distance2D(ring.last()) <= 1e-9;
+            ring[activePoint_] = target;
+            if (wasClosed) {
+                if (activePoint_ == 0) {
+                    ring[ring.size() - 1] = target;
+                } else if (activePoint_ == ring.size() - 1) {
+                    ring[0] = target;
+                }
+            }
             p.setRings(rings);
         }
     } else if (geom.type() == GeometryType::Circle) {

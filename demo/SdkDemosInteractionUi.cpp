@@ -23,6 +23,7 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QColorDialog>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -101,6 +102,144 @@ struct DemoSceneSnapshot {
     double exag = 1.0;
     bool online = false;
 };
+
+/** 几何变换记录：退出编辑演示时恢复原始几何。 */
+struct GeometryEditBackup {
+    QString featureId;
+    std::shared_ptr<maplite::geom::Geometry> geometry;
+};
+
+maplite::Coordinate transformCoord(const maplite::Coordinate& c,
+                                   const maplite::Coordinate& center,
+                                   double cosA, double sinA, double scale,
+                                   double dx, double dy)
+{
+    const double rx = (c.x - center.x) * scale;
+    const double ry = (c.y - center.y) * scale;
+    return maplite::Coordinate(center.x + rx * cosA - ry * sinA + dx,
+                               center.y + rx * sinA + ry * cosA + dy,
+                               c.z);
+}
+
+std::shared_ptr<maplite::geom::Geometry> transformGeometry(
+    const maplite::geom::Geometry& geom,
+    const maplite::Coordinate& center,
+    double angleRad, double scale, double dx, double dy)
+{
+    using namespace maplite;
+    const double cosA = std::cos(angleRad);
+    const double sinA = std::sin(angleRad);
+    switch (geom.type()) {
+    case GeometryType::Point: {
+        const auto& pt = static_cast<const geom::Point&>(geom);
+        if (pt.isEmpty()) {
+            return std::make_shared<geom::Point>(geom::Point::empty());
+        }
+        return std::make_shared<geom::Point>(
+            transformCoord(pt.coordinate(), center, cosA, sinA, scale, dx, dy));
+    }
+    case GeometryType::MultiPoint: {
+        const auto& mp = static_cast<const geom::MultiPoint&>(geom);
+        QVector<Coordinate> out;
+        out.reserve(mp.coordinates().size());
+        for (const auto& c : mp.coordinates()) {
+            out.append(transformCoord(c, center, cosA, sinA, scale, dx, dy));
+        }
+        return std::make_shared<geom::MultiPoint>(out);
+    }
+    case GeometryType::LineString: {
+        const auto& ls = static_cast<const geom::LineString&>(geom);
+        QVector<Coordinate> out;
+        out.reserve(ls.coordinates().size());
+        for (const auto& c : ls.coordinates()) {
+            out.append(transformCoord(c, center, cosA, sinA, scale, dx, dy));
+        }
+        return std::make_shared<geom::LineString>(out);
+    }
+    case GeometryType::MultiLineString: {
+        const auto& mls = static_cast<const geom::MultiLineString&>(geom);
+        QVector<QVector<Coordinate>> out;
+        out.reserve(mls.lines().size());
+        for (const auto& line : mls.lines()) {
+            QVector<Coordinate> nl;
+            nl.reserve(line.size());
+            for (const auto& c : line) {
+                nl.append(transformCoord(c, center, cosA, sinA, scale, dx, dy));
+            }
+            out.append(nl);
+        }
+        return std::make_shared<geom::MultiLineString>(out);
+    }
+    case GeometryType::Polygon: {
+        const auto& poly = static_cast<const geom::Polygon&>(geom);
+        QVector<QVector<Coordinate>> out;
+        out.reserve(poly.rings().size());
+        for (const auto& ring : poly.rings()) {
+            QVector<Coordinate> nr;
+            nr.reserve(ring.size());
+            for (const auto& c : ring) {
+                nr.append(transformCoord(c, center, cosA, sinA, scale, dx, dy));
+            }
+            out.append(nr);
+        }
+        return std::make_shared<geom::Polygon>(out);
+    }
+    case GeometryType::MultiPolygon: {
+        const auto& mp = static_cast<const geom::MultiPolygon&>(geom);
+        QVector<QVector<QVector<Coordinate>>> out;
+        out.reserve(mp.polygons().size());
+        for (const auto& poly : mp.polygons()) {
+            QVector<QVector<Coordinate>> np;
+            np.reserve(poly.size());
+            for (const auto& ring : poly) {
+                QVector<Coordinate> nr;
+                nr.reserve(ring.size());
+                for (const auto& c : ring) {
+                    nr.append(transformCoord(c, center, cosA, sinA, scale, dx, dy));
+                }
+                np.append(nr);
+            }
+            out.append(np);
+        }
+        return std::make_shared<geom::MultiPolygon>(out);
+    }
+    case GeometryType::Circle: {
+        const auto& circle = static_cast<const geom::Circle&>(geom);
+        return std::make_shared<geom::Circle>(
+            transformCoord(circle.center(), center, cosA, sinA, scale, dx, dy),
+            circle.radius() * scale);
+    }
+    default:
+        return std::shared_ptr<geom::Geometry>(geom.clone().release());
+    }
+}
+
+maplite::Coordinate geometryCenter(const maplite::geom::Geometry& geom)
+{
+    const maplite::Extent ext = geom.extent();
+    return maplite::Coordinate((ext.minX + ext.maxX) * 0.5,
+                               (ext.minY + ext.maxY) * 0.5);
+}
+
+QString geometryTypeLabel(maplite::GeometryType type)
+{
+    using maplite::GeometryType;
+    switch (type) {
+    case GeometryType::Point:
+    case GeometryType::MultiPoint:
+        return QStringLiteral("点");
+    case GeometryType::LineString:
+    case GeometryType::MultiLineString:
+        return QStringLiteral("线");
+    case GeometryType::Polygon:
+    case GeometryType::MultiPolygon:
+        return QStringLiteral("面");
+    case GeometryType::Circle:
+        return QStringLiteral("圆");
+    default:
+        return QStringLiteral("几何");
+    }
+}
 
 } // namespace
 
@@ -192,6 +331,392 @@ void MainWindow::addInteractionDemos()
                       removeInteractions(6);
                   },
                   QStringLiteral("interaction"));
+
+    // EDIT-01 图形编辑工作台（创建可编辑点/线/面/圆并开启拖拽编辑）
+    addDemoButton(s, QStringLiteral("EDIT-01"),
+                  QStringLiteral("图形编辑工作台（可编辑点/线/面/圆）"),
+                  QStringLiteral("创建示例点/线/面/圆，启用 Modify + Translate 并实时输出编辑事件"),
+                  [this, removeInteractions]() {
+                      using namespace maplite;
+                      removeDemoFeatures(QStringLiteral("EDIT-01"));
+                      removeInteractions(5);
+                      removeInteractions(6);
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (!src) {
+                          return;
+                      }
+                      const Coordinate c = mapWidget_->map()->view()->center();
+                      const double res = mapWidget_->map()->view()->resolution();
+                      const double u = res * 45.0;
+
+                      auto fPt = std::make_shared<Feature>(
+                          QStringLiteral("edit-demo-point"),
+                          std::make_shared<geom::Point>(Coordinate(c.x - u * 2.2, c.y)));
+                      fPt->properties().insert(QStringLiteral("name"), QStringLiteral("编辑点"));
+                      fPt->properties().insert(QStringLiteral("example"), QStringLiteral("EDIT-01"));
+
+                      auto fLine = std::make_shared<Feature>(
+                          QStringLiteral("edit-demo-line"),
+                          std::make_shared<geom::LineString>(QVector<Coordinate>{
+                              Coordinate(c.x - u * 1.4, c.y + u * 1.1),
+                              Coordinate(c.x - u * 0.2, c.y + u * 1.7),
+                              Coordinate(c.x + u * 1.0, c.y + u * 0.9)}));
+                      fLine->properties().insert(QStringLiteral("name"), QStringLiteral("编辑线"));
+                      fLine->properties().insert(QStringLiteral("example"), QStringLiteral("EDIT-01"));
+
+                      auto fPoly = std::make_shared<Feature>(
+                          QStringLiteral("edit-demo-poly"),
+                          std::make_shared<geom::Polygon>(QVector<QVector<Coordinate>>{{
+                              Coordinate(c.x - u * 1.2, c.y - u * 0.3),
+                              Coordinate(c.x + u * 0.4, c.y - u * 0.3),
+                              Coordinate(c.x + u * 0.7, c.y - u * 1.5),
+                              Coordinate(c.x - u * 0.9, c.y - u * 1.6),
+                              Coordinate(c.x - u * 1.2, c.y - u * 0.3)}}));
+                      fPoly->properties().insert(QStringLiteral("name"), QStringLiteral("编辑面"));
+                      fPoly->properties().insert(QStringLiteral("example"), QStringLiteral("EDIT-01"));
+
+                      auto fCircle = std::make_shared<Feature>(
+                          QStringLiteral("edit-demo-circle"),
+                          std::make_shared<geom::Circle>(Coordinate(c.x + u * 2.1, c.y - u * 0.2),
+                                                         u * 0.75));
+                      fCircle->properties().insert(QStringLiteral("name"), QStringLiteral("编辑圆"));
+                      fCircle->properties().insert(QStringLiteral("example"), QStringLiteral("EDIT-01"));
+
+                      src->addFeatures({fPt, fLine, fPoly, fCircle});
+
+                      // 设置醒目的编辑示例样式
+                      {
+                          style::Style st;
+                          st.fill.reset();
+                          st.stroke.reset();
+                          style::CircleStyle dot;
+                          dot.radius = 9.0f;
+                          dot.fill = style::Fill{QColor(239, 68, 68, 240)};
+                          dot.stroke = style::Stroke{Qt::white, 2.2f};
+                          st.circle = dot;
+                          src->setFeatureStyle(fPt->id(), st);
+                      }
+                      {
+                          style::Style st;
+                          st.fill.reset();
+                          style::Stroke stroke;
+                          stroke.color = QColor(14, 165, 233, 245);
+                          stroke.width = 4.0f;
+                          st.stroke = stroke;
+                          src->setFeatureStyle(fLine->id(), st);
+                      }
+                      {
+                          style::Style st;
+                          st.fill = style::Fill{QColor(34, 197, 94, 95)};
+                          style::Stroke stroke;
+                          stroke.color = QColor(21, 128, 61, 240);
+                          stroke.width = 2.6f;
+                          st.stroke = stroke;
+                          src->setFeatureStyle(fPoly->id(), st);
+                      }
+                      {
+                          style::Style st;
+                          st.fill = style::Fill{QColor(168, 85, 247, 85)};
+                          style::Stroke stroke;
+                          stroke.color = QColor(126, 34, 206, 240);
+                          stroke.width = 2.5f;
+                          stroke.lineDash = {8.0f, 5.0f};
+                          st.stroke = stroke;
+                          src->setFeatureStyle(fCircle->id(), st);
+                      }
+
+                      selectedFeature_ = fPoly;
+                      if (selectedFeatureLabel_) {
+                          selectedFeatureLabel_->setText(QStringLiteral("选中: 编辑面"));
+                      }
+
+                      auto modify = std::make_shared<ModifyInteraction>(src);
+                      modify->setTolerancePx(12.0);
+                      modify->setSnapSource(src);
+                      modify->setSnapTolerancePx(12.0);
+                      connect(modify.get(), &ModifyInteraction::modifyStart, this,
+                              [this](const QString& id) {
+                                  setStatus(QStringLiteral("EDIT-01: 开始拖拽顶点 · %1").arg(id));
+                                  mapWidget_->update();
+                              });
+                      connect(modify.get(), &ModifyInteraction::modifyEnd, this,
+                              [this](const QString& id) {
+                                  setStatus(QStringLiteral("EDIT-01: 完成顶点修改 · %1").arg(id));
+                                  mapWidget_->update();
+                              });
+                      mapWidget_->map()->addInteraction(modify);
+
+                      auto translate = std::make_shared<TranslateInteraction>(src);
+                      translate->setTolerancePx(12.0);
+                      connect(translate.get(), &TranslateInteraction::translateStart, this,
+                              [this](const QString& id) {
+                                  setStatus(QStringLiteral("EDIT-01: 开始整体平移 · %1").arg(id));
+                              });
+                      connect(translate.get(), &TranslateInteraction::translateEnd, this,
+                              [this](const QString& id) {
+                                  setStatus(QStringLiteral("EDIT-01: 完成整体平移 · %1").arg(id));
+                              });
+                      mapWidget_->map()->addInteraction(translate);
+
+                      setStatus(QStringLiteral(
+                          "EDIT-01: 拖白底蓝边圆点移动顶点（橙色高亮，支持吸附）；"
+                          "拖边中点「+」新增顶点；右键或 Alt+左键点击顶点删除；拖非顶点区域整体平移"));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击在当前视图中心创建「编辑点、编辑线、编辑面、编辑圆」并开启顶点编辑与平移："
+                                 "1) 拖白底蓝边圆点移动单个顶点/圆心（支持吸附）；"
+                                 "2) 拖边中点小蓝「+」插入新顶点；"
+                                 "3) 右键或 Alt+左键点击顶点删除（折线至少保留 2 点、多边形至少保留 3 点）；"
+                                 "4) 拖图形内部/非顶点边线整体平移。"),
+                  [this, removeInteractions]() {
+                      removeInteractions(5);
+                      removeInteractions(6);
+                      removeDemoFeatures(QStringLiteral("EDIT-01"));
+                      if (selectedFeature_
+                          && selectedFeature_->id().startsWith(QStringLiteral("edit-demo-"))) {
+                          selectedFeature_.reset();
+                          if (selectedFeatureLabel_) {
+                              selectedFeatureLabel_->setText(QStringLiteral("选中: 无"));
+                          }
+                      }
+                  },
+                  QStringLiteral("interaction"));
+
+    // 辅助：获取待编辑要素（优先 selectedFeature_，否则自动选取第一个可编辑要素）
+    auto ensureSelectedFeature = [this]() -> std::shared_ptr<Feature> {
+        auto* src = mapWidget_->demoVectorSource();
+        if (!src) {
+            return {};
+        }
+        if (selectedFeature_ && src->featureById(selectedFeature_->id())) {
+            return selectedFeature_;
+        }
+        if (auto poly = src->featureById(QStringLiteral("edit-demo-poly"))) {
+            selectedFeature_ = poly;
+            if (selectedFeatureLabel_) {
+                selectedFeatureLabel_->setText(QStringLiteral("选中: 编辑面"));
+            }
+            return poly;
+        }
+        if (!src->features().isEmpty()) {
+            selectedFeature_ = src->features().first();
+            const QString name = selectedFeature_->property(QStringLiteral("name")).toString();
+            if (selectedFeatureLabel_) {
+                selectedFeatureLabel_->setText(
+                    QStringLiteral("选中: %1").arg(name.isEmpty() ? selectedFeature_->id() : name));
+            }
+            return selectedFeature_;
+        }
+        return {};
+    };
+
+    // EDIT-02 选中图形旋转
+    auto rotateBackups = std::make_shared<QVector<GeometryEditBackup>>();
+    addDemoButton(s, QStringLiteral("EDIT-02"), QStringLiteral("编辑选中图形：绕中心旋转 15°"),
+                  QStringLiteral("对选中线/面要素绕外接框中心旋转 15°，退出可恢复原状"),
+                  [this, ensureSelectedFeature, rotateBackups]() {
+                      using namespace maplite;
+                      auto feat = ensureSelectedFeature();
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (!feat || !feat->geometry() || !src) {
+                          setStatus(QStringLiteral("EDIT-02: 请先在地图上选择一个要素"));
+                          return;
+                      }
+                      const GeometryType gt = feat->geometry()->type();
+                      if (gt == GeometryType::Point || gt == GeometryType::Circle) {
+                          setStatus(QStringLiteral("EDIT-02: 点/圆旋转后几何不变，请先选中线或面要素"));
+                          return;
+                      }
+                      bool backedUp = false;
+                      for (const auto& b : *rotateBackups) {
+                          if (b.featureId == feat->id()) {
+                              backedUp = true;
+                              break;
+                          }
+                      }
+                      if (!backedUp) {
+                          rotateBackups->append(
+                              GeometryEditBackup{feat->id(),
+                                                 std::shared_ptr<geom::Geometry>(
+                                                     feat->geometry()->clone().release())});
+                      }
+                      const Coordinate center = geometryCenter(*feat->geometry());
+                      const double rad = 15.0 * 3.14159265358979323846 / 180.0;
+                      feat->setGeometry(transformGeometry(*feat->geometry(), center, rad, 1.0, 0.0, 0.0));
+                      src->notifyFeatureChanged(feat->id());
+                      setStatus(QStringLiteral("EDIT-02: 已将%1要素「%2」绕中心旋转 15°")
+                                    .arg(geometryTypeLabel(gt), feat->id()));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击将当前选中（未选中时自动选取示例面/首个要素）的线或面要素绕其中心旋转 15°；"
+                                 "可连续点击叠加旋转，点击「退出演示」恢复旋转前的原始几何。"),
+                  [this, rotateBackups]() {
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (src) {
+                          for (const auto& b : *rotateBackups) {
+                              if (auto f = src->featureById(b.featureId)) {
+                                  f->setGeometry(b.geometry);
+                                  src->notifyFeatureChanged(b.featureId);
+                              }
+                          }
+                      }
+                      rotateBackups->clear();
+                      mapWidget_->update();
+                  });
+
+    // EDIT-03 选中图形缩放
+    auto scaleBackups = std::make_shared<QVector<GeometryEditBackup>>();
+    addDemoButton(s, QStringLiteral("EDIT-03"), QStringLiteral("编辑选中图形：缩放 1.25×"),
+                  QStringLiteral("对选中线/面/圆要素绕中心放大 1.25 倍，退出可恢复原状"),
+                  [this, ensureSelectedFeature, scaleBackups]() {
+                      using namespace maplite;
+                      auto feat = ensureSelectedFeature();
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (!feat || !feat->geometry() || !src) {
+                          setStatus(QStringLiteral("EDIT-03: 请先在地图上选择一个要素"));
+                          return;
+                      }
+                      const GeometryType gt = feat->geometry()->type();
+                      if (gt == GeometryType::Point) {
+                          setStatus(QStringLiteral("EDIT-03: 单点无尺寸可缩放，请先选中线/面/圆要素"));
+                          return;
+                      }
+                      bool backedUp = false;
+                      for (const auto& b : *scaleBackups) {
+                          if (b.featureId == feat->id()) {
+                              backedUp = true;
+                              break;
+                          }
+                      }
+                      if (!backedUp) {
+                          scaleBackups->append(
+                              GeometryEditBackup{feat->id(),
+                                                 std::shared_ptr<geom::Geometry>(
+                                                     feat->geometry()->clone().release())});
+                      }
+                      const Coordinate center = geometryCenter(*feat->geometry());
+                      feat->setGeometry(transformGeometry(*feat->geometry(), center, 0.0, 1.25, 0.0, 0.0));
+                      src->notifyFeatureChanged(feat->id());
+                      setStatus(QStringLiteral("EDIT-03: 已将%1要素「%2」绕中心放大 1.25×")
+                                    .arg(geometryTypeLabel(gt), feat->id()));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击将当前选中（未选中时自动选取示例面/首个要素）的线/面/圆要素绕中心放大 1.25×；"
+                                 "可连续点击继续放大，点击「退出演示」恢复缩放前的原始几何。"),
+                  [this, scaleBackups]() {
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (src) {
+                          for (const auto& b : *scaleBackups) {
+                              if (auto f = src->featureById(b.featureId)) {
+                                  f->setGeometry(b.geometry);
+                                  src->notifyFeatureChanged(b.featureId);
+                              }
+                          }
+                      }
+                      scaleBackups->clear();
+                      mapWidget_->update();
+                  });
+
+    // EDIT-04 复制选中图形
+    auto copyIds = std::make_shared<QStringList>();
+    auto copySeq = std::make_shared<int>(0);
+    addDemoButton(s, QStringLiteral("EDIT-04"), QStringLiteral("编辑选中图形：复制偏移副本"),
+                  QStringLiteral("克隆选中要素并偏移 40px 添加到矢量源，退出移除副本"),
+                  [this, ensureSelectedFeature, copyIds, copySeq]() {
+                      using namespace maplite;
+                      auto feat = ensureSelectedFeature();
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (!feat || !feat->geometry() || !src) {
+                          setStatus(QStringLiteral("EDIT-04: 请先在地图上选择一个要素"));
+                          return;
+                      }
+                      const double delta = mapWidget_->map()->view()->resolution() * 40.0;
+                      const QString newId = QStringLiteral("edit-copy-%1").arg(++(*copySeq));
+                      const Coordinate c = geometryCenter(*feat->geometry());
+                      auto newGeom = transformGeometry(*feat->geometry(), c, 0.0, 1.0, delta, -delta * 0.6);
+                      auto copy = std::make_shared<Feature>(newId, newGeom);
+                      copy->properties() = feat->properties();
+                      const QString baseName = feat->property(QStringLiteral("name")).toString();
+                      const QString copyName = (baseName.isEmpty() ? feat->id() : baseName)
+                                               + QStringLiteral(" 副本");
+                      copy->properties().insert(QStringLiteral("name"), copyName);
+                      copy->properties().insert(QStringLiteral("example"), QStringLiteral("EDIT-04"));
+                      if (feat->styles()) {
+                          copy->setStyles(*feat->styles());
+                      }
+                      src->addFeature(copy);
+                      copyIds->append(newId);
+                      selectedFeature_ = copy;
+                      if (selectedFeatureLabel_) {
+                          selectedFeatureLabel_->setText(QStringLiteral("选中: %1").arg(copyName));
+                      }
+                      setStatus(QStringLiteral("EDIT-04: 已复制生成「%1」（%2）并自动选中")
+                                    .arg(copyName, newId));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击将当前选中要素克隆并向右下方偏移添加为新副本，同时保留其样式与属性；"
+                                 "退出演示删除本次创建的所有副本。"),
+                  [this, copyIds]() {
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (src) {
+                          for (const QString& id : *copyIds) {
+                              src->removeFeature(id);
+                              if (selectedFeature_ && selectedFeature_->id() == id) {
+                                  selectedFeature_.reset();
+                              }
+                          }
+                      }
+                      copyIds->clear();
+                      if (!selectedFeature_ && selectedFeatureLabel_) {
+                          selectedFeatureLabel_->setText(QStringLiteral("选中: 无"));
+                      }
+                      mapWidget_->update();
+                  });
+
+    // EDIT-05 删除选中图形（退出时恢复）
+    auto deletedFeatures = std::make_shared<QVector<std::shared_ptr<Feature>>>();
+    addDemoButton(s, QStringLiteral("EDIT-05"), QStringLiteral("编辑选中图形：删除选中要素"),
+                  QStringLiteral("从矢量源移除当前选中要素，点击「退出演示」可撤销恢复"),
+                  [this, ensureSelectedFeature, deletedFeatures]() {
+                      auto* src = mapWidget_->demoVectorSource();
+                      auto feat = ensureSelectedFeature();
+                      if (!src || !feat) {
+                          setStatus(QStringLiteral("EDIT-05: 当前没有可删除的选中要素"));
+                          return;
+                      }
+                      const QString id = feat->id();
+                      const QString name = feat->property(QStringLiteral("name")).toString();
+                      deletedFeatures->append(feat);
+                      src->removeFeature(id);
+                      selectedFeature_.reset();
+                      if (selectedFeatureLabel_) {
+                          selectedFeatureLabel_->setText(QStringLiteral("选中: 无"));
+                      }
+                      setStatus(QStringLiteral("EDIT-05: 已删除要素「%1」（%2）；点击「退出演示」可撤销恢复")
+                                    .arg(name.isEmpty() ? id : name, id));
+                      mapWidget_->update();
+                  },
+                  QStringLiteral("点击删除当前选中的地图要素；点击「退出演示」可撤销删除并恢复要素。"),
+                  [this, deletedFeatures]() {
+                      auto* src = mapWidget_->demoVectorSource();
+                      if (src) {
+                          for (const auto& f : *deletedFeatures) {
+                              if (f && !src->featureById(f->id())) {
+                                  src->addFeature(f);
+                                  selectedFeature_ = f;
+                              }
+                          }
+                      }
+                      if (selectedFeature_ && selectedFeatureLabel_) {
+                          const QString name =
+                              selectedFeature_->property(QStringLiteral("name")).toString();
+                          selectedFeatureLabel_->setText(
+                              QStringLiteral("选中: %1")
+                                  .arg(name.isEmpty() ? selectedFeature_->id() : name));
+                      }
+                      deletedFeatures->clear();
+                      mapWidget_->update();
+                  });
 
     // REQ-INT-03 导航交互可配置
     {

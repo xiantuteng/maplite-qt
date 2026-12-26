@@ -991,6 +991,106 @@ void MapWidget::drawVectorFeatures()
         }
     }
 
+    // 顶点修改句柄预览（REQ-INT-02）：激活 ModifyInteraction 时在可编辑顶点、边中点与圆心绘制拖拽句柄。
+    for (const auto& interaction : map_->interactions()) {
+        auto* modify = dynamic_cast<ModifyInteraction*>(interaction.get());
+        if (!modify || !modify->active() || !modify->source()) {
+            continue;
+        }
+        const bool isDragging = modify->isDragging();
+        const QString activeId = isDragging ? modify->activeFeatureId() : QString();
+        const int activeRing = isDragging ? modify->activeRingIndex() : -1;
+        const int activePoint = isDragging ? modify->activePointIndex() : -1;
+        p.save();
+        for (const auto& f : modify->source()->features()) {
+            if (!f || !f->geometry()) {
+                continue;
+            }
+            const bool isFeatureActive = !activeId.isEmpty() && f->id() == activeId;
+            const auto drawMidHandle = [&](const Coordinate& a, const Coordinate& b) {
+                const Coordinate mid((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
+                QPointF pt;
+                if (!render::VectorStyleRenderer::projectPoint(mid, ctx.origin, ctx.mvp,
+                                                                ctx.viewport, &pt)) {
+                    return;
+                }
+                p.setPen(QPen(QColor(2, 132, 199, 175), 1.4));
+                p.setBrush(QColor(224, 242, 254, 210));
+                p.drawEllipse(pt, 4.0, 4.0);
+                p.drawLine(pt + QPointF(-2.0, 0.0), pt + QPointF(2.0, 0.0));
+                p.drawLine(pt + QPointF(0.0, -2.0), pt + QPointF(0.0, 2.0));
+            };
+            const auto drawHandle = [&](const Coordinate& c, int ringIdx, int ptIdx) {
+                QPointF pt;
+                if (!render::VectorStyleRenderer::projectPoint(c, ctx.origin, ctx.mvp,
+                                                                ctx.viewport, &pt)) {
+                    return;
+                }
+                const bool isVertexActive = isFeatureActive
+                    && ringIdx == activeRing
+                    && ptIdx == activePoint;
+                if (isVertexActive) {
+                    p.setPen(QPen(Qt::white, 2.0));
+                    p.setBrush(QColor(245, 158, 11, 245));
+                    p.drawEllipse(pt, 6.8, 6.8);
+                } else {
+                    p.setPen(QPen(QColor(2, 132, 199, 245), 2.0));
+                    p.setBrush(QColor(255, 255, 255, 238));
+                    p.drawEllipse(pt, 5.5, 5.5);
+                }
+            };
+            const geom::Geometry& g = *f->geometry();
+            switch (g.type()) {
+            case GeometryType::Point: {
+                const auto& pt = static_cast<const geom::Point&>(g);
+                if (!pt.isEmpty()) {
+                    drawHandle(pt.coordinate(), -1, 0);
+                }
+                break;
+            }
+            case GeometryType::LineString: {
+                const auto& ls = static_cast<const geom::LineString&>(g);
+                const auto& coords = ls.coordinates();
+                for (int i = 0; i + 1 < coords.size(); ++i) {
+                    drawMidHandle(coords.at(i), coords.at(i + 1));
+                }
+                for (int i = 0; i < coords.size(); ++i) {
+                    drawHandle(coords.at(i), -1, i);
+                }
+                break;
+            }
+            case GeometryType::Polygon: {
+                const auto& poly = static_cast<const geom::Polygon&>(g);
+                const auto& rings = poly.rings();
+                for (int r = 0; r < rings.size(); ++r) {
+                    const auto& ring = rings.at(r);
+                    for (int i = 0; i + 1 < ring.size(); ++i) {
+                        drawMidHandle(ring.at(i), ring.at(i + 1));
+                    }
+                    const bool closed = ring.size() >= 3
+                        && ring.first().distance2D(ring.last()) <= 1e-9;
+                    const int count = closed ? ring.size() - 1 : ring.size();
+                    for (int i = 0; i < count; ++i) {
+                        const int activeIdx = (closed && i == 0 && activePoint == ring.size() - 1)
+                            ? activePoint
+                            : i;
+                        drawHandle(ring.at(i), r, activeIdx);
+                    }
+                }
+                break;
+            }
+            case GeometryType::Circle: {
+                const auto& circle = static_cast<const geom::Circle&>(g);
+                drawHandle(circle.center(), -1, 0);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        p.restore();
+    }
+
     // 框选交互预览（REQ-INT-01）。
     for (const auto& interaction : map_->interactions()) {
         auto* box = dynamic_cast<BoxSelectInteraction*>(interaction.get());
@@ -1088,6 +1188,10 @@ bool MapWidget::hasActiveDrawPreview() const
         }
         auto* box = dynamic_cast<BoxSelectInteraction*>(interaction.get());
         if (box && box->active() && box->isDragging()) {
+            return true;
+        }
+        auto* modify = dynamic_cast<ModifyInteraction*>(interaction.get());
+        if (modify && modify->active() && modify->source() && modify->source()->count() > 0) {
             return true;
         }
     }
@@ -2048,14 +2152,13 @@ bool MapWidget::dispatchInteractionsPointerDown(const QPointF& pixel, Qt::MouseB
     if (!map_) {
         return false;
     }
-    bool consumed = false;
     for (const auto& interaction : map_->interactions()) {
         if (interaction && interaction->active()
             && interaction->handlePointerDown(pixel, button, modifiers)) {
-            consumed = true;
+            return true;
         }
     }
-    return consumed;
+    return false;
 }
 
 bool MapWidget::dispatchInteractionsPointerMove(const QPointF& pixel, Qt::KeyboardModifiers modifiers)
