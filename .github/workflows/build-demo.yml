@@ -53,7 +53,7 @@ jobs:
             qtbase5-dev qtbase5-dev-tools qt5-qmake libqt5sql5-sqlite \
             libgl1-mesa-dev libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 \
             libxcb-xinerama0 libx11-6 libxext6 libxrender1 libfontconfig1 \
-            libfreetype6 libdbus-1-3 libglib2.0-0 \
+            libfreetype6 libdbus-1-3 libglib2.0-0 libssl1.1 \
             file patchelf binutils squashfs-tools fakeroot dpkg-dev rpm \
             ca-certificates curl git
 
@@ -77,6 +77,12 @@ jobs:
             echo "ERROR: libstdc++/libgcc_s must not be bundled in the DEB package" >&2
             exit 1
           fi
+          for ssl_lib in libssl.so.1.1 libcrypto.so.1.1; do
+            if ! dpkg-deb --contents dist/*.deb | grep -q "/${ssl_lib}\$"; then
+              echo "ERROR: ${ssl_lib} missing from DEB package" >&2
+              exit 1
+            fi
+          done
           rpm -qp --info dist/*.rpm | sed -n '1,20p'
           rpm -qlp dist/*.rpm | sed -n '1,20p'
           # Ubuntu 20.04 ships glibc 2.31; the build container is glibc 2.31.

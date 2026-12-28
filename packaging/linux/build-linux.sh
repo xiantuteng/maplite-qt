@@ -144,6 +144,29 @@ deploy_appdir
 # (already declared in DEB Depends / RPM Requires).
 rm -f "$APPDIR/usr/lib/libstdc++.so.6"* "$APPDIR/usr/lib/libgcc_s.so.1"*
 
+# Bundle OpenSSL 1.1 runtime libraries so Qt 5.15's QSslSocket works on
+# newer distributions (e.g. Ubuntu 24.04) that only ship OpenSSL 3.0.
+# Their .so.1.1 SONAME does not conflict with the host's .so.3 libraries.
+MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "${ARCH}-linux-gnu")"
+for ssl_lib in libssl.so.1.1 libcrypto.so.1.1; do
+    src=""
+    for candidate in "/usr/lib/${MULTIARCH}/${ssl_lib}" "/lib/${MULTIARCH}/${ssl_lib}"; do
+        if [ -f "$candidate" ]; then
+            src="$candidate"
+            break
+        fi
+    done
+    if [ -z "$src" ]; then
+        src="$(ldconfig -p 2>/dev/null | awk -v name="$ssl_lib" '$1 == name {print $NF; exit}')"
+    fi
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
+        echo "Required OpenSSL 1.1 library not found: ${ssl_lib}" >&2
+        exit 1
+    fi
+    mkdir -p "$APPDIR/usr/lib"
+    cp -fL "$src" "$APPDIR/usr/lib/${ssl_lib}"
+done
+
 if [ ! -f "$APPDIR/usr/plugins/platforms/libqxcb.so" ]; then
     echo "linuxdeploy did not deploy the Qt xcb platform plugin" >&2
     find "$APPDIR" -maxdepth 4 -type f >&2
