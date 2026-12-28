@@ -73,6 +73,10 @@ jobs:
           test -f dist/*.rpm
           dpkg-deb --info dist/*.deb | sed -n '1,20p'
           dpkg-deb --contents dist/*.deb | sed -n '1,25p'
+          if dpkg-deb --contents dist/*.deb | grep -qE '/lib(stdc\+\+|gcc_s)\.so'; then
+            echo "ERROR: libstdc++/libgcc_s must not be bundled in the DEB package" >&2
+            exit 1
+          fi
           rpm -qp --info dist/*.rpm | sed -n '1,20p'
           rpm -qlp dist/*.rpm | sed -n '1,20p'
           # Ubuntu 20.04 ships glibc 2.31; the build container is glibc 2.31.

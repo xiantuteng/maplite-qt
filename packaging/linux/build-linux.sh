@@ -137,16 +137,12 @@ deploy_appdir() {
 echo "== Deploying Qt runtime into AppDir =="
 deploy_appdir
 
-# linuxdeploy may exclude libstdc++/libgcc_s; bundle them so the packages do
-# not depend on the host C++ runtime version (Ubuntu 20.04 base has GCC 9).
-for lib in "$(gcc -print-file-name=libstdc++.so.6)" "$(gcc -print-file-name=libgcc_s.so.1)"; do
-    if [ -f "$lib" ] && [ "$lib" != "libstdc++.so.6" ] && [ "$lib" != "libgcc_s.so.1" ]; then
-        cp -fL "$lib" "$APPDIR/usr/lib/" 2>/dev/null || {
-            mkdir -p "$APPDIR/usr/lib"
-            cp -fL "$lib" "$APPDIR/usr/lib/"
-        }
-    fi
-done
+# Do NOT bundle libstdc++.so.6 or libgcc_s.so.1 from the Debian 11 build
+# container: bundling older copies shadows the host C++ runtime on newer
+# distributions (e.g. Ubuntu 24.04) and breaks Mesa DRI drivers (iris_dri /
+# swrast_dri) with "Could not initialize GLX". Use the host runtime instead
+# (already declared in DEB Depends / RPM Requires).
+rm -f "$APPDIR/usr/lib/libstdc++.so.6"* "$APPDIR/usr/lib/libgcc_s.so.1"*
 
 if [ ! -f "$APPDIR/usr/plugins/platforms/libqxcb.so" ]; then
     echo "linuxdeploy did not deploy the Qt xcb platform plugin" >&2
