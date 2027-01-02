@@ -45,7 +45,9 @@ flowchart TD
 - **入门准备**
   - [快速开始](./getting-started.md)：环境要求、CMake 集成、构建测试与第一个地图应用
   - [核心架构与设计原理](./architecture.md)：坐标系、投影、RTE 防抖动、HiDPI 与 Qt 5/6 兼容层
-- **开发指南**
+- **分级教程（全功能点：快速入门 → 基础功能 → 高级功能）**
+  - [分级教程总览](./tutorials/index.md)：21 篇独立专题与分级实战教程（含真实渲染截图与原理调参）
+- **开发指南（参数与格式参考）**
   - [地图与视图](./guides/map-and-view.md)：`Map`、`View`、动画、内边距、约束与投影切换
   - [图层与数据源](./guides/layers-and-sources.md)：底图、离线包、WMS/WMTS、MVT、卷帘、热力图与风场
   - [矢量数据、格式与符号样式](./guides/vector-and-styles.md)：几何、多格式读写、符号样式、聚簇与要素动画

@@ -4,7 +4,7 @@
 
 仓库地址：[`xiantuteng/maplite-qt`](https://github.com/xiantuteng/maplite-qt)
 
-> **官方文档与示例**：[SDK 使用手册](docs/sdk/index.md) · [快速开始](docs/sdk/getting-started.md) · [API 速查手册](docs/sdk/api-reference.md) · [独立示例工程](examples/README.md)
+> **官方文档与示例**：[SDK 使用手册](docs/sdk/index.md) · [分级教程（入门/基础/高级）](docs/sdk/tutorials/index.md) · [快速开始](docs/sdk/getting-started.md) · [API 速查手册](docs/sdk/api-reference.md) · [独立示例工程](examples/README.md)
 
 ## 环境要求
 
