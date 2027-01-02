@@ -59,12 +59,12 @@ jobs:
           if [ "${{ matrix.qt_major }}" = "5" ]; then
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
               build-essential cmake ninja-build pkg-config zlib1g-dev \
-              qtbase5-dev qtbase5-dev-tools libgl1-mesa-dev \
+              qtbase5-dev qtbase5-dev-tools libgl1-mesa-dev libopengl-dev libglx-dev \
               ca-certificates git
           else
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
               build-essential cmake ninja-build pkg-config zlib1g-dev \
-              qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev \
+              qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev libopengl-dev libglx-dev \
               ca-certificates git
           fi
 
@@ -132,7 +132,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config zlib1g-dev \
-            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
+            libgl1-mesa-dev libegl1-mesa-dev libopengl-dev libglx-dev libxkbcommon-dev
 
       - uses: actions/checkout@v4
 
@@ -301,11 +301,15 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python -m pip install --disable-pip-version-check -U aqtinstall
+          $extArgs = @()
+          if (Test-Path "C:\Program Files\7-Zip\7z.exe") {
+            $extArgs = @("--external", "C:\Program Files\7-Zip\7z.exe")
+          }
           if ("${{ matrix.arch }}" -eq "arm64") {
             # Cross-compiling Windows ARM64 requires the matching x64 host Qt tools.
-            python -m aqt install-qt windows desktop "${{ matrix.qt_version }}" win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP\Qt"
+            python -m aqt install-qt windows desktop "${{ matrix.qt_version }}" win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP\Qt" @extArgs
           }
-          python -m aqt install-qt windows desktop "${{ matrix.qt_version }}" "${{ matrix.qt_arch }}" --outputdir "$env:RUNNER_TEMP\Qt"
+          python -m aqt install-qt windows desktop "${{ matrix.qt_version }}" "${{ matrix.qt_arch }}" --outputdir "$env:RUNNER_TEMP\Qt" @extArgs
 
       - name: Initialize MSVC 2019 (v142) environment
         if: matrix.compiler == 'vs2019'
@@ -368,11 +372,22 @@ jobs:
             }
             $zlibBuild = "$env:RUNNER_TEMP\zlib-build-${{ matrix.arch }}-${{ matrix.compiler }}"
             if (Test-Path $zlibBuild) { Remove-Item -Recurse -Force $zlibBuild }
-            & cmake -S "$src\zlib-$zlibVer" -B $zlibBuild -G Ninja `
-              -DCMAKE_BUILD_TYPE=Release `
-              -DZLIB_BUILD_EXAMPLES=OFF `
-              -DZLIB_BUILD_TESTING=OFF `
+            $zlibArgs = @(
+              "-S", "$src\zlib-$zlibVer",
+              "-B", $zlibBuild,
+              "-G", "Ninja",
+              "-DCMAKE_BUILD_TYPE=Release",
+              "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+              "-DZLIB_BUILD_EXAMPLES=OFF",
+              "-DZLIB_BUILD_TESTING=OFF",
               "-DCMAKE_INSTALL_PREFIX=$zlibRoot"
+            )
+            if ("${{ matrix.arch }}" -eq "arm64") {
+              $zlibArgs += "-DCMAKE_SYSTEM_NAME=Windows"
+              $zlibArgs += "-DCMAKE_SYSTEM_PROCESSOR=ARM64"
+              $zlibArgs += "-DCMAKE_C_COMPILER=cl"
+            }
+            & cmake @zlibArgs
             if ($LASTEXITCODE -ne 0) { throw "zlib configure failed" }
             & cmake --build $zlibBuild --target install
             if ($LASTEXITCODE -ne 0) { throw "zlib build failed" }
@@ -422,7 +437,7 @@ jobs:
   # ---------------------------------------------------------------------------
   release:
     name: Publish SDK to GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !cancelled()
     needs:
       - linux-apt
       - linux-aqt
@@ -440,7 +455,7 @@ jobs:
           set -euo pipefail
           cd release-files
           ls -lh
-          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS-SDK
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | sort | xargs sha256sum > SHA256SUMS-SDK
           cat SHA256SUMS-SDK
 
       - name: Attach SDK archives to GitHub Release
