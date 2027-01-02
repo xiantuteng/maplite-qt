@@ -57,6 +57,42 @@ ctest --test-dir build-qt5 --output-on-failure
 - macOS 产物为已做 ad-hoc 签名的 `.app`（`LSMinimumSystemVersion=15.0`），解压后直接运行。因 GitHub 托管 macOS arm64 运行器容量受限，arm64 产物使用 Qt 通用框架在 macOS 15 Intel 运行器上交叉构建，并校验 Mach-O 架构、最低系统版本与代码签名；x86_64 产物在原生 Intel 运行器上额外执行离屏启动冒烟测试。
 - 本地复现打包：Linux 执行 `packaging/linux/build-linux.sh`（Debian 11/Ubuntu 20.04 容器），macOS 执行 `QT_ROOT=<Qt> packaging/macos/build-macos.sh`，Windows 在已初始化 MSVC 环境的终端中设置 `QT_ROOT=<Qt>` 后执行 `packaging/windows/build-windows.ps1`。
 
+## 预编译 SDK 二进制包（GitHub Actions）
+
+工作流 [`.github/workflows/build-sdk.yml`](.github/workflows/build-sdk.yml) 在推送 `v*` 标签或手动触发 `workflow_dispatch` 时构建静态库 SDK（含 `include/` 头文件、`lib/` 静态库与 `lib/cmake/MapLiteQt/` CMake 配置），并在推送 `v*` 标签时将全部压缩包及 `SHA256SUMS-SDK` 附加到对应的 GitHub Release。
+
+| 平台 | 架构 | 编译器 / 工具链 | Qt LTS 版本 | 产物命名 |
+| :--- | :--- | :--- | :--- | :--- |
+| Windows | x86_64 | VS2019 (v142) | 5.15.2、6.2.4、6.5.3 | `MapLiteQt-SDK-<版本>-windows-x86_64-vs2019-qt<Qt>.zip` |
+| Windows | x86_64 | VS2022 (v143) | 5.15.2、6.2.4、6.5.3、6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-windows-x86_64-vs2022-qt<Qt>.zip` |
+| Windows | x86_64 | VS2026 (VS 18) | 5.15.2、6.2.4、6.5.3、6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-windows-x86_64-vs2026-qt<Qt>.zip` |
+| Windows | arm64 | VS2022 / VS2026 | 6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-windows-arm64-<vs2022\|vs2026>-qt<Qt>.zip` |
+| Linux | x86_64 | GCC | 5.15.2、6.2.4、6.5.3、6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-linux-x86_64-qt<Qt>.tar.gz` |
+| Linux | aarch64 | GCC | 5.15.2、6.2.4、6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-linux-aarch64-qt<Qt>.tar.gz` |
+| macOS | x86_64 | AppleClang | 5.15.2、6.2.4、6.5.3、6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-macos-x86_64-qt<Qt>.tar.gz` |
+| macOS | arm64 | AppleClang | 6.2.4、6.5.3、6.8.3、6.12.0 | `MapLiteQt-SDK-<版本>-macos-arm64-qt<Qt>.tar.gz` |
+
+说明：
+- **缺失的官方组合**：Qt 官方在 6.8 之前不提供 Windows ARM64 预编译套件且 6.8+ 不再提供 MSVC 2019 套件；`aqtinstall` 在 6.7 之前不提供 Linux ARM64 预编译套件（Qt 5.15.2 使用 Debian 11 apt、Qt 6.2.4 使用 Ubuntu 22.04 apt 补齐，Qt 6.5.3 暂无官方 ARM64 预编译包）；macOS Qt 5.15.2 官方仅提供 `x86_64`。
+- **Windows 静态 zlib**：Windows SDK 包内已随附编译好的静态 zlib 头文件与 `.lib`，下游工程无需单独安装 zlib。
+- **CMake 集成示例**：
+
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(MyMapApp LANGUAGES CXX)
+
+find_package(MapLiteQt REQUIRED)
+add_executable(MyMapApp main.cpp)
+target_link_libraries(MyMapApp PRIVATE MapLiteQt::Core)
+```
+
+配置时将解压后的 SDK 目录加入 `CMAKE_PREFIX_PATH`（例如 `-DCMAKE_PREFIX_PATH="<Qt>;<MapLiteQt-SDK>"`）。
+
+- 本地复现 SDK 打包：
+  - Linux：`QT_VERSION=6.8.3 [QT_ROOT=<Qt>] packaging/sdk/build-sdk-linux.sh`
+  - macOS：`QT_ROOT=<Qt> QT_VERSION=6.8.3 packaging/sdk/build-sdk-macos.sh`
+  - Windows：`QT_ROOT=<Qt> QT_VERSION=6.8.3 COMPILER_TAG=vs2022 packaging/sdk/build-sdk-windows.ps1`
+
 ## 功能验证程序
 
 | 程序 | 说明 |

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(MapLiteQt VERSION 0.3.1 LANGUAGES CXX)
+project(MapLiteQt VERSION 0.3.2 LANGUAGES CXX)
 
 if(WIN32)
     enable_language(RC)
@@ -233,7 +233,7 @@ target_link_libraries(MapLiteQt PUBLIC ${MLQT_QT_LIBS} ${MLQT_EXTRA_LIBS})
 target_compile_definitions(MapLiteQt
     PUBLIC
         ${MLQT_EXTRA_DEFS}
-        MLQT_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+        $<BUILD_INTERFACE:MLQT_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets">
 )
 if(APPLE)
     target_compile_definitions(MapLiteQt PUBLIC GL_SILENCE_DEPRECATION)
@@ -241,6 +241,55 @@ endif()
 if(WIN32 AND MLQT_WIN7_COMPAT)
     target_compile_definitions(MapLiteQt PUBLIC WINVER=0x0601 _WIN32_WINNT=0x0601)
 endif()
+
+# ---------------------------------------------------------------------------
+# Install / SDK package export
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS MapLiteQt
+    EXPORT MapLiteQtTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    FILES_MATCHING PATTERN "*.h" PATTERN "*.hpp"
+)
+
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/maplite/MapLiteQtConfig.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/maplite
+)
+
+set(MLQT_CMAKE_CONFIG_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/MapLiteQt")
+
+install(EXPORT MapLiteQtTargets
+    FILE MapLiteQtTargets.cmake
+    NAMESPACE MapLiteQt::
+    DESTINATION ${MLQT_CMAKE_CONFIG_DIR}
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/MapLiteQtConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/MapLiteQtConfig.cmake
+    INSTALL_DESTINATION ${MLQT_CMAKE_CONFIG_DIR}
+)
+
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/MapLiteQtConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/MapLiteQtConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/MapLiteQtConfigVersion.cmake
+    DESTINATION ${MLQT_CMAKE_CONFIG_DIR}
+)
 
 # ---------------------------------------------------------------------------
 # Tests

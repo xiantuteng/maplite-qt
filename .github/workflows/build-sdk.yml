@@ -1,0 +1,450 @@
+name: Build Precompiled SDK
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-sdk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Linux SDK (apt-based: Qt 5.15.2 on Debian 11, Qt 6.2.4 arm64 on Ubuntu 22.04)
+  # ---------------------------------------------------------------------------
+  linux-apt:
+    name: Linux ${{ matrix.arch }} Qt ${{ matrix.qt_version }} (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            container: debian:bullseye
+            qt_version: '5.15.2'
+            qt_major: '5'
+            label: Debian 11
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            container: debian:bullseye
+            qt_version: '5.15.2'
+            qt_major: '5'
+            label: Debian 11
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            container: ubuntu:22.04
+            qt_version: '6.2.4'
+            qt_major: '6'
+            label: Ubuntu 22.04
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.container }}" = "debian:bullseye" ]; then
+            cat > /etc/apt/sources.list <<'SOURCES'
+          deb http://archive.debian.org/debian bullseye main
+          deb http://archive.debian.org/debian-security bullseye-security main
+          SOURCES
+            echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until
+          fi
+          apt-get update
+          if [ "${{ matrix.qt_major }}" = "5" ]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config zlib1g-dev \
+              qtbase5-dev qtbase5-dev-tools libgl1-mesa-dev \
+              ca-certificates git
+          else
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config zlib1g-dev \
+              qt6-base-dev qt6-base-dev-tools libgl1-mesa-dev \
+              ca-certificates git
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Build and package SDK
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          QT_VERSION: ${{ matrix.qt_version }}
+          QT_MAJOR: ${{ matrix.qt_major }}
+        run: packaging/sdk/build-sdk-linux.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQt-SDK-linux-${{ matrix.arch }}-qt${{ matrix.qt_version }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Linux SDK (aqtinstall: Qt 6.2/6.5/6.8/6.12 x86_64, Qt 6.8/6.12 aarch64)
+  # ---------------------------------------------------------------------------
+  linux-aqt:
+    name: Linux ${{ matrix.arch }} Qt ${{ matrix.qt_version }} (aqt)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            qt_host: linux
+            qt_arch: gcc_64
+            qt_version: '6.2.4'
+          - arch: x86_64
+            runner: ubuntu-22.04
+            qt_host: linux
+            qt_arch: gcc_64
+            qt_version: '6.5.3'
+          - arch: x86_64
+            runner: ubuntu-22.04
+            qt_host: linux
+            qt_arch: linux_gcc_64
+            qt_version: '6.8.3'
+          - arch: x86_64
+            runner: ubuntu-22.04
+            qt_host: linux
+            qt_arch: linux_gcc_64
+            qt_version: '6.12.0'
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            qt_host: linux_arm64
+            qt_arch: linux_gcc_arm64
+            qt_version: '6.8.3'
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            qt_host: linux_arm64
+            qt_arch: linux_gcc_arm64
+            qt_version: '6.12.0'
+    steps:
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config zlib1g-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt ${{ matrix.qt_version }} (${{ matrix.qt_arch }})
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt/${{ matrix.qt_version }}
+          key: qt-sdk-${{ matrix.qt_host }}-${{ matrix.qt_version }}-${{ matrix.qt_arch }}
+
+      - name: Install Qt ${{ matrix.qt_version }} (${{ matrix.qt_arch }})
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -U aqtinstall
+          python -m aqt install-qt "${{ matrix.qt_host }}" desktop "${{ matrix.qt_version }}" "${{ matrix.qt_arch }}" \
+            --outputdir "${RUNNER_TEMP}/Qt"
+
+      - name: Build and package SDK
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          QT_VERSION: ${{ matrix.qt_version }}
+        run: |
+          set -euo pipefail
+          QT_ROOT="$(find "${RUNNER_TEMP}/Qt/${{ matrix.qt_version }}" -maxdepth 1 -mindepth 1 -type d | head -1)"
+          if [ -z "$QT_ROOT" ]; then
+            echo "Qt installation directory not found under ${RUNNER_TEMP}/Qt/${{ matrix.qt_version }}" >&2
+            exit 1
+          fi
+          export QT_ROOT
+          packaging/sdk/build-sdk-linux.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQt-SDK-linux-${{ matrix.arch }}-qt${{ matrix.qt_version }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # macOS SDK (x86_64 and arm64; Qt 5.15.2 is x86_64 only via aqt)
+  # ---------------------------------------------------------------------------
+  macos:
+    name: macOS ${{ matrix.arch }} Qt ${{ matrix.qt_version }}
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            qt_version: '5.15.2'
+          - arch: x86_64
+            qt_version: '6.2.4'
+          - arch: arm64
+            qt_version: '6.2.4'
+          - arch: x86_64
+            qt_version: '6.5.3'
+          - arch: arm64
+            qt_version: '6.5.3'
+          - arch: x86_64
+            qt_version: '6.8.3'
+          - arch: arm64
+            qt_version: '6.8.3'
+          - arch: x86_64
+            qt_version: '6.12.0'
+          - arch: arm64
+            qt_version: '6.12.0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt ${{ matrix.qt_version }} (macOS)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Qt/${{ matrix.qt_version }}
+          key: qt-sdk-mac-${{ matrix.qt_version }}-clang_64
+
+      - name: Install Qt ${{ matrix.qt_version }} (macOS)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check -U aqtinstall
+          python -m aqt install-qt mac desktop "${{ matrix.qt_version }}" clang_64 \
+            --outputdir "${RUNNER_TEMP}/Qt"
+
+      - name: Build and package SDK
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          QT_VERSION: ${{ matrix.qt_version }}
+        run: |
+          set -euo pipefail
+          QT_ROOT="$(find "${RUNNER_TEMP}/Qt/${{ matrix.qt_version }}" -maxdepth 1 -mindepth 1 -type d | head -1)"
+          if [ -z "$QT_ROOT" ]; then
+            echo "Qt installation directory not found under ${RUNNER_TEMP}/Qt/${{ matrix.qt_version }}" >&2
+            exit 1
+          fi
+          export QT_ROOT
+          packaging/sdk/build-sdk-macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQt-SDK-macos-${{ matrix.arch }}-qt${{ matrix.qt_version }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Windows SDK (VS2019 / VS2022 / VS2026; x64 Qt 5.15..6.12, arm64 Qt 6.8/6.12)
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows ${{ matrix.arch }} ${{ matrix.compiler }} Qt ${{ matrix.qt_version }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # --- Qt 5.15.2 (MSVC 2019 kit; v14x ABI compatible with VS2019/2022/2026) ---
+          - { arch: x64, compiler: vs2019, runner: windows-2022, qt_version: '5.15.2', qt_arch: win64_msvc2019_64, win7: '1' }
+          - { arch: x64, compiler: vs2022, runner: windows-2022, qt_version: '5.15.2', qt_arch: win64_msvc2019_64, win7: '0' }
+          - { arch: x64, compiler: vs2026, runner: windows-2025, qt_version: '5.15.2', qt_arch: win64_msvc2019_64, win7: '0' }
+          # --- Qt 6.2.4 ---
+          - { arch: x64, compiler: vs2019, runner: windows-2022, qt_version: '6.2.4', qt_arch: win64_msvc2019_64, win7: '0' }
+          - { arch: x64, compiler: vs2022, runner: windows-2022, qt_version: '6.2.4', qt_arch: win64_msvc2019_64, win7: '0' }
+          - { arch: x64, compiler: vs2026, runner: windows-2025, qt_version: '6.2.4', qt_arch: win64_msvc2019_64, win7: '0' }
+          # --- Qt 6.5.3 ---
+          - { arch: x64, compiler: vs2019, runner: windows-2022, qt_version: '6.5.3', qt_arch: win64_msvc2019_64, win7: '0' }
+          - { arch: x64, compiler: vs2022, runner: windows-2022, qt_version: '6.5.3', qt_arch: win64_msvc2019_64, win7: '0' }
+          - { arch: x64, compiler: vs2026, runner: windows-2025, qt_version: '6.5.3', qt_arch: win64_msvc2019_64, win7: '0' }
+          # --- Qt 6.8.3 (x64 & arm64 cross-compiled; MSVC 2022+ kits) ---
+          - { arch: x64,   compiler: vs2022, runner: windows-2022, qt_version: '6.8.3', qt_arch: win64_msvc2022_64, win7: '0' }
+          - { arch: x64,   compiler: vs2026, runner: windows-2025, qt_version: '6.8.3', qt_arch: win64_msvc2022_64, win7: '0' }
+          - { arch: arm64, compiler: vs2022, runner: windows-2022, qt_version: '6.8.3', qt_arch: win64_msvc2022_arm64_cross_compiled, win7: '0' }
+          - { arch: arm64, compiler: vs2026, runner: windows-2025, qt_version: '6.8.3', qt_arch: win64_msvc2022_arm64_cross_compiled, win7: '0' }
+          # --- Qt 6.12.0 (x64 & arm64 cross-compiled; MSVC 2022+ kits) ---
+          - { arch: x64,   compiler: vs2022, runner: windows-2022, qt_version: '6.12.0', qt_arch: win64_msvc2022_64, win7: '0' }
+          - { arch: x64,   compiler: vs2026, runner: windows-2025, qt_version: '6.12.0', qt_arch: win64_msvc2022_64, win7: '0' }
+          - { arch: arm64, compiler: vs2022, runner: windows-2022, qt_version: '6.12.0', qt_arch: win64_msvc2022_arm64_cross_compiled, win7: '0' }
+          - { arch: arm64, compiler: vs2026, runner: windows-2025, qt_version: '6.12.0', qt_arch: win64_msvc2022_arm64_cross_compiled, win7: '0' }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Qt ${{ matrix.qt_version }} (${{ matrix.qt_arch }})
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\Qt\${{ matrix.qt_version }}
+          key: qt-sdk-windows-${{ matrix.qt_version }}-${{ matrix.qt_arch }}
+
+      - name: Install Qt ${{ matrix.qt_version }} (${{ matrix.qt_arch }})
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --disable-pip-version-check -U aqtinstall
+          if ("${{ matrix.arch }}" -eq "arm64") {
+            # Cross-compiling Windows ARM64 requires the matching x64 host Qt tools.
+            python -m aqt install-qt windows desktop "${{ matrix.qt_version }}" win64_msvc2022_64 --outputdir "$env:RUNNER_TEMP\Qt"
+          }
+          python -m aqt install-qt windows desktop "${{ matrix.qt_version }}" "${{ matrix.qt_arch }}" --outputdir "$env:RUNNER_TEMP\Qt"
+
+      - name: Initialize MSVC 2019 (v142) environment
+        if: matrix.compiler == 'vs2019'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+          toolset: '14.29'
+
+      - name: Initialize MSVC 2022 (v143) environment
+        if: matrix.compiler == 'vs2022'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Initialize MSVC 2026 (VS 18) environment
+        if: matrix.compiler == 'vs2026'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -version "[18.0,19.0)" -property installationPath
+          if (-not $vsPath) {
+            throw "Visual Studio 2026 (18.x) was not found on this runner"
+          }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          $envDump = & cmd.exe /c "`"$vsDevCmd`" -arch=${{ matrix.arch }} -host_arch=amd64 -no_logo && set"
+          if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed" }
+          foreach ($line in $envDump) {
+            if ($line -match '^([A-Za-z_][A-Za-z0-9_()]*)=(.*)$') {
+              $name = $Matches[1]
+              $val = $Matches[2]
+              if ($name -eq 'Path' -or $name -eq 'PATH') {
+                foreach ($p in ($val -split ';')) {
+                  if ($p) { Add-Content -Path $env:GITHUB_PATH -Value $p }
+                }
+              } elseif ($name -notlike 'GITHUB_*' -and $name -notlike 'RUNNER_*') {
+                Add-Content -Path $env:GITHUB_ENV -Value "$name=$val"
+              }
+            }
+          }
+          Write-Host "Initialized VS2026 from $vsPath"
+
+      - name: Build static zlib
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zlibVer = "1.3.1"
+          $zlibRoot = "$env:RUNNER_TEMP\zlib-$zlibVer-${{ matrix.arch }}-${{ matrix.compiler }}"
+          if (-not (Test-Path "$zlibRoot\include\zlib.h")) {
+            $src = "$env:RUNNER_TEMP\zlib-src"
+            $archive = "$env:RUNNER_TEMP\zlib-$zlibVer.tar.gz"
+            if (-not (Test-Path $archive)) {
+              Invoke-WebRequest -Uri "https://github.com/madler/zlib/releases/download/v$zlibVer/zlib-$zlibVer.tar.gz" -OutFile $archive
+            }
+            if (-not (Test-Path "$src\zlib-$zlibVer\CMakeLists.txt")) {
+              New-Item -ItemType Directory -Force $src | Out-Null
+              Push-Location $src
+              & cmake -E tar xzf $archive
+              Pop-Location
+            }
+            $zlibBuild = "$env:RUNNER_TEMP\zlib-build-${{ matrix.arch }}-${{ matrix.compiler }}"
+            if (Test-Path $zlibBuild) { Remove-Item -Recurse -Force $zlibBuild }
+            & cmake -S "$src\zlib-$zlibVer" -B $zlibBuild -G Ninja `
+              -DCMAKE_BUILD_TYPE=Release `
+              -DZLIB_BUILD_EXAMPLES=OFF `
+              -DZLIB_BUILD_TESTING=OFF `
+              "-DCMAKE_INSTALL_PREFIX=$zlibRoot"
+            if ($LASTEXITCODE -ne 0) { throw "zlib configure failed" }
+            & cmake --build $zlibBuild --target install
+            if ($LASTEXITCODE -ne 0) { throw "zlib build failed" }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "ZLIB_ROOT=$zlibRoot" -Encoding ascii
+
+      - name: Build and package SDK
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+          QT_VERSION: ${{ matrix.qt_version }}
+          COMPILER_TAG: ${{ matrix.compiler }}
+          WIN7_COMPAT: ${{ matrix.win7 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $qtDir = if ("${{ matrix.arch }}" -eq "arm64") {
+            Get-ChildItem "$env:RUNNER_TEMP\Qt\${{ matrix.qt_version }}" -Directory |
+              Where-Object { $_.Name -like "*arm64*" } |
+              Select-Object -First 1
+          } else {
+            Get-ChildItem "$env:RUNNER_TEMP\Qt\${{ matrix.qt_version }}" -Directory |
+              Where-Object { $_.Name -like "*64*" -and $_.Name -notlike "*arm64*" } |
+              Select-Object -First 1
+          }
+          if (-not $qtDir) {
+            throw "Qt target directory not found under $env:RUNNER_TEMP\Qt\${{ matrix.qt_version }}"
+          }
+          $env:QT_ROOT = $qtDir.FullName
+          if ("${{ matrix.arch }}" -eq "arm64") {
+            $hostDir = Get-ChildItem "$env:RUNNER_TEMP\Qt\${{ matrix.qt_version }}" -Directory |
+              Where-Object { $_.Name -notlike "*arm64*" } |
+              Select-Object -First 1
+            if ($hostDir) {
+              $env:QT_HOST_PATH = $hostDir.FullName
+            }
+          }
+          ./packaging/sdk/build-sdk-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapLiteQt-SDK-windows-${{ matrix.arch }}-${{ matrix.compiler }}-qt${{ matrix.qt_version }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Publish all SDK archives to GitHub Release on v* tags
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish SDK to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - linux-apt
+      - linux-aqt
+      - macos
+      - windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Compute SDK checksums
+        run: |
+          set -euo pipefail
+          cd release-files
+          ls -lh
+          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS-SDK
+          cat SHA256SUMS-SDK
+
+      - name: Attach SDK archives to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true

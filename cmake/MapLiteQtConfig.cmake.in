@@ -1,0 +1,34 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+set(_MLQT_QT_MAJOR @MLQT_QT_MAJOR@)
+if(_MLQT_QT_MAJOR EQUAL 6)
+    find_dependency(Qt6 REQUIRED COMPONENTS Core Gui Widgets OpenGL OpenGLWidgets Network Sql)
+else()
+    find_dependency(Qt5 5.15 REQUIRED COMPONENTS Core Gui Widgets Network Sql)
+endif()
+
+# Allow a bundled zlib inside the SDK package to satisfy ZLIB::ZLIB cleanly.
+if(NOT DEFINED ZLIB_ROOT AND EXISTS "${PACKAGE_PREFIX_DIR}/include/zlib.h")
+    set(ZLIB_ROOT "${PACKAGE_PREFIX_DIR}")
+endif()
+find_dependency(ZLIB REQUIRED)
+
+if(@HAVE_GDAL@)
+    find_dependency(GDAL)
+endif()
+if(@HAVE_ASSIMP@)
+    find_dependency(assimp)
+endif()
+if(@HAVE_PROJ@)
+    find_dependency(PROJ)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/MapLiteQtTargets.cmake")
+
+if(TARGET MapLiteQt::MapLiteQt AND NOT TARGET MapLiteQt::Core)
+    add_library(MapLiteQt::Core ALIAS MapLiteQt::MapLiteQt)
+endif()
+
+check_required_components(MapLiteQt)
